@@ -126,22 +126,69 @@ func TestCatalogHonorsDeletionMarkers(t *testing.T) {
 	}
 }
 
-func TestCatalogDuplicateIDsAndInvalidRepositoriesFailBeforeWrites(t *testing.T) {
+// requireOnlyGood asserts a sync skipped the bad entries but still published
+// the healthy "good" script.
+func requireOnlyGood(t *testing.T, sm *SyncManager, kv *mockKVStore, bad ...string) SyncReport {
+	t.Helper()
+	report, err := sm.SyncWithOptions(context.Background(), SyncOptions{})
+	if err != nil {
+		t.Fatalf("bad entries blocked the catalog: %v", err)
+	}
+	_, entries, _ := decodeCatalog(t, kv)
+	if entries["good"] == nil {
+		t.Fatalf("healthy entry not published: %v", entries)
+	}
+	if _, ok := kv.snapshot()[templates.NseScriptKey("good")]; !ok {
+		t.Fatal("healthy body not published")
+	}
+	for _, id := range bad {
+		if entries[id] != nil {
+			t.Fatalf("invalid entry %q published", id)
+		}
+		if _, ok := kv.snapshot()[templates.NseScriptKey(id)]; ok {
+			t.Fatalf("invalid entry %q body published", id)
+		}
+	}
+	if report.Skipped == 0 || len(report.SkipNotes) != report.Skipped {
+		t.Fatalf("skips not reported: %+v", report)
+	}
+	return report
+}
+
+func TestCatalogDuplicateIDsAreSkippedOthersSync(t *testing.T) {
 	for name, repos := range map[string]map[string]map[string]string{
-		"two repositories":        {"alpha": {"same.nse": "-- alpha"}, "beta": {"same": "-- beta"}},
-		"same repository aliases": {"alpha": {"same.nse": "-- alpha", "same": "-- alias"}},
+		"two repositories":        {"alpha": {"same.nse": "-- alpha", "good": "-- good"}, "beta": {"same": "-- beta"}},
+		"same repository aliases": {"alpha": {"same.nse": "-- alpha", "same": "-- alias", "good": "-- good"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sm, kv, _ := catalogFixture(t, repos)
-			before := kv.snapshot()
-			if err := sm.Sync(context.Background()); err == nil || !strings.Contains(err.Error(), "duplicate") {
-				t.Fatalf("expected duplicate failure: %v", err)
-			}
-			if !reflect.DeepEqual(before, kv.snapshot()) {
-				t.Fatal("failure partially published catalog")
+			report := requireOnlyGood(t, sm, kv, "same")
+			if report.Skipped != 2 || !strings.Contains(strings.Join(report.SkipNotes, "\n"), "duplicate") {
+				t.Fatalf("both colliding entries must be skipped: %+v", report)
 			}
 		})
 	}
+}
+
+func TestCatalogSkippedEntryKeepsPublishedState(t *testing.T) {
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one", "good": "-- good"}})
+	if err := sm.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	published := kv.snapshot()[templates.NseScriptKey("one")]
+	// The upstream file disappears while the manifest still lists it.
+	os.Remove(filepath.Join(dir, "alpha/scripts/one.nse"))
+	report, err := sm.SyncWithOptions(context.Background(), SyncOptions{})
+	if err != nil || report.Skipped != 1 {
+		t.Fatalf("missing file must be skipped individually: %+v %v", report, err)
+	}
+	_, entries, _ := decodeCatalog(t, kv)
+	if entries["one"] == nil || kv.snapshot()[templates.NseScriptKey("one")] != published {
+		t.Fatal("skipped entry was pruned or rewritten")
+	}
+}
+
+func TestCatalogInvalidRepositoriesFailBeforeWrites(t *testing.T) {
 	sm, kv, dir := catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one"}, "beta": {"two": "-- two"}})
 	os.WriteFile(filepath.Join(dir, "beta/manifest.json"), []byte(`{"scripts":`), 0644)
 	before := kv.snapshot()
@@ -364,12 +411,11 @@ func TestCatalogRejectsSymlinkScriptPaths(t *testing.T) {
 	scriptPath := filepath.Join(dir, "alpha/scripts/one.nse")
 	os.Remove(scriptPath)
 	os.Symlink(target, scriptPath)
-	before := kv.snapshot()
-	if err := sm.Sync(context.Background()); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("expected symlink rejection: %v", err)
-	}
-	if !reflect.DeepEqual(before, kv.snapshot()) {
-		t.Fatal("unsafe script published")
+	writeRepoFixture(t, dir, "alpha", map[string]string{"good": "-- good"})
+	os.WriteFile(filepath.Join(dir, "alpha/manifest.json"), []byte(`{"name":"alpha","scripts":{"one":{"name":"one","path":"scripts/one.nse","protocol":"*"},"good":{"name":"good","path":"scripts/good.nse","protocol":"*"}}}`), 0644)
+	report := requireOnlyGood(t, sm, kv, "one")
+	if !strings.Contains(strings.Join(report.SkipNotes, ""), "symlink") {
+		t.Fatalf("expected symlink note: %+v", report)
 	}
 	body, _ := os.ReadFile(target)
 	if string(body) != "-- outside" {
@@ -378,17 +424,11 @@ func TestCatalogRejectsSymlinkScriptPaths(t *testing.T) {
 }
 
 func TestCatalogRejectsNonIdempotentIDs(t *testing.T) {
-	sm, kv, _ := catalogFixture(t, map[string]map[string]string{"alpha": {"one.nse.nse": "-- unsafe identity"}})
-	before := kv.snapshot()
-	if err := sm.Sync(context.Background()); err == nil {
-		t.Fatal("non-idempotent repository ID accepted")
-	}
-	if !reflect.DeepEqual(before, kv.snapshot()) {
-		t.Fatal("ambiguous identity mutated store")
-	}
+	sm, kv, _ := catalogFixture(t, map[string]map[string]string{"alpha": {"one.nse.nse": "-- unsafe identity", "good": "-- good"}})
+	requireOnlyGood(t, sm, kv, "one.nse", "one.nse.nse")
 	sm, kv, _ = catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one"}})
 	kv.SetValue(context.Background(), ValKeyManifestKey, `{"scripts":{"bad.nse.nse":{}}}`)
-	before = kv.snapshot()
+	before := kv.snapshot()
 	if err := sm.Sync(context.Background()); err == nil {
 		t.Fatal("non-idempotent global ID accepted")
 	}
@@ -443,14 +483,8 @@ func TestCatalogMergeUsesConfiguredOwnerNotDisplayName(t *testing.T) {
 func TestCatalogRejectsIDsUnsupportedByUI(t *testing.T) {
 	for _, id := range []string{"*", " bad ", "bad\\name", "bad:name"} {
 		t.Run(id, func(t *testing.T) {
-			sm, kv, _ := catalogFixture(t, map[string]map[string]string{"alpha": {id: "-- script"}})
-			before := kv.snapshot()
-			if err := sm.Sync(context.Background()); err == nil {
-				t.Fatal("scanner published ID the UI rejects")
-			}
-			if !reflect.DeepEqual(before, kv.snapshot()) {
-				t.Fatal("invalid ID changed catalog")
-			}
+			sm, kv, _ := catalogFixture(t, map[string]map[string]string{"alpha": {id: "-- script", "good": "-- good"}})
+			requireOnlyGood(t, sm, kv, id)
 		})
 	}
 }

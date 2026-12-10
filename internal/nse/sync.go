@@ -92,7 +92,20 @@ func (sm *SyncManager) loadBuiltInRepositoryList() (*RepositoryList, error) {
 // Sync publishes one coherent catalog across all configured repositories. It
 // never replaces UI-owned or unclassified legacy entries, and honors deletions.
 func (sm *SyncManager) Sync(ctx context.Context) error {
-	return sm.syncCatalog(ctx)
+	_, err := sm.syncCatalog(ctx, SyncOptions{})
+	return err
+}
+
+// SyncWithOptions is Sync with update context (previous commits, freshly
+// fetched repositories) and a summary of what changed. A non-nil error with a
+// populated report means the catalog was published but some scripts failed.
+func (sm *SyncManager) SyncWithOptions(ctx context.Context, opts SyncOptions) (SyncReport, error) {
+	return sm.syncCatalog(ctx, opts)
+}
+
+// Repo returns the primary module repository (NSE_BASE_PATH).
+func (sm *SyncManager) Repo() *RepoManager {
+	return sm.repoManager
 }
 
 // extractScriptContent accepts legacy raw Lua or a JSON script envelope.
