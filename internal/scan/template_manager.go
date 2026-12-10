@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -371,8 +372,10 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 			slog.Info("updating system template to canonical definition",
 				"template_id", template.ID,
 				"reasons", reasons)
-			// Overwrite with the canonical definition
-			if err := tm.UpdateTemplate(ctx, &template); err != nil {
+			// Overwrite with the canonical definition. UpdateTemplate refuses
+			// system templates (that guard protects API callers), so startup
+			// writes the built-in definition directly.
+			if err := tm.storeSystemTemplate(ctx, existing, &template); err != nil {
 				slog.Warn("failed to update system template", "template_id", template.ID, "error", err)
 			} else {
 				updated++
@@ -387,6 +390,37 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 	}
 
 	slog.Info("system templates initialized", "created", created, "updated", updated, "skipped", skipped)
+	return nil
+}
+
+// storeSystemTemplate replaces a stored template with a built-in system
+// definition. It is only for startup initialization: it bypasses the
+// UpdateTemplate guard that keeps API callers from modifying system templates.
+func (tm *TemplateManager) storeSystemTemplate(ctx context.Context, existing, canonical *Template) error {
+	template := *canonical
+	if err := tm.validateTemplate(&template); err != nil {
+		return fmt.Errorf("invalid template: %w", err)
+	}
+	template.Type = SystemTemplate
+	if existing != nil {
+		template.CreatedAt = existing.CreatedAt
+	}
+	template.UpdatedAt = time.Now()
+
+	templateJSON, err := json.Marshal(&template)
+	if err != nil {
+		return fmt.Errorf("failed to marshal template: %w", err)
+	}
+	if err := tm.kvStore.SetValue(ctx, TemplateKeyPrefix+template.ID, string(templateJSON)); err != nil {
+		return fmt.Errorf("failed to store template: %w", err)
+	}
+	if err := tm.addToTemplateList(ctx, template.ID); err != nil {
+		return fmt.Errorf("failed to add template to list: %w", err)
+	}
+	if err := tm.addToSystemTemplatesList(ctx, template.ID); err != nil {
+		return fmt.Errorf("failed to add to system templates list: %w", err)
+	}
+	slog.Info("updated system template", "template_name", template.Name, "template_id", template.ID)
 	return nil
 }
 
@@ -479,11 +513,13 @@ func (tm *TemplateManager) loadAllNSEScripts(ctx context.Context) ([]string, err
 		return nil, fmt.Errorf("failed to parse NSE manifest: %w", err)
 	}
 
-	// Extract all script IDs (keys from the scripts map)
+	// Extract all script IDs (keys from the scripts map). Sorted so an
+	// unchanged manifest yields an identical list and no startup rewrite.
 	scriptIDs := make([]string, 0, len(manifest.Scripts))
 	for scriptID := range manifest.Scripts {
 		scriptIDs = append(scriptIDs, scriptID)
 	}
+	sort.Strings(scriptIDs)
 
 	if len(scriptIDs) == 0 {
 		return nil, fmt.Errorf("no scripts found in NSE manifest")

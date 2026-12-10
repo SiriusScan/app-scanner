@@ -85,25 +85,9 @@ func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error
 	// For wildcard scans, use ONLY high-value CVE detection scripts
 	// This dramatically reduces scan time (206 scripts = 87min, 10 scripts = ~4min)
 	if isWildcardScan {
-		essentialScripts := []string{
-			// TOP PRIORITY: CVE Detection
-			"vulners", // Comprehensive CVE database lookup (HIGHEST VALUE)
-
-			// Service Identification (needed for context)
-			"banner",     // Basic banner grabbing
-			"http-title", // HTTP service identification
-			"ssl-cert",   // SSL certificate info
-
-			// Critical Vulnerabilities
-			"smb-vuln-ms17-010",      // EternalBlue (critical SMB vulnerability)
-			"http-shellshock",        // Shellshock vulnerability
-			"http-vuln-cve2017-5638", // Apache Struts RCE
-
-			// Service Discovery
-			"http-enum",        // HTTP path enumeration
-			"smb-os-discovery", // SMB OS detection
-			"ftp-anon",         // Anonymous FTP access
-		}
+		// Curated high-value scripts plus the module repo's default-flagged
+		// scripts (defaults.json), so newly published defaults run too.
+		essentialScripts := WildcardScripts(NSEBasePath)
 
 		// Add all essential scripts to the list
 		scriptIDs = essentialScripts
@@ -124,6 +108,58 @@ func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error
 	slog.Debug("vulnerability scan script selection complete", "script_count", len(scriptIDs))
 
 	return scriptList, nil
+}
+
+// curatedWildcardScripts is the fixed, high-value script set a "*" selection
+// runs (206 scripts took 87min; these take about 4min).
+var curatedWildcardScripts = []string{
+	// TOP PRIORITY: CVE Detection
+	"vulners", // Comprehensive CVE database lookup (HIGHEST VALUE)
+
+	// Service Identification (needed for context)
+	"banner",     // Basic banner grabbing
+	"http-title", // HTTP service identification
+	"ssl-cert",   // SSL certificate info
+
+	// Critical Vulnerabilities
+	"smb-vuln-ms17-010",      // EternalBlue (critical SMB vulnerability)
+	"http-shellshock",        // Shellshock vulnerability
+	"http-vuln-cve2017-5638", // Apache Struts RCE
+
+	// Service Discovery
+	"http-enum",        // HTTP path enumeration
+	"smb-os-discovery", // SMB OS detection
+	"ftp-anon",         // Anonymous FTP access
+}
+
+// CuratedWildcardScripts returns a copy of the curated "*" script set.
+func CuratedWildcardScripts() []string {
+	return append([]string(nil), curatedWildcardScripts...)
+}
+
+// WildcardScripts is the expansion of a "*" selection: the curated set
+// followed by the default-flagged scripts of the module repo at basePath,
+// deduplicated with order preserved.
+func WildcardScripts(basePath string) []string {
+	return AppendUniqueScripts(CuratedWildcardScripts(), LoadDefaultNSEScripts(basePath)...)
+}
+
+// AppendUniqueScripts appends each script not already in list, comparing
+// names without a ".nse" suffix. Existing order is kept.
+func AppendUniqueScripts(list []string, scripts ...string) []string {
+	seen := make(map[string]bool, len(list)+len(scripts))
+	for _, s := range list {
+		seen[strings.TrimSuffix(s, ".nse")] = true
+	}
+	for _, s := range scripts {
+		key := strings.TrimSuffix(s, ".nse")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		list = append(list, s)
+	}
+	return list
 }
 
 // isPriorityProtocol determines if a protocol should be included in wildcard scans

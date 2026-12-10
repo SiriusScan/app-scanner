@@ -858,9 +858,7 @@ func portsToString(ports []int) string {
 func (sm *ScanManager) vulnerabilityStrategy() ScanStrategy {
 	strategy := sm.toolFactory.CreateTool("vulnerability")
 	if nmapStrategy, ok := strategy.(*NmapStrategy); ok {
-		if len(sm.scriptSelection) > 0 {
-			nmapStrategy.ScriptList = append([]string(nil), sm.scriptSelection...)
-		}
+		sm.admittedScanPlan.configureNmap(nmapStrategy)
 		nmapStrategy.PortRange = sm.currentScanOptions.PortRange
 	}
 	return strategy
