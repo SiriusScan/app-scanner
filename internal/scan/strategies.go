@@ -40,8 +40,11 @@ func (n *NmapStrategy) Execute(target string) (sirius.Host, error) {
 
 // ExecuteWithContext performs the vulnerability scan with cancellation support.
 func (n *NmapStrategy) ExecuteWithContext(ctx context.Context, target string) (sirius.Host, error) {
-	return n.executeWithContext(ctx, target, nmap.ScanWithConfig)
+	return n.executeWithContext(ctx, target, nmapScanWithConfig)
 }
+
+// nmapScanWithConfig runs nmap; tests replace it to observe the config.
+var nmapScanWithConfig = nmap.ScanWithConfig
 
 func (n *NmapStrategy) executeWithContext(ctx context.Context, target string, scan func(nmap.ScanConfig) (sirius.Host, error)) (sirius.Host, error) {
 	slog.Info("starting vulnerability scan", "target", target)

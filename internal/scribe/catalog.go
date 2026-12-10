@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SiriusScan/app-scanner/internal/gitref"
 	"github.com/SiriusScan/go-api/sirius/store"
 )
 
@@ -64,6 +66,51 @@ type ManifestEntry struct {
 	EnabledByDefault bool           `json:"enabled_by_default"`
 	References       []string       `json:"references,omitempty"`
 	TargetHints      map[string]any `json:"target_hints,omitempty"`
+	// Review is the optional manifest-driven patch-review rule. It is parsed
+	// separately: an invalid rule is ignored with a warning and never rejects
+	// the module.
+	Review *ReviewRule `json:"-"`
+}
+
+// ReviewRule flags a patch-review candidate from a module's output data: the
+// number at the dotted Path inside output.data must be >= Min, or, when Min
+// is absent, the value must be boolean true.
+type ReviewRule struct {
+	Path string   `json:"path"`
+	Min  *float64 `json:"min,omitempty"`
+}
+
+var reviewSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+
+// parseReviewRule validates a manifest "review" object: path is 1 to 8
+// dot-separated segments of [A-Za-z0-9_]{1,64}; min is an optional finite
+// number.
+func parseReviewRule(raw json.RawMessage) (*ReviewRule, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return nil, fmt.Errorf("review must be an object")
+	}
+	var rule ReviewRule
+	if err := json.Unmarshal(fields["path"], &rule.Path); err != nil {
+		return nil, fmt.Errorf("review.path must be a string")
+	}
+	segments := strings.Split(rule.Path, ".")
+	if len(segments) < 1 || len(segments) > 8 {
+		return nil, fmt.Errorf("review.path must have 1 to 8 segments")
+	}
+	for _, segment := range segments {
+		if !reviewSegmentPattern.MatchString(segment) {
+			return nil, fmt.Errorf("review.path segment %q is invalid", segment)
+		}
+	}
+	if minRaw, ok := fields["min"]; ok && string(minRaw) != "null" {
+		var minimum float64
+		if err := json.Unmarshal(minRaw, &minimum); err != nil || math.IsNaN(minimum) || math.IsInf(minimum, 0) {
+			return nil, fmt.Errorf("review.min must be a finite number")
+		}
+		rule.Min = &minimum
+	}
+	return &rule, nil
 }
 
 // Module is a validated manifest entry with its verified source. Source is
@@ -94,10 +141,15 @@ type Catalog struct {
 	base string
 	kv   store.KVStore
 	now  func() time.Time
+	// commitSource, when set, supplies the module repo commit (the module
+	// channel's activated revision) so the catalog and the channel agree.
+	commitMu     sync.RWMutex
+	commitSource func() string
 
-	refreshMu   sync.Mutex // serializes Refresh
-	fingerprint string
-	published   bool
+	refreshMu     sync.Mutex // serializes Refresh
+	fingerprint   string
+	published     bool
+	everPublished bool
 
 	mu   sync.RWMutex
 	snap catalogSnapshot
@@ -107,6 +159,27 @@ type Catalog struct {
 // basePath. kv may be nil, in which case nothing is published.
 func NewCatalog(basePath string, kv store.KVStore) *Catalog {
 	return &Catalog{base: basePath, kv: kv, now: time.Now, snap: catalogSnapshot{modules: map[string]*Module{}}}
+}
+
+// SetCommitSource makes the catalog report the commit returned by source
+// (falling back to reading .git when it returns ""). The module channel uses
+// it so scribe:manifest.commit always equals ModuleRepoCommit().
+func (c *Catalog) SetCommitSource(source func() string) {
+	c.commitMu.Lock()
+	c.commitSource = source
+	c.commitMu.Unlock()
+}
+
+func (c *Catalog) repoCommit() string {
+	c.commitMu.RLock()
+	source := c.commitSource
+	c.commitMu.RUnlock()
+	if source != nil {
+		if commit := source(); commit != "" {
+			return commit
+		}
+	}
+	return gitref.Head(c.base)
 }
 
 // Refresh reloads the catalog when the manifest, module files or module repo
@@ -126,7 +199,17 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 	}
 	snap, loadErr := c.load()
 	if loadErr != nil {
-		// Keep serving the previous set; retry on the next call.
+		// Keep serving the previous set; retry on the next call. A catalog
+		// that never published still announces itself with an empty module
+		// set so the UI can tell a Scribe-capable engine from an old one.
+		if !c.everPublished && c.kv != nil {
+			c.mu.RLock()
+			empty := catalogSnapshot{name: c.snap.name, version: c.snap.version, commit: snap.commit, modules: c.snap.modules, ids: c.snap.ids}
+			c.mu.RUnlock()
+			if err := c.publish(ctx, empty); err == nil {
+				c.everPublished = true
+			}
+		}
 		return loadErr
 	}
 	c.mu.Lock()
@@ -143,7 +226,7 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 	if err := c.publish(ctx, snap); err != nil {
 		return fmt.Errorf("publish scribe catalog: %w", err)
 	}
-	c.published = true
+	c.published, c.everPublished = true, true
 	return nil
 }
 
@@ -182,6 +265,37 @@ func (c *Catalog) Defaults() []string {
 	return ids
 }
 
+// ResolveSelection returns the explicit IDs present in the catalog, in the
+// given order and deduplicated, followed (with includeDefaults) by the
+// enabled_by_default modules in ID order. Explicit IDs the catalog does not
+// hold are returned as missing.
+func (c *Catalog) ResolveSelection(explicit []string, includeDefaults bool) (selected, missing []string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	seen := map[string]bool{}
+	for _, raw := range explicit {
+		id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "scribe:"))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, ok := c.snap.modules[id]; ok {
+			selected = append(selected, id)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	if includeDefaults {
+		for _, id := range c.snap.ids {
+			if c.snap.modules[id].EnabledByDefault && !seen[id] {
+				seen[id] = true
+				selected = append(selected, id)
+			}
+		}
+	}
+	return selected, missing
+}
+
 // Version returns the manifest version ("" when none is loaded).
 func (c *Catalog) Version() string {
 	c.mu.RLock()
@@ -202,7 +316,7 @@ func (c *Catalog) moduleDir() string { return filepath.Join(c.base, ModuleDir) }
 // size and mtime of every entry in the module directory.
 func (c *Catalog) computeFingerprint() string {
 	var b strings.Builder
-	b.WriteString(readGitHead(c.base))
+	b.WriteString(c.repoCommit())
 	entries, err := os.ReadDir(c.moduleDir())
 	if err != nil {
 		b.WriteString("|nodir")
@@ -219,7 +333,7 @@ func (c *Catalog) computeFingerprint() string {
 }
 
 func (c *Catalog) load() (catalogSnapshot, error) {
-	snap := catalogSnapshot{modules: map[string]*Module{}, commit: readGitHead(c.base)}
+	snap := catalogSnapshot{modules: map[string]*Module{}, commit: c.repoCommit()}
 	dir := c.moduleDir()
 	dirInfo, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -274,6 +388,17 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (*Module, str
 	if entry.ID != key {
 		return nil, "id does not match manifest key"
 	}
+	var optional struct {
+		Review json.RawMessage `json:"review"`
+	}
+	if err := json.Unmarshal(raw, &optional); err == nil && len(optional.Review) > 0 && string(optional.Review) != "null" {
+		rule, reviewErr := parseReviewRule(optional.Review)
+		if reviewErr != nil {
+			slog.Warn("Ignoring invalid Scribe review rule", "id", key, "reason", reviewErr.Error())
+		} else {
+			entry.Review = rule
+		}
+	}
 	if entry.Dialect == "" {
 		entry.Dialect = dialectSirius
 	}
@@ -324,6 +449,9 @@ func (c *Catalog) resolveModulePath(dir, rel string) (string, string) {
 	inner := strings.TrimPrefix(clean, prefix)
 	if inner == "" || inner == "." || strings.HasPrefix(inner, "..") {
 		return "", "path escapes the scribe directory"
+	}
+	if !strings.HasSuffix(inner, ".lua") {
+		return "", "module path must end in .lua"
 	}
 	// Lstat every component from the module directory down.
 	current := dir
@@ -397,69 +525,4 @@ func readBounded(path string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), limit)
 	}
 	return data, nil
-}
-
-var hexCommit = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
-
-// readGitHead resolves the module repo HEAD without running git. It returns
-// "" when the checkout is not a git repository or HEAD cannot be resolved.
-func readGitHead(base string) string {
-	gitDir := filepath.Join(base, ".git")
-	if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
-		data, readErr := readBounded(gitDir, 4096)
-		if readErr != nil {
-			return ""
-		}
-		line := strings.TrimSpace(string(data))
-		if !strings.HasPrefix(line, "gitdir:") {
-			return ""
-		}
-		target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(base, target)
-		}
-		gitDir = target
-	}
-	head, err := readBounded(filepath.Join(gitDir, "HEAD"), 4096)
-	if err != nil {
-		return ""
-	}
-	ref := strings.TrimSpace(string(head))
-	if hexCommit.MatchString(ref) {
-		return ref
-	}
-	if !strings.HasPrefix(ref, "ref: ") {
-		return ""
-	}
-	name := strings.TrimSpace(strings.TrimPrefix(ref, "ref: "))
-	if !strings.HasPrefix(name, "refs/") || strings.Contains(name, "..") {
-		return ""
-	}
-	// Worktrees keep shared refs in the common directory.
-	dirs := []string{gitDir}
-	if common, readErr := readBounded(filepath.Join(gitDir, "commondir"), 4096); readErr == nil {
-		commonDir := strings.TrimSpace(string(common))
-		if !filepath.IsAbs(commonDir) {
-			commonDir = filepath.Join(gitDir, commonDir)
-		}
-		dirs = append(dirs, commonDir)
-	}
-	for _, d := range dirs {
-		if loose, readErr := readBounded(filepath.Join(d, filepath.FromSlash(name)), 4096); readErr == nil {
-			if sha := strings.TrimSpace(string(loose)); hexCommit.MatchString(sha) {
-				return sha
-			}
-		}
-		packed, readErr := readBounded(filepath.Join(d, "packed-refs"), 16<<20)
-		if readErr != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(packed), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 2 && fields[1] == name && hexCommit.MatchString(fields[0]) {
-				return fields[0]
-			}
-		}
-	}
-	return ""
 }

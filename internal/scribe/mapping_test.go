@@ -79,27 +79,24 @@ func TestMapResultCases(t *testing.T) {
 	})
 
 	t.Run("c: patch review candidate is one informational record", func(t *testing.T) {
-		records := MapResult(module, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true, "cve": "cve-2099-7777"}))
+		records := MapResult(module, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true, "cve": "cve-2099-7777", "summary": "Build marker seen."}))
 		if len(records) != 1 {
 			t.Fatalf("records = %d", len(records))
 		}
 		r := records[0]
-		if r.VID != "SIRIUS-REVIEW-CVE-2099-7777" || r.CVEID != "" || r.RiskScore != 0 || r.Severity != "informational" ||
+		// The VID always comes from the manifest, never from module output.
+		if r.VID != "SIRIUS-REVIEW-CVE-2099-0001" || r.CVEID != "" || r.RiskScore != 0 || r.Severity != "informational" ||
 			r.Confidence != 0.3 || r.Title != "Fixture check: patch review candidate" ||
-			!strings.Contains(r.Description, "cannot prove") || !strings.Contains(r.Description, "servicing state") {
+			r.Description != "Neutral fixture.\n\nBuild marker seen." {
 			t.Fatalf("record = %+v", r)
 		}
-		if r.Metadata["review"] != true || r.Metadata["related_cve"] != "CVE-2099-7777" || r.Metadata["verdict"] != "unknown" {
+		if r.Metadata["review"] != true || r.Metadata["related_cve"] != "CVE-2099-0001" || r.Metadata["verdict"] != "unknown" {
 			t.Fatalf("metadata = %v", r.Metadata)
 		}
 		if len(r.Tags) != 2 || r.Tags[1] != "patch-review" {
 			t.Fatalf("tags = %v", r.Tags)
 		}
-		// Falls back to the first manifest CVE, then the module id.
-		if got := MapResult(module, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true})); got[0].VID != "SIRIUS-REVIEW-CVE-2099-0001" {
-			t.Fatalf("manifest fallback = %s", got[0].VID)
-		}
-		if got := MapResult(noCVE, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true})); got[0].VID != "SIRIUS-REVIEW-FIXTURE.MOD" || got[0].Metadata["related_cve"] != "" {
+		if got := MapResult(noCVE, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true})); got[0].VID != "SIRIUS-REVIEW-FIXTURE.MOD" || got[0].Metadata["related_cve"] != "" || got[0].Description != "Neutral fixture." {
 			t.Fatalf("module fallback = %+v", got[0])
 		}
 	})

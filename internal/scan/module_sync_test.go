@@ -39,12 +39,12 @@ func TestControlMessageAcceptsSyncModulesWithoutScanID(t *testing.T) {
 func TestModuleGateExcludesScansAndUpdates(t *testing.T) {
 	g := newModuleGate()
 	release := g.enterScan()
-	if g.lockForUpdate(context.Background(), 30*time.Millisecond, 5*time.Millisecond) {
+	if g.lockForUpdate(context.Background(), 30*time.Millisecond) {
 		t.Fatal("update locked while a scan was executing")
 	}
 	release()
 	release() // idempotent
-	if !g.lockForUpdate(context.Background(), time.Second, 5*time.Millisecond) {
+	if !g.lockForUpdate(context.Background(), time.Second) {
 		t.Fatal("update could not lock an idle gate")
 	}
 	var entered atomic.Bool
@@ -120,7 +120,7 @@ func TestModuleCycleDefersWhileScanRunning(t *testing.T) {
 	var calls atomic.Int32
 	sm.RegisterModuleSyncHook(func(context.Context) { calls.Add(1) })
 	mc := sm.moduleState()
-	mc.busyWait, mc.busyPoll = 30*time.Millisecond, 5*time.Millisecond
+	mc.busyWait = 30 * time.Millisecond
 	release := sm.enterModuleGate()
 	err := mc.runCycle(context.Background(), cycleManual)
 	release()

@@ -44,10 +44,10 @@ func (sm *ScanManager) executionSnapshot(ctx context.Context, scanID string, opt
 		ctx: ctx, currentScanID: scanID, admittedScanPlan: plan,
 		toolFactory: factory, workerPool: sm.workerPool,
 		scanUpdater: sm.scanUpdater,
-		kvStore: sm.kvStore, apiBaseURL: sm.apiBaseURL,
+		kvStore:     sm.kvStore, apiBaseURL: sm.apiBaseURL,
 		scopedIngestURL: sm.scopedIngestURL, subjectID: sm.subjectID,
 		apiHTTPClient: sm.apiHTTPClient, logger: sm.logger,
-		scribe: sm.scribe,
+		scribe: sm.scribe, modules: sm.moduleState(),
 	}
 }
 

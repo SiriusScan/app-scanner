@@ -3,8 +3,10 @@ package scribe
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/SiriusScan/go-api/sirius"
 	sdk "github.com/SiriusScan/scribe"
@@ -55,12 +57,17 @@ func severityLabel(score float64) string {
 	}
 }
 
+// maxDescriptionLen caps record descriptions built from manifest text and
+// the module's summary.
+const maxDescriptionLen = 2000
+
 // MapResult converts one engine result into vulnerability records:
 //
 //	a) each finding of a completed result becomes one record;
 //	b) verdict vulnerable without findings becomes one record from the manifest;
-//	c) verdict unknown without findings but data.patch_review_candidate=true
-//	   becomes one informational patch-review record;
+//	c) verdict unknown without findings, when the module flags a patch-review
+//	   candidate (data.patch_review_candidate == true, or the manifest review
+//	   rule matches), becomes one informational SIRIUS-REVIEW record;
 //	d) anything else (not_vulnerable, unknown, skipped, errors) stores nothing.
 func MapResult(module Module, result sdk.Result) []sirius.Vulnerability {
 	if result.Status != sdk.Completed {
@@ -82,11 +89,64 @@ func MapResult(module Module, result sdk.Result) []sirius.Vulnerability {
 	case sdk.Vulnerable:
 		return []sirius.Vulnerability{mapVulnerableVerdict(module, result, data)}
 	case sdk.Unknown:
-		if candidate, ok := data["patch_review_candidate"].(bool); ok && candidate {
+		if IsReviewCandidate(module, data) {
 			return []sirius.Vulnerability{mapReviewCandidate(module, result, data)}
 		}
 	}
 	return nil
+}
+
+// IsReviewCandidate reports whether a module's output data flags a
+// patch-review candidate: data.patch_review_candidate is boolean true, or the
+// manifest review rule matches (the number at review.path is >= review.min;
+// without min the value must be boolean true).
+func IsReviewCandidate(module Module, data map[string]any) bool {
+	if candidate, ok := data["patch_review_candidate"].(bool); ok && candidate {
+		return true
+	}
+	rule := module.Review
+	if rule == nil || data == nil {
+		return false
+	}
+	var value any = data
+	for _, segment := range strings.Split(rule.Path, ".") {
+		object, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		if value, ok = object[segment]; !ok {
+			return false
+		}
+	}
+	if rule.Min == nil {
+		flag, ok := value.(bool)
+		return ok && flag
+	}
+	number, ok := numericValue(value)
+	return ok && number >= *rule.Min
+}
+
+// numericValue accepts the number types the Lua bridge produces.
+func numericValue(value any) (float64, bool) {
+	switch v := value.(type) {
+	case float64:
+		return v, !math.IsNaN(v)
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case int32:
+		return float64(v), true
+	case uint64:
+		return float64(v), true
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidence float64) sirius.Vulnerability {
@@ -114,7 +174,7 @@ func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidenc
 	return sirius.Vulnerability{
 		VID:         vid,
 		Title:       title,
-		Description: describe(module, title),
+		Description: capDescription(describe(module, title)),
 		CVEID:       cve,
 		RiskScore:   score,
 		Severity:    severityLabel(score),
@@ -138,7 +198,7 @@ func mapVulnerableVerdict(module Module, result sdk.Result, data map[string]any)
 	return sirius.Vulnerability{
 		VID:         vid,
 		Title:       title,
-		Description: describe(module, title),
+		Description: manifestDescription(module, title, data),
 		CVEID:       cve,
 		RiskScore:   score,
 		Severity:    severityLabel(score),
@@ -148,14 +208,10 @@ func mapVulnerableVerdict(module Module, result sdk.Result, data map[string]any)
 	}
 }
 
+// mapReviewCandidate builds the informational record of rule (c). Its CVE
+// field stays empty: a review candidate is not a confirmed vulnerability.
 func mapReviewCandidate(module Module, result sdk.Result, data map[string]any) sirius.Vulnerability {
-	related := ""
-	if value, ok := data["cve"].(string); ok && strings.TrimSpace(value) != "" {
-		related = strings.ToUpper(strings.TrimSpace(value))
-	} else {
-		related = firstCVE(module)
-	}
-	subject := related
+	subject := firstCVE(module)
 	if subject == "" {
 		subject = strings.ToUpper(module.ID)
 	}
@@ -166,18 +222,15 @@ func mapReviewCandidate(module Module, result sdk.Result, data map[string]any) s
 	evidence, _ := data["evidence"].(string)
 	meta := baseMetadata(module, result, bounded(evidence), module.References)
 	meta["review"] = true
-	meta["related_cve"] = related
 	return sirius.Vulnerability{
-		VID:   "SIRIUS-REVIEW-" + subject,
-		Title: title + ": patch review candidate",
-		Description: fmt.Sprintf("Scribe module %s identified this service as potentially affected by %s, "+
-			"but a network check cannot prove whether the fix is installed. "+
-			"Review the host's servicing state (installed updates or package versions) to confirm.", module.ID, subject),
-		RiskScore:  0,
-		Severity:   severityLabel(0),
-		Confidence: confidenceReview,
-		Tags:       []string{"scribe", "patch-review"},
-		Metadata:   meta,
+		VID:         "SIRIUS-REVIEW-" + subject,
+		Title:       title + ": patch review candidate",
+		Description: manifestDescription(module, title, data),
+		RiskScore:   0,
+		Severity:    severityLabel(0),
+		Confidence:  confidenceReview,
+		Tags:        []string{"scribe", "patch-review"},
+		Metadata:    meta,
 	}
 }
 
@@ -187,6 +240,29 @@ func describe(module Module, title string) string {
 		text = title
 	}
 	return fmt.Sprintf("%s (detected by Scribe module %s)", text, module.ID)
+}
+
+// manifestDescription is the manifest description followed by the module's
+// output.data.summary when that is a string, capped at 2000 characters.
+func manifestDescription(module Module, title string, data map[string]any) string {
+	text := strings.TrimSpace(module.Description)
+	if text == "" {
+		text = title
+	}
+	if summary, ok := data["summary"].(string); ok {
+		if summary = strings.TrimSpace(summary); summary != "" {
+			text += "\n\n" + summary
+		}
+	}
+	return capDescription(text)
+}
+
+func capDescription(text string) string {
+	if utf8.RuneCountInString(text) <= maxDescriptionLen {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:maxDescriptionLen])
 }
 
 // baseMetadata uses the nmap finding keys (evidence, references, port,
@@ -200,6 +276,7 @@ func baseMetadata(module Module, result sdk.Result, evidence string, refs []stri
 		"module_sha256": result.ScriptSHA256,
 		"verdict":       string(result.Verdict),
 		"review":        false,
+		"related_cve":   firstCVE(module),
 	}
 	if evidence != "" {
 		meta["evidence"] = evidence

@@ -46,16 +46,20 @@ func writeModuleDefaults(t *testing.T, base string, scripts ...string) {
 }
 
 func TestSplitModuleSelection(t *testing.T) {
-	nseList, scribe := splitModuleSelection([]string{
+	split := splitModuleSelection([]string{
 		"fixture-a", "scribe:module-one", " fixture-b.nse ", "", "SCRIBE:module-two", "scribe:", "scribe:  ", "*",
+		"sirius:defaults", "SIRIUS:DEFAULTS", "scribe:Bad Id", "scribe:module-one",
 	})
-	if !slices.Equal(nseList, []string{"fixture-a", "fixture-b.nse", "*"}) {
-		t.Fatalf("nse = %q", nseList)
+	if !slices.Equal(split.nse, []string{"fixture-a", "fixture-b.nse", "*"}) {
+		t.Fatalf("nse = %q", split.nse)
 	}
-	if !slices.Equal(scribe, []string{"module-one", "module-two"}) {
-		t.Fatalf("scribe = %q", scribe)
+	if !slices.Equal(split.scribe, []string{"module-one", "module-two"}) {
+		t.Fatalf("scribe = %q", split.scribe)
 	}
-	if n, s := splitModuleSelection(nil); n != nil || s != nil {
+	if !slices.Equal(split.invalidScribe, []string{"Bad Id"}) || !split.defaults || !split.wildcard {
+		t.Fatalf("split = %+v", split)
+	}
+	if empty := splitModuleSelection(nil); empty.nse != nil || empty.scribe != nil || empty.defaults || empty.wildcard {
 		t.Fatal("empty input must give empty lists")
 	}
 }
@@ -74,7 +78,7 @@ func TestResolveScanPlanModuleSelection(t *testing.T) {
 			name:         "system template gets defaults appended once",
 			template:     Template{Type: SystemTemplate, EnabledScripts: []string{"fixture-a", "fixture-default.nse"}},
 			defaults:     []string{"fixture-default", "fixture-new"},
-			wantScripts:  []string{"fixture-a", "fixture-default.nse", "fixture-new"},
+			wantScripts:  []string{"fixture-a", "fixture-default", "fixture-new"},
 			wantDefaults: true,
 		},
 		{
@@ -92,9 +96,23 @@ func TestResolveScanPlanModuleSelection(t *testing.T) {
 			wantDefaults: true,
 		},
 		{
-			name:        "unknown and invalid names are dropped, categories and expressions kept",
+			name:        "unknown names, categories, expressions and lists are dropped",
 			template:    Template{EnabledScripts: []string{"fixture-a", "fixture-unknown", "../fixture-a", "vuln", "http-*", "default and safe", "fixture-a.nse,fixture-b"}},
-			wantScripts: []string{"fixture-a", "vuln", "http-*", "default and safe", "fixture-b"},
+			wantScripts: []string{"fixture-a"},
+		},
+		{
+			name:         "sirius:defaults opts a custom template into defaults",
+			template:     Template{Type: CustomTemplate, EnabledScripts: []string{"fixture-a", "sirius:defaults"}},
+			defaults:     []string{"fixture-new"},
+			wantScripts:  []string{"fixture-a", "fixture-new"},
+			wantDefaults: true,
+		},
+		{
+			name:         "sirius:defaults alone runs only the defaults",
+			template:     Template{Type: CustomTemplate, EnabledScripts: []string{"sirius:defaults"}},
+			defaults:     []string{"fixture-new"},
+			wantScripts:  []string{"fixture-new"},
+			wantDefaults: true,
 		},
 		{
 			name:       "scribe-only template has an empty NSE selection",

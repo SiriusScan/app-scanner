@@ -68,11 +68,17 @@ func ScanWithConfig(config ScanConfig) (sirius.Host, error) {
 	}
 
 	// Process the XML data
-	host, err = processNmapOutput(string(output))
+	return ParseScanOutput(config.Ctx, string(output))
+}
+
+// ParseScanOutput converts nmap XML output into a host and delivers the
+// per-port details to the PortDetailSink carried by ctx, if any.
+func ParseScanOutput(ctx context.Context, output string) (sirius.Host, error) {
+	host, details, err := parseNmapOutput(output)
 	if err != nil {
 		return host, err
 	}
-
+	deliverPortDetails(ctx, details)
 	return host, nil
 }
 
@@ -226,12 +232,24 @@ func scriptArgs(scriptFlag, argsFilePath string) []string {
 	return args
 }
 
-// nmapScriptRules drops blank and scribe: entries from an explicit list.
+// nmapScriptName is the only form an explicit --script entry may take: one
+// bare script name. Admission already verified each name against the
+// scripts directory; this is the last guard before nmap's argument list.
+var nmapScriptName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
+
+// nmapScriptRules keeps the bare script names of an explicit list. Blank,
+// scribe: and sirius: entries, categories expressed as lists or boolean
+// expressions, options and paths are dropped, so no entry can become more
+// than one nmap rule.
 func nmapScriptRules(list []string) []string {
 	rules := make([]string, 0, len(list))
 	for _, entry := range list {
-		entry = strings.TrimSpace(entry)
-		if entry == "" || strings.HasPrefix(strings.ToLower(entry), "scribe:") {
+		entry = strings.TrimSuffix(strings.TrimSpace(entry), ".nse")
+		if entry == "" {
+			continue
+		}
+		if !nmapScriptName.MatchString(entry) || strings.Contains(entry, "..") {
+			slog.Warn("dropping NSE entry that is not a single script name", "entry", entry)
 			continue
 		}
 		rules = append(rules, entry)
@@ -302,15 +320,22 @@ type ScriptResult struct {
 }
 
 func processNmapOutput(output string) (sirius.Host, error) {
+	host, _, err := parseNmapOutput(output)
+	return host, err
+}
+
+// parseNmapOutput converts nmap XML into a host plus the per-port details
+// (TLS tunnel, CPEs) that sirius.Port cannot carry.
+func parseNmapOutput(output string) (sirius.Host, []PortDetail, error) {
 	host := sirius.Host{}
 
 	var nmapRun nmap.NmapRun
 	if err := xml.Unmarshal([]byte(output), &nmapRun); err != nil {
-		return host, fmt.Errorf("error unmarshalling XML: %w", err)
+		return host, nil, fmt.Errorf("error unmarshalling XML: %w", err)
 	}
 
 	if len(nmapRun.Hosts) == 0 {
-		return host, fmt.Errorf("No hosts found in Nmap XML data")
+		return host, nil, fmt.Errorf("No hosts found in Nmap XML data")
 	}
 
 	nmapHost := nmapRun.Hosts[0]
@@ -386,7 +411,6 @@ func processNmapOutput(output string) (sirius.Host, error) {
 	}
 	host.Ports = ports
 	host.Services = services
-	recordPortDetails(host.IP, details)
 
 	// Process host-level script outputs
 	for _, script := range nmapHost.HostScripts {
@@ -401,7 +425,7 @@ func processNmapOutput(output string) (sirius.Host, error) {
 	// Deduplicate vulnerabilities
 	host.Vulnerabilities = deduplicateVulnerabilities(host.Vulnerabilities)
 
-	return host, nil
+	return host, details, nil
 }
 
 // parseScriptOutput processes the output of an NSE script and returns a structured result

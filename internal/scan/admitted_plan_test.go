@@ -111,8 +111,8 @@ func TestAdmittedPlanUsesOneRevisionAcrossHostWorkers(t *testing.T) {
 		!slices.Equal(run.currentScanOptions.ExcludePorts, []string{"22"}) || !slices.Equal(run.scriptSelection, []string{"fixture-a"}) {
 		t.Fatal("host or adapter changed the admitted plan")
 	}
-	if recorder.scanID != msg.ID || len(recorder.fields) != 2 || recorder.fields["template_id"] != "profile" ||
-		recorder.fields["plan_digest"] != run.digest || run.digest == "" {
+	if recorder.scanID != msg.ID || len(recorder.fields) != 7 || recorder.fields["template_id"] != "profile" ||
+		recorder.fields["plan_digest"] != run.digest || run.digest == "" || recorder.fields["nse_scripts"] != 1 {
 		t.Fatalf("unexpected plan provenance: %s %v", recorder.scanID, recorder.fields)
 	}
 

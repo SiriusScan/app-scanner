@@ -1,7 +1,9 @@
 package nmap
 
 import (
+	"context"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
@@ -490,23 +492,48 @@ func TestProcessNmapOutputPersistsServiceOnPortsWithoutFindings(t *testing.T) {
 	assert.Equal(t, "Protocol v1.3", byPort[8009].ServiceExtraInfo)
 }
 
-func TestProcessNmapOutputRecordsTLSTunnelAndCPE(t *testing.T) {
+func TestParseNmapOutputReturnsTLSTunnelAndCPE(t *testing.T) {
 	xmlOutput := `<?xml version="1.0"?>
 <nmaprun><host><status state="up"/><address addr="192.0.2.77" addrtype="ipv4"/><ports>
 <port protocol="tcp" portid="443"><state state="open"/><service name="http" product="FixtureServer" version="1.0" tunnel="ssl"><cpe>cpe:/a:fixture:server:1.0</cpe></service></port>
 <port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port>
 </ports></host></nmaprun>`
-	if _, err := processNmapOutput(xmlOutput); err != nil {
+	_, details, err := parseNmapOutput(xmlOutput)
+	if err != nil {
 		t.Fatal(err)
 	}
-	details := TakePortDetails("192.0.2.77")
 	if len(details) != 2 || details[0].Port != 443 || details[0].Tunnel != "ssl" || len(details[0].CPEs) != 1 || details[0].CPEs[0] != "cpe:/a:fixture:server:1.0" {
 		t.Fatalf("details = %+v", details)
 	}
-	if !details[0].TLS("http") || details[1].TLS("http") || !details[1].TLS("https") || !details[1].TLS("ssl/http") {
+	if !details[0].TLS("http") || details[1].TLS("http") || !details[1].TLS("https") || !details[1].TLS("ssl/http") || !details[1].TLS("https-alt") {
 		t.Fatal("TLS classification mismatch")
 	}
-	if again := TakePortDetails("192.0.2.77"); again != nil {
-		t.Fatalf("details were not consumed: %+v", again)
+}
+
+// Two scans of the same IP each get their own sink: details are scoped to the
+// scan call, never to the address.
+func TestPortDetailSinksAreScopedPerScan(t *testing.T) {
+	first := []PortDetail{{Port: 443, Protocol: "tcp", Tunnel: "ssl"}}
+	second := []PortDetail{{Port: 8443, Protocol: "tcp"}}
+	ctxA, sinkA := WithPortDetailSink(context.Background())
+	ctxB, sinkB := WithPortDetailSink(context.Background())
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); deliverPortDetails(ctxA, first) }()
+		go func() { defer wg.Done(); deliverPortDetails(ctxB, second) }()
+	}
+	wg.Wait()
+	if got := sinkA.Details(); len(got) != 1 || got[0].Port != 443 {
+		t.Fatalf("sink A = %+v", got)
+	}
+	if got := sinkB.Details(); len(got) != 1 || got[0].Port != 8443 {
+		t.Fatalf("sink B = %+v", got)
+	}
+	// A context without a sink delivers nowhere and does not panic.
+	deliverPortDetails(context.Background(), first)
+	var none *PortDetailSink
+	if none.Details() != nil {
+		t.Fatal("nil sink returned details")
 	}
 }

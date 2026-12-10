@@ -77,51 +77,63 @@ func TestLoadDefaultNSEScriptsRereadsFile(t *testing.T) {
 	}
 }
 
-func TestCheckNmapScriptEntry(t *testing.T) {
-	base := fixtureRepo(t, "fixture-one")
+func TestResolveScriptEntryAcceptsOnlyExistingBareNames(t *testing.T) {
+	base := fixtureRepo(t, "fixture-one", "fixture+two")
 	for _, tc := range []struct {
 		entry   string
+		want    string
 		wantErr error
 	}{
-		{entry: "fixture-one"},
-		{entry: "fixture-one.nse"},
-		{entry: "+fixture-one"},
-		{entry: "vuln"},
-		{entry: "SAFE"},
-		{entry: "default"},
-		{entry: "broadcast"},
-		{entry: "http-*"},
-		{entry: "default and not intrusive"},
-		{entry: "(vuln or auth)"},
+		{entry: "fixture-one", want: "fixture-one"},
+		{entry: " fixture-one.nse ", want: "fixture-one"},
+		{entry: "scripts/fixture-one.nse", want: "fixture-one"},
+		{entry: "/sirius-nse/scripts/fixture-one.nse", want: "fixture-one"},
+		{entry: "fixture+two", want: "fixture+two"},
 		{entry: "fixture-absent", wantErr: ErrUnknownScript},
-		{entry: "fixture-absent.nse", wantErr: ErrUnknownScript},
+		// nmap categories, wildcards and expressions are never passed through.
+		{entry: "vuln", wantErr: ErrUnknownScript},
+		{entry: "default", wantErr: ErrUnknownScript},
+		{entry: "http-*", wantErr: ErrInvalidScriptName},
+		{entry: "a,b", wantErr: ErrInvalidScriptName},
+		{entry: "fixture-one,fixture+two", wantErr: ErrInvalidScriptName},
+		{entry: "default and safe", wantErr: ErrInvalidScriptName},
+		{entry: "(vuln or auth)", wantErr: ErrInvalidScriptName},
+		{entry: "not intrusive", wantErr: ErrInvalidScriptName},
+		{entry: "--script-args=x", wantErr: ErrInvalidScriptName},
+		{entry: "-oN", wantErr: ErrInvalidScriptName},
+		{entry: "+fixture-one", wantErr: ErrInvalidScriptName},
+		{entry: "../x", wantErr: ErrInvalidScriptName},
 		{entry: "../fixture-one", wantErr: ErrInvalidScriptName},
+		{entry: "scripts/../fixture-one", wantErr: ErrInvalidScriptName},
 		{entry: "dir/fixture-one", wantErr: ErrInvalidScriptName},
+		{entry: `scripts\fixture-one`, wantErr: ErrInvalidScriptName},
+		{entry: "fixture one", wantErr: ErrInvalidScriptName},
+		{entry: strings.Repeat("a", 129), wantErr: ErrInvalidScriptName},
 		{entry: "", wantErr: ErrInvalidScriptName},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
-			verified, err := CheckNmapScriptEntry(base, tc.entry)
+			got, err := ResolveScriptEntry(base, tc.entry)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					t.Fatalf("ResolveScriptEntry(%q) = %q, %v; want %v", tc.entry, got, err, tc.wantErr)
 				}
 				return
 			}
-			if err != nil || !verified {
-				t.Fatalf("verified=%v err=%v, want kept and verified", verified, err)
+			if err != nil || got != tc.want {
+				t.Fatalf("ResolveScriptEntry(%q) = %q, %v; want %q", tc.entry, got, err, tc.want)
 			}
 		})
 	}
+	// The longest accepted name is 128 characters.
+	if _, ok := NormalizeScriptEntry(strings.Repeat("a", 128)); !ok {
+		t.Fatal("128-character name rejected")
+	}
 }
 
-func TestCheckNmapScriptEntryWithoutScriptsDir(t *testing.T) {
-	base := t.TempDir() // no scripts directory: names cannot be verified
-	verified, err := CheckNmapScriptEntry(base, "fixture-one")
-	if err != nil || verified {
-		t.Fatalf("verified=%v err=%v, want kept unverified", verified, err)
-	}
-	if _, err := CheckNmapScriptEntry(base, "../x"); !errors.Is(err, ErrInvalidScriptName) {
-		t.Fatalf("invalid name not rejected: %v", err)
+func TestResolveScriptEntryWithoutScriptsDirDropsEverything(t *testing.T) {
+	base := t.TempDir() // no scripts directory: nothing can be verified
+	if _, err := ResolveScriptEntry(base, "fixture-one"); !errors.Is(err, ErrUnknownScript) {
+		t.Fatalf("unverifiable name kept: %v", err)
 	}
 }
 

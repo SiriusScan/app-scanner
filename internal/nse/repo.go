@@ -2,15 +2,18 @@ package nse
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // GitOperations defines the interface for Git operations
@@ -20,30 +23,37 @@ type GitOperations interface {
 	Reset(repoPath string) error
 }
 
-// DefaultGitOps implements GitOperations using real Git commands
+// DefaultGitOps implements GitOperations with the hardened git runner
+// (execGit): non-interactive, protocol allow-listed, hook-free and bounded.
 type DefaultGitOps struct{}
 
 func (g *DefaultGitOps) Clone(repoURL, targetPath string) error {
-	cmd := exec.Command("git", "clone", repoURL, targetPath)
-	if output, err := cmd.CombinedOutput(); err != nil {
+	if err := ValidateRepoURL(repoURL); err != nil {
+		return err
+	}
+	if strings.HasPrefix(targetPath, "-") || hasSpaceOrControl(targetPath) {
+		return fmt.Errorf("invalid clone target %q", targetPath)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultNSEFetchTimeout)
+	defer cancel()
+	parent := filepath.Dir(targetPath)
+	if output, err := execGit(ctx, parent, "clone", "--quiet", "--no-tags", "--no-recurse-submodules", "--", repoURL, targetPath); err != nil {
 		return fmt.Errorf("failed to clone repository: %s: %w", output, err)
 	}
 	return nil
 }
 
 func (g *DefaultGitOps) Fetch(repoPath string) error {
-	cmd := exec.Command("git", "fetch", "origin")
-	cmd.Dir = repoPath
-	if output, err := cmd.CombinedOutput(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultNSEFetchTimeout)
+	defer cancel()
+	if output, err := execGit(ctx, repoPath, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", "origin"); err != nil {
 		return fmt.Errorf("failed to fetch repository: %s: %w", output, err)
 	}
 	return nil
 }
 
 func (g *DefaultGitOps) Reset(repoPath string) error {
-	cmd := exec.Command("git", "reset", "--hard", "origin/main")
-	cmd.Dir = repoPath
-	if output, err := cmd.CombinedOutput(); err != nil {
+	if output, err := execGit(context.Background(), repoPath, "reset", "--quiet", "--hard", "origin/main", "--"); err != nil {
 		return fmt.Errorf("failed to reset repository: %s: %w", output, err)
 	}
 	return nil
@@ -63,6 +73,7 @@ type RepoManager struct {
 	// runGit executes one git command; tests wrap it to observe operations.
 	runGit   func(ctx context.Context, dir string, args ...string) ([]byte, error)
 	updateMu sync.Mutex
+	fetchMu  sync.Mutex
 }
 
 // NewRepoManager creates a new RepoManager instance
@@ -124,9 +135,7 @@ func (rm *RepoManager) updateRepo() error {
 
 	// Check if there are updates
 	commitsPulled := "unknown"
-	cmd := exec.Command("git", "rev-list", "--count", "HEAD..origin/main")
-	cmd.Dir = rm.BasePath
-	output, err := cmd.Output()
+	output, err := execGit(context.Background(), rm.BasePath, "rev-list", "--count", "HEAD..origin/main", "--")
 	if err != nil {
 		slog.Warn("failed to check for updates", "error", err)
 	} else {
@@ -159,14 +168,131 @@ type UpdateResult struct {
 	Changed   bool   // true when the working tree was reset to a new commit
 }
 
-// execGit runs git non-interactively. safe.directory tolerates a checkout
-// owned by another uid (the image tree is owned by the runtime user, but tests
-// and operators may run as someone else).
+// allowedGitProtocols is exported to every git process as GIT_ALLOW_PROTOCOL,
+// so git itself refuses any other transport (ext::, fd::, git://, http://),
+// including for URLs it discovers on its own such as submodules.
+const allowedGitProtocols = "https:ssh:file"
+
+// gitCommandTimeout bounds every git command whose context has no earlier
+// deadline. Network operations use RepoManager.FetchTimeout instead.
+const gitCommandTimeout = 30 * time.Second
+
+var (
+	fullCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	refNamePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$`)
+	scpHostPattern    = regexp.MustCompile(`^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$`)
+)
+
+func hasSpaceOrControl(value string) bool {
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFullCommitSHA reports whether ref is a full 40-hex commit id. Such an
+// NSE_REPO_REF pins the install: the scanner never moves away from it.
+func IsFullCommitSHA(ref string) bool {
+	return fullCommitPattern.MatchString(ref)
+}
+
+// ValidateRepoURL accepts https://, ssh://, file://, scp-style ssh
+// (user@host:path) and absolute local paths. It rejects every other scheme,
+// remote-helper syntax (<transport>::<address>), option-like values and
+// whitespace or control characters.
+func ValidateRepoURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("module repository URL is empty")
+	}
+	if strings.HasPrefix(raw, "-") || hasSpaceOrControl(raw) || strings.Contains(raw, "::") {
+		return fmt.Errorf("invalid module repository URL %q", raw)
+	}
+	lower := strings.ToLower(raw)
+	for _, scheme := range []string{"https://", "ssh://", "file://"} {
+		if strings.HasPrefix(lower, scheme) {
+			if len(raw) == len(scheme) {
+				return fmt.Errorf("invalid module repository URL %q", raw)
+			}
+			return nil
+		}
+	}
+	if strings.Contains(raw, "://") {
+		return fmt.Errorf("module repository URL scheme not allowed (https, ssh, file only): %q", raw)
+	}
+	if filepath.IsAbs(raw) {
+		return nil
+	}
+	// scp-like ssh syntax: [user@]host:path, host without a slash.
+	if host, path, ok := strings.Cut(raw, ":"); ok && path != "" && scpHostPattern.MatchString(host) {
+		return nil
+	}
+	return fmt.Errorf("module repository URL must be https://, ssh://, file://, user@host:path or an absolute path: %q", raw)
+}
+
+// ValidateRepoRef accepts a branch or tag name or a full commit SHA.
+func ValidateRepoRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || hasSpaceOrControl(ref) {
+		return fmt.Errorf("invalid module repository ref %q", ref)
+	}
+	if IsFullCommitSHA(ref) {
+		return nil
+	}
+	if !refNamePattern.MatchString(ref) || strings.Contains(ref, "..") || strings.Contains(ref, "//") ||
+		strings.Contains(ref, "@{") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
+		return fmt.Errorf("invalid module repository ref %q", ref)
+	}
+	return nil
+}
+
+func validCommitArg(commit string) error {
+	if !IsFullCommitSHA(commit) {
+		return fmt.Errorf("invalid commit %q", commit)
+	}
+	return nil
+}
+
+// gitEnv is the environment of every git process: no prompts, no askpass
+// helpers, only allow-listed protocols and batch-mode ssh.
+func gitEnv() []string {
+	env := append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ALLOW_PROTOCOL="+allowedGitProtocols,
+		"GCM_INTERACTIVE=never",
+		"GIT_ASKPASS=",
+		"SSH_ASKPASS=",
+	)
+	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" {
+		env = append(env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	}
+	return env
+}
+
+// gitConfigArgs disables hooks and fsmonitor (both run programs from the
+// repository configuration), the ext:: transport, and tolerates a checkout
+// owned by another uid (a mounted volume) for this one repository only.
+func gitConfigArgs(dir string) []string {
+	return []string{
+		"-c", "safe.directory=" + dir,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.ext.allow=never",
+	}
+}
+
+// execGit runs one hardened git command in dir. Without a deadline on ctx
+// it is bounded by gitCommandTimeout.
 func execGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	full := append([]string{"-c", "safe.directory=" + dir}, args...)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, gitCommandTimeout)
+		defer cancel()
+	}
+	full := append(gitConfigArgs(dir), args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "GIT_ASKPASS=", "SSH_ASKPASS=")
+	cmd.Env = gitEnv()
 	// Remote helpers inherit the output pipes; do not wait on them forever
 	// after the context kills git itself.
 	cmd.WaitDelay = 5 * time.Second
@@ -198,13 +324,17 @@ func (rm *RepoManager) HeadCommit(ctx context.Context) (string, error) {
 	if !rm.isGitRepo() {
 		return "", fmt.Errorf("%s is not a git repository", rm.BasePath)
 	}
-	return rm.git(ctx, "rev-parse", "--verify", "HEAD^{commit}")
+	return rm.git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 }
 
 // FileAtCommit returns a tracked file's content at commit (git show).
 func (rm *RepoManager) FileAtCommit(ctx context.Context, commit, path string) ([]byte, error) {
-	if commit == "" || strings.HasPrefix(commit, "-") {
-		return nil, fmt.Errorf("invalid commit %q", commit)
+	if err := validCommitArg(commit); err != nil {
+		return nil, err
+	}
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if path == "" || strings.HasPrefix(clean, "../") || clean == ".." || filepath.IsAbs(path) || hasSpaceOrControl(path) {
+		return nil, fmt.Errorf("invalid repository path %q", path)
 	}
 	run := rm.runGit
 	if run == nil {
@@ -214,20 +344,32 @@ func (rm *RepoManager) FileAtCommit(ctx context.Context, commit, path string) ([
 	if err != nil {
 		return nil, err
 	}
-	return run(ctx, dir, "show", commit+":"+filepath.ToSlash(filepath.Clean(path)))
+	return run(ctx, dir, "show", commit+":"+clean)
+}
+
+// PathAtCommit reports whether a tracked path exists at commit.
+func (rm *RepoManager) PathAtCommit(ctx context.Context, commit, path string) (bool, error) {
+	if err := validCommitArg(commit); err != nil {
+		return false, err
+	}
+	out, err := rm.git(ctx, "ls-tree", "--name-only", commit, "--", filepath.ToSlash(filepath.Clean(path)))
+	if err != nil {
+		return false, err
+	}
+	return out != "", nil
 }
 
 // IsAncestor reports whether ancestor is reachable from descendant. Unknown
 // objects return an error.
 func (rm *RepoManager) IsAncestor(ctx context.Context, ancestor, descendant string) (bool, error) {
-	if ancestor == "" || descendant == "" || strings.HasPrefix(ancestor, "-") || strings.HasPrefix(descendant, "-") {
+	if validCommitArg(ancestor) != nil || validCommitArg(descendant) != nil {
 		return false, fmt.Errorf("invalid commit")
 	}
 	if ancestor == descendant {
 		return true, nil
 	}
-	if _, err := rm.git(ctx, "cat-file", "-e", ancestor+"^{commit}"); err != nil {
-		return false, err
+	if !rm.hasCommit(ctx, ancestor) {
+		return false, fmt.Errorf("unknown commit %s", ShortCommit(ancestor))
 	}
 	_, err := rm.git(ctx, "merge-base", "--is-ancestor", ancestor, descendant)
 	if err == nil {
@@ -240,9 +382,40 @@ func (rm *RepoManager) IsAncestor(ctx context.Context, ancestor, descendant stri
 	return false, err
 }
 
+func (rm *RepoManager) hasCommit(ctx context.Context, commit string) bool {
+	if validCommitArg(commit) != nil {
+		return false
+	}
+	_, err := rm.git(ctx, "cat-file", "-e", commit+"^{commit}")
+	return err == nil
+}
+
+// fetchSource returns the validated remote and ref Fetch uses.
+func (rm *RepoManager) fetchSource() (source, ref string, err error) {
+	ref = strings.TrimSpace(rm.Ref)
+	if ref == "" {
+		ref = DefaultNSERepoRef
+	}
+	if err = ValidateRepoRef(ref); err != nil {
+		return "", "", err
+	}
+	// NSE_REPO_URL is authoritative; fall back to the clone's origin remote
+	// (its URL is still subject to GIT_ALLOW_PROTOCOL).
+	source = strings.TrimSpace(rm.RepoURL)
+	if source == "" {
+		return "origin", ref, nil
+	}
+	if err = ValidateRepoURL(source); err != nil {
+		return "", "", err
+	}
+	return source, ref, nil
+}
+
 // Fetch downloads the configured ref from the configured URL without touching
 // the working tree and returns the fetched commit. It is bounded by
-// FetchTimeout and never prompts for credentials.
+// FetchTimeout and never prompts for credentials. A full commit SHA ref is a
+// pin: it is returned as-is when the object is already present and fetched by
+// id otherwise, so a pinned install never moves.
 func (rm *RepoManager) Fetch(ctx context.Context) (string, error) {
 	if !rm.AutoUpdate {
 		return "", ErrAutoUpdateDisabled
@@ -250,17 +423,16 @@ func (rm *RepoManager) Fetch(ctx context.Context) (string, error) {
 	if !rm.isGitRepo() {
 		return "", fmt.Errorf("%s is not a git repository", rm.BasePath)
 	}
-	ref := strings.TrimSpace(rm.Ref)
-	if ref == "" {
-		ref = DefaultNSERepoRef
+	source, ref, err := rm.fetchSource()
+	if err != nil {
+		return "", err
 	}
-	// NSE_REPO_URL is authoritative; fall back to the clone's origin.
-	source := strings.TrimSpace(rm.RepoURL)
-	if source == "" {
-		source = "origin"
-	}
-	if strings.HasPrefix(ref, "-") || strings.HasPrefix(source, "-") {
-		return "", fmt.Errorf("invalid module repository source %q ref %q", source, ref)
+	// One fetch at a time: concurrent fetches race on FETCH_HEAD.
+	rm.fetchMu.Lock()
+	defer rm.fetchMu.Unlock()
+	pinned := IsFullCommitSHA(ref)
+	if pinned && rm.hasCommit(ctx, ref) {
+		return ref, nil
 	}
 	timeout := rm.FetchTimeout
 	if timeout <= 0 {
@@ -268,30 +440,84 @@ func (rm *RepoManager) Fetch(ctx context.Context) (string, error) {
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if _, err := rm.git(fetchCtx, "fetch", "--quiet", "--no-tags", source, ref); err != nil {
+	if _, err := rm.git(fetchCtx, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", source, ref); err != nil {
 		return "", err
 	}
-	return rm.git(ctx, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	if pinned {
+		if !rm.hasCommit(ctx, ref) {
+			return "", fmt.Errorf("pinned commit %s is not available from the module repository", ShortCommit(ref))
+		}
+		return ref, nil
+	}
+	return rm.git(ctx, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}")
 }
 
 // ResetTo checks out commit as a detached HEAD and hard-resets the tracked
 // tree to it. It never runs git clean: untracked files (user-created scripts
 // materialized by the catalog sync) survive.
 func (rm *RepoManager) ResetTo(ctx context.Context, commit string) error {
-	if commit == "" || strings.HasPrefix(commit, "-") {
-		return fmt.Errorf("invalid commit %q", commit)
+	if err := validCommitArg(commit); err != nil {
+		return err
 	}
 	if _, err := rm.git(ctx, "symbolic-ref", "-q", "HEAD"); err == nil {
 		if _, err := rm.git(ctx, "checkout", "--quiet", "--detach"); err != nil {
 			return err
 		}
 	}
-	_, err := rm.git(ctx, "reset", "--quiet", "--hard", commit)
+	_, err := rm.git(ctx, "reset", "--quiet", "--hard", commit, "--")
 	return err
 }
 
-// Update fetches the configured ref and resets the tree to it. Failures leave
-// the existing tree untouched and usable; callers should log them as warnings.
+// maxValidatedManifestBytes bounds the manifests read during validation.
+const maxValidatedManifestBytes = 16 << 20
+
+// ValidateRevision checks a fetched commit before it is activated: the root
+// manifest.json must parse with a scripts object, and scribe/manifest.json,
+// when the commit has one, must parse as a JSON object. It reads the commit
+// from the object store (git show), never the working tree.
+func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) error {
+	data, err := rm.FileAtCommit(ctx, commit, ManifestFile)
+	if err != nil {
+		return fmt.Errorf("read %s at %s: %w", ManifestFile, ShortCommit(commit), err)
+	}
+	if len(data) > maxValidatedManifestBytes {
+		return fmt.Errorf("%s at %s is too large", ManifestFile, ShortCommit(commit))
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return fmt.Errorf("parse %s at %s: %w", ManifestFile, ShortCommit(commit), err)
+	}
+	if manifest.Scripts == nil {
+		return fmt.Errorf("%s at %s has no scripts object", ManifestFile, ShortCommit(commit))
+	}
+	const scribeManifest = "scribe/manifest.json"
+	exists, err := rm.PathAtCommit(ctx, commit, scribeManifest)
+	if err != nil {
+		return fmt.Errorf("list %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+	}
+	if !exists {
+		return nil
+	}
+	data, err = rm.FileAtCommit(ctx, commit, scribeManifest)
+	if err != nil {
+		return fmt.Errorf("read %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+	}
+	if len(data) > maxValidatedManifestBytes {
+		return fmt.Errorf("%s at %s is too large", scribeManifest, ShortCommit(commit))
+	}
+	var scribe struct {
+		SchemaVersion int                        `json:"schema_version"`
+		Modules       map[string]json.RawMessage `json:"modules"`
+	}
+	if err := json.Unmarshal(data, &scribe); err != nil {
+		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+	}
+	return nil
+}
+
+// Update fetches the configured ref, validates it and resets the tree to it.
+// Failures leave the existing tree untouched and usable; callers should log
+// them as warnings.
 func (rm *RepoManager) Update(ctx context.Context) (UpdateResult, error) {
 	rm.updateMu.Lock()
 	defer rm.updateMu.Unlock()
@@ -305,7 +531,13 @@ func (rm *RepoManager) Update(ctx context.Context) (UpdateResult, error) {
 	if target == result.OldCommit {
 		return result, nil
 	}
+	if err = rm.ValidateRevision(ctx, target); err != nil {
+		return result, err
+	}
 	if err = rm.ResetTo(ctx, target); err != nil {
+		if result.OldCommit != "" {
+			_ = rm.ResetTo(ctx, result.OldCommit)
+		}
 		return result, err
 	}
 	result.NewCommit, err = rm.HeadCommit(ctx)

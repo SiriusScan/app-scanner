@@ -60,6 +60,15 @@ type SyncReport struct {
 	Skipped   int      // invalid manifest entries skipped
 	Failed    int      // scripts whose stored content could not be used
 	SkipNotes []string // one human-readable reason per skipped entry
+	// Removed counts repository scripts removed upstream whose unedited
+	// entry and stored body were deleted from the catalog.
+	Removed int
+	// Retained counts repository scripts removed upstream that were kept
+	// because the user modified their stored body.
+	Retained int
+	// KeptNotes names every script whose user-modified body was kept (over a
+	// newer repository body or after removal upstream).
+	KeptNotes []string
 }
 
 type skippedEntry struct{ repository, id, reason string }
@@ -232,6 +241,10 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 				skip(fmt.Sprintf("duplicate canonical script ID %q (also %q in %q)", canonical, other.rawID, other.repository))
 				continue
 			}
+			if err := catalogScriptPath(script.Path); err != nil {
+				skip(err.Error())
+				continue
+			}
 			path, err := safeScriptPath(repoPath, script.Path)
 			if err != nil {
 				skip(err.Error())
@@ -251,6 +264,22 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 		}
 	}
 	return scripts, first, skipped, notes, nil
+}
+
+// catalogScriptPath limits catalog sync to NSE files under scripts/: the
+// cleaned path must be scripts/<...>.nse with no .git component, so the sync
+// can never read or write repository metadata or arbitrary files.
+func catalogScriptPath(path string) error {
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if !strings.HasPrefix(clean, "scripts/") || !strings.HasSuffix(clean, ".nse") || len(clean) <= len("scripts/.nse") {
+		return fmt.Errorf("script path %q must be scripts/<name>.nse", path)
+	}
+	for _, component := range strings.Split(clean, "/") {
+		if strings.EqualFold(component, ".git") {
+			return fmt.Errorf("script path %q enters .git", path)
+		}
+	}
+	return nil
 }
 
 func safeScriptPath(base, path string) (string, error) {
@@ -339,8 +368,28 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 				if found {
 					return report, fmt.Errorf("script %q changes repository ownership from %q to %q", id, source.Repository, candidate.repository)
 				}
+				// Removed upstream: drop the entry and its unedited body; keep
+				// (and report) a body the user modified.
+				removal, err := sm.removedUpstream(ctx, id, rawID, entries[rawID], source, opts, expected)
+				if err != nil {
+					return report, fmt.Errorf("script %q: %w", id, err)
+				}
+				if removal.keep {
+					report.Retained++
+					report.KeptNotes = append(report.KeptNotes, id)
+					if removal.path != "" && removal.body != "" {
+						// The tracked file left with the upstream commit; keep
+						// the user's script runnable.
+						files = append(files, scriptFile{path: removal.path, content: removal.body})
+					}
+					continue
+				}
 				delete(entries, rawID)
 				delete(ids, id)
+				if removal.contentKey != "" {
+					updates[removal.contentKey] = nil
+				}
+				report.Removed++
 			}
 		}
 		sorted := make([]string, 0, len(candidates))
@@ -489,6 +538,68 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 		return report, errors.Join(failures...)
 	}
 	return SyncReport{}, fmt.Errorf("NSE catalog changed during synchronization; retry later")
+}
+
+// upstreamRemoval is the disposition of a repository-owned catalog entry
+// whose script no longer exists upstream.
+type upstreamRemoval struct {
+	keep       bool   // the stored body was modified by the user
+	contentKey string // key holding the stored body ("" when none)
+	body       string // stored body, for keeping a kept script runnable
+	path       string // safe on-disk path for a kept body ("" when unsafe)
+}
+
+// removedUpstream decides whether a repository-owned entry removed upstream
+// is unedited (removed with its body) or user-modified (kept). A body is
+// unedited when it still hashes to the envelope's repoSha256, or, for legacy
+// envelopes without a hash, when it equals the file at the commit checked out
+// before this update. A body that cannot be classified is kept.
+func (sm *SyncManager) removedUpstream(ctx context.Context, id, rawID string, entry json.RawMessage, source catalogSource, opts SyncOptions, expected map[string]*string) (upstreamRemoval, error) {
+	var removal upstreamRemoval
+	content, contentKey, err := sm.readCandidateContent(ctx, id, []string{rawID}, expected)
+	if err != nil {
+		return removal, err
+	}
+	if content == nil {
+		return removal, nil
+	}
+	removal.contentKey = contentKey
+	body, err := extractScriptContent(*content)
+	if err != nil {
+		removal.keep = true
+		return removal, nil
+	}
+	var meta struct {
+		RepoSHA256 string `json:"repoSha256"`
+	}
+	if strings.HasPrefix(strings.TrimSpace(*content), "{") {
+		_ = json.Unmarshal([]byte(*content), &meta)
+	}
+	var fields struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(entry, &fields)
+	repoPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", source.Repository))
+	unedited := false
+	switch {
+	case meta.RepoSHA256 != "":
+		unedited = bodyDigest(body) == meta.RepoSHA256
+	case opts.PreviousCommits[repoPath] != "" && catalogScriptPath(fields.Path) == nil:
+		manager := NewRepoManager(repoPath, "")
+		manager.runGit = sm.repoManager.runGit
+		old, readErr := manager.FileAtCommit(ctx, opts.PreviousCommits[repoPath], fields.Path)
+		unedited = readErr == nil && string(old) == body
+	}
+	if unedited {
+		return removal, nil
+	}
+	removal.keep, removal.body = true, body
+	if catalogScriptPath(fields.Path) == nil && filepath.Base(repoPath) == source.Repository {
+		if path, pathErr := safeScriptPath(repoPath, fields.Path); pathErr == nil {
+			removal.path = path
+		}
+	}
+	return removal, nil
 }
 
 type precedence int

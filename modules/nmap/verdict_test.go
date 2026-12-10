@@ -118,9 +118,13 @@ func TestScriptArgs(t *testing.T) {
 	}
 }
 
-func TestNmapScriptRulesDropsScribeEntries(t *testing.T) {
-	got := nmapScriptRules([]string{"fixture-a", "scribe:module-one", " ", "SCRIBE:module-two", "fixture-b.nse"})
-	if !slices.Equal(got, []string{"fixture-a", "fixture-b.nse"}) {
+func TestNmapScriptRulesKeepOnlySingleScriptNames(t *testing.T) {
+	got := nmapScriptRules([]string{
+		"fixture-a", "scribe:module-one", " ", "SCRIBE:module-two", "fixture-b.nse", "sirius:defaults",
+		"a,b", "default and safe", "(vuln or auth)", "--script-args=x", "-oN", "../x", "dir/x", "x y",
+		strings.Repeat("a", 129), "fixture+c",
+	})
+	if !slices.Equal(got, []string{"fixture-a", "fixture-b", "fixture+c"}) {
 		t.Fatalf("nmapScriptRules = %q", got)
 	}
 }

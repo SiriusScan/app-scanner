@@ -7,13 +7,31 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
 )
 
-// scribeModulePrefix marks a Scribe module id in a template's enabled_scripts.
-const scribeModulePrefix = "scribe:"
+const (
+	// scribeModulePrefix marks a Scribe module id in a template's enabled_scripts.
+	scribeModulePrefix = "scribe:"
+	// defaultsSelectionEntry opts a custom template into the default-flagged
+	// modules (defaults.json scripts and enabled_by_default Scribe modules)
+	// without selecting "*". It is neither an NSE script nor a Scribe module.
+	defaultsSelectionEntry = "sirius:defaults"
+	// wildcardSelectionEntry expands to the curated NSE set plus defaults.
+	wildcardSelectionEntry = "*"
+)
+
+// scribeIDPattern is the module id grammar of the Scribe manifest.
+var scribeIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+
+// scribeSelectionResolver resolves Scribe module ids against the loaded
+// catalog at admission. *scribeRuntime implements it.
+type scribeSelectionResolver interface {
+	resolveScribeSelection(ctx context.Context, explicit []string, includeDefaults bool) (selected, dropped []string)
+}
 
 // moduleRepoPath returns the module repository checkout read at admission.
 // Tests replace it with a temporary directory.
@@ -27,14 +45,20 @@ type admittedScanPlan struct {
 	// a scribe: entry. For a template it is validated, has "*" expanded and,
 	// with includeDefaultModules, the module repo's default scripts appended.
 	scriptSelection []string
-	// scribeSelection holds the Scribe module ids the template selected
-	// explicitly, with the scribe: prefix stripped.
+	// scribeSelection holds the Scribe module ids this scan runs: the
+	// template's valid scribe: entries that exist in the catalog followed, with
+	// includeDefaultModules, by the catalog's enabled_by_default modules.
 	scribeSelection []string
 	// includeDefaultModules is true when the template is a system template or
-	// selects "*": default-flagged modules then run in addition to its list.
+	// lists "*" or sirius:defaults: default-flagged modules then run in
+	// addition to its list.
 	includeDefaultModules bool
-	agentOnly             bool
-	digest                string
+	// droppedNSE and droppedScribe record entries removed at admission
+	// (invalid, unknown or missing). They are reported, never fatal.
+	droppedNSE    []string
+	droppedScribe []string
+	agentOnly     bool
+	digest        string
 }
 
 type templateAdmissionError struct {
@@ -51,6 +75,13 @@ func (e *templateAdmissionError) Unwrap() error { return e.cause }
 type templateLookup func(context.Context, string) (*Template, error)
 
 func resolveScanPlan(ctx context.Context, options ScanOptions, lookup templateLookup) (admittedScanPlan, error) {
+	return resolveScanPlanWithModules(ctx, options, lookup, nil)
+}
+
+// resolveScanPlanWithModules resolves the template and both module
+// selections once, at admission. With a nil scribe resolver the valid
+// scribe: entries are kept unverified and no default modules are added.
+func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup templateLookup, scribeModules scribeSelectionResolver) (admittedScanPlan, error) {
 	var plan admittedScanPlan
 	if err := ctx.Err(); err != nil {
 		return plan, err
@@ -75,15 +106,27 @@ func resolveScanPlan(ctx context.Context, options ScanOptions, lookup templateLo
 				return plan, &templateAdmissionError{templateID: options.TemplateID, cause: err}
 			}
 		}
-		plan.includeDefaultModules = template.Type == SystemTemplate || selectsAllScripts(template.EnabledScripts)
-		nseEntries, scribeEntries := splitModuleSelection(template.EnabledScripts)
-		plan.scribeSelection = scribeEntries
-		plan.scriptSelection = resolveNSESelection(template.ID, nseEntries, plan.includeDefaultModules, moduleRepoPath())
+		split := splitModuleSelection(template.EnabledScripts)
+		plan.includeDefaultModules = template.Type == SystemTemplate || split.wildcard || split.defaults
+		plan.scriptSelection, plan.droppedNSE = resolveNSESelection(template.ID, split.nse, plan.includeDefaultModules, moduleRepoPath())
+		for _, id := range split.invalidScribe {
+			slog.Warn("Dropping invalid Scribe module id from scan plan", "template_id", template.ID, "module_id", id)
+		}
+		plan.droppedScribe = append(plan.droppedScribe, split.invalidScribe...)
+		if scribeModules != nil {
+			selected, dropped := scribeModules.resolveScribeSelection(ctx, split.scribe, plan.includeDefaultModules)
+			plan.scribeSelection = selected
+			plan.droppedScribe = append(plan.droppedScribe, dropped...)
+		} else {
+			plan.scribeSelection = split.scribe
+		}
 	}
 	plan.currentScanOptions = cloneScanOptions(options)
 
 	// Use a fixed representation of the effective options and preserve slice
 	// order. Descriptive metadata and the host-local port override are excluded.
+	// Both module lists are the resolved selections (defaults added, unknown
+	// entries dropped), so the digest identifies what this scan actually runs.
 	encoded, err := json.Marshal(struct {
 		Options         ScanOptions `json:"options"`
 		Scripts         []string    `json:"scripts"`
@@ -134,82 +177,87 @@ func validateNamedNetworkPlan(scanTypes, selection []string) error {
 	return fmt.Errorf("template has no supported network phase")
 }
 
-// splitModuleSelection separates a template's enabled_scripts into NSE rules
-// and Scribe module ids (scribe: prefix stripped). Blank entries and blank
-// Scribe ids are dropped. Relative order is kept in both lists.
-func splitModuleSelection(entries []string) (nse []string, scribe []string) {
+// moduleSelectionSplit is a template's enabled_scripts sorted by kind.
+type moduleSelectionSplit struct {
+	nse           []string // NSE entries, including "*", not yet validated
+	scribe        []string // valid Scribe ids, scribe: prefix stripped, deduplicated
+	invalidScribe []string // ids of scribe: entries that are not valid module ids
+	wildcard      bool     // "*" was listed
+	defaults      bool     // sirius:defaults was listed
+}
+
+// splitModuleSelection separates NSE entries from scribe:<id> entries and
+// the reserved sirius:defaults entry, which reaches neither nmap nor the
+// Scribe catalog. Blank entries are ignored; relative order is kept.
+func splitModuleSelection(entries []string) moduleSelectionSplit {
+	var split moduleSelectionSplit
+	seen := map[string]bool{}
 	for _, entry := range entries {
 		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		if len(entry) >= len(scribeModulePrefix) && strings.EqualFold(entry[:len(scribeModulePrefix)], scribeModulePrefix) {
-			if id := strings.TrimSpace(entry[len(scribeModulePrefix):]); id != "" {
-				scribe = append(scribe, id)
+		switch {
+		case entry == "":
+		case strings.EqualFold(entry, defaultsSelectionEntry):
+			split.defaults = true
+		case len(entry) >= len(scribeModulePrefix) && strings.EqualFold(entry[:len(scribeModulePrefix)], scribeModulePrefix):
+			id := strings.TrimSpace(entry[len(scribeModulePrefix):])
+			if id == "" {
+				continue
 			}
-			continue
+			if !scribeIDPattern.MatchString(id) {
+				split.invalidScribe = append(split.invalidScribe, id)
+				continue
+			}
+			if !seen[id] {
+				seen[id] = true
+				split.scribe = append(split.scribe, id)
+			}
+		default:
+			if entry == wildcardSelectionEntry {
+				split.wildcard = true
+			}
+			split.nse = append(split.nse, entry)
 		}
-		nse = append(nse, entry)
 	}
-	return nse, scribe
+	return split
 }
 
-func selectsAllScripts(entries []string) bool {
+// resolveNSESelection turns a template's NSE entries into the script names
+// nmap receives. "*" expands to the curated wildcard set. Every other entry
+// must normalise to one bare name with a script file in the module repo;
+// anything else (unknown names, categories, expressions, comma lists,
+// options, paths) is dropped with a warning and never reaches --script.
+// With includeDefaults the repo's default scripts are appended. The result
+// may be empty, which means service detection only.
+func resolveNSESelection(templateID string, entries []string, includeDefaults bool, basePath string) (selection, dropped []string) {
+	var candidates []string
 	for _, entry := range entries {
-		if strings.TrimSpace(entry) == "*" {
-			return true
+		if entry == wildcardSelectionEntry {
+			candidates = append(candidates, nse.CuratedWildcardScripts()...)
+			continue
 		}
+		candidates = append(candidates, entry)
 	}
-	return false
-}
-
-// resolveNSESelection turns a template's NSE entries into the rules nmap
-// receives. "*" expands to the curated wildcard set; entries nmap cannot
-// resolve are dropped with a warning (they would make nmap exit and fail the
-// whole run); with includeDefaults the module repo's default scripts are
-// appended. The result may be empty, which means service detection only.
-func resolveNSESelection(templateID string, entries []string, includeDefaults bool, basePath string) []string {
-	var expanded []string
-	for _, entry := range entries {
-		// nmap separates top-level rules with commas.
-		for _, rule := range strings.Split(entry, ",") {
-			rule = strings.TrimSpace(rule)
-			switch {
-			case rule == "":
-			case rule == "*":
-				expanded = nse.AppendUniqueScripts(expanded, nse.CuratedWildcardScripts()...)
-			default:
-				expanded = nse.AppendUniqueScripts(expanded, rule)
-			}
-		}
-	}
-
-	selection := make([]string, 0, len(expanded))
-	unverified := 0
-	for _, rule := range expanded {
-		verified, err := nse.CheckNmapScriptEntry(basePath, rule)
+	seen := map[string]bool{}
+	for _, entry := range candidates {
+		name, err := nse.ResolveScriptEntry(basePath, entry)
 		if err != nil {
 			reason := "script not found in module repository"
 			if errors.Is(err, nse.ErrInvalidScriptName) {
-				reason = "not a bare script name"
+				reason = "not a single bare script name"
 			}
-			slog.Warn("dropping NSE script from scan plan", "template_id", templateID, "script", rule, "reason", reason)
+			slog.Warn("dropping NSE entry from scan plan", "template_id", templateID, "entry", entry, "reason", reason)
+			dropped = append(dropped, entry)
 			continue
 		}
-		if !verified {
-			unverified++
+		if !seen[name] {
+			seen[name] = true
+			selection = append(selection, name)
 		}
-		selection = append(selection, rule)
 	}
-	if unverified > 0 {
-		slog.Warn("module scripts directory unavailable; NSE names not verified",
-			"template_id", templateID, "scripts_dir", nse.ScriptsDir(basePath), "unverified", unverified)
-	}
-
 	if includeDefaults {
 		selection = nse.AppendUniqueScripts(selection, nse.LoadDefaultNSEScripts(basePath)...)
 	}
-	return selection
+	return selection, dropped
 }
 
 // configureNmap hands the adapter a private copy of the admitted NSE

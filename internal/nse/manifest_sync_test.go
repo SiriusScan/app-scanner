@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -73,37 +74,127 @@ func TestCatalogPreservesCustomEntriesAndEveryRepository(t *testing.T) {
 	}
 }
 
-func TestCatalogPrunesOnlyOwnedEntriesAndRetainsOverrides(t *testing.T) {
-	sm, kv, dir := catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one", "removed": "-- remove"}})
-	if err := sm.Sync(context.Background()); err != nil {
+func TestCatalogRemovesUneditedUpstreamRemovalsAndKeepsUserEdits(t *testing.T) {
+	ctx := context.Background()
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one", "removed": "-- remove", "edited": "-- edited v1"}})
+	if err := sm.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The user edits one repository script in the UI (body changes, the
+	// recorded repository hash does not).
+	var edited map[string]any
+	if err := json.Unmarshal([]byte(kv.snapshot()[templates.NseScriptKey("edited")]), &edited); err != nil {
+		t.Fatal(err)
+	}
+	edited["content"] = "-- user edit"
+	data, _ := json.Marshal(edited)
+	kv.SetValue(ctx, templates.NseScriptKey("edited"), string(data))
+
 	root, entries, _ := decodeCatalog(t, kv)
 	entries["legacy"] = json.RawMessage(`{"name":"legacy","path":"legacy.nse","protocol":"*"}`)
 	root["scripts"], _ = json.Marshal(entries)
-	data, _ := json.Marshal(root)
-	kv.SetValue(context.Background(), ValKeyManifestKey, string(data))
+	data, _ = json.Marshal(root)
+	kv.SetValue(ctx, ValKeyManifestKey, string(data))
+
+	// Upstream removes both scripts.
+	os.Remove(filepath.Join(dir, "alpha", "scripts", "removed.nse"))
+	os.Remove(filepath.Join(dir, "alpha", "scripts", "edited.nse"))
 	writeRepoFixture(t, dir, "alpha", map[string]string{"one": "-- one"})
-	if err := sm.Sync(context.Background()); err != nil {
+	report, err := sm.SyncWithOptions(ctx, SyncOptions{})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if report.Removed != 1 || report.Retained != 1 || !slices.Contains(report.KeptNotes, "edited") {
+		t.Fatalf("report = %+v", report)
 	}
 	_, entries, _ = decodeCatalog(t, kv)
 	if _, exists := entries["removed"]; exists {
-		t.Fatal("stale owned index entry survived")
+		t.Fatal("unedited script removed upstream survived in the catalog")
+	}
+	if _, exists := kv.snapshot()[templates.NseScriptKey("removed")]; exists {
+		t.Fatal("unedited body of a script removed upstream was kept")
+	}
+	if _, exists := entries["edited"]; !exists {
+		t.Fatal("user-modified script removed upstream was dropped from the catalog")
+	}
+	if !strings.Contains(kv.snapshot()[templates.NseScriptKey("edited")], "-- user edit") {
+		t.Fatal("user-modified body was not kept")
+	}
+	if body, err := os.ReadFile(filepath.Join(dir, "alpha", "scripts", "edited.nse")); err != nil || string(body) != "-- user edit" {
+		t.Fatalf("kept script is not runnable on disk: %q %v", body, err)
 	}
 	if _, exists := entries["legacy"]; !exists {
 		t.Fatal("unclassified legacy entry was pruned")
 	}
-	if _, exists := kv.snapshot()[templates.NseScriptKey("removed")]; !exists {
-		t.Fatal("possible user override was deleted")
-	}
-	kv.SetValue(context.Background(), ValKeyRepoManifestKey, `{"repositories":[]}`)
-	if err := sm.Sync(context.Background()); err != nil {
+
+	// Dropping the whole repository applies the same rule.
+	kv.SetValue(ctx, ValKeyRepoManifestKey, `{"repositories":[]}`)
+	if report, err = sm.SyncWithOptions(ctx, SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	_, entries, _ = decodeCatalog(t, kv)
-	if len(entries) != 1 || entries["legacy"] == nil {
-		t.Fatalf("removed repo pruning = %v", entries)
+	if len(entries) != 2 || entries["legacy"] == nil || entries["edited"] == nil || report.Removed != 1 {
+		t.Fatalf("removed repo pruning = %v, report %+v", entries, report)
+	}
+}
+
+// A legacy envelope without repoSha256 is unedited when it equals the file
+// at the commit checked out before the update.
+func TestCatalogRemovalComparesLegacyEnvelopesWithPreviousCommit(t *testing.T) {
+	ctx := context.Background()
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one", "legacy-body": "-- legacy"}})
+	if err := sm.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the hashed envelope with a pre-hash legacy raw body.
+	kv.SetValue(ctx, templates.NseScriptKey("legacy-body"), "-- legacy")
+	var asked []string
+	sm.repoManager.runGit = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		asked = append(asked, strings.Join(args, " "))
+		if len(args) == 2 && args[0] == "show" && args[1] == strings.Repeat("a", 40)+":scripts/legacy-body.nse" {
+			return []byte("-- legacy"), nil
+		}
+		return nil, errors.New("unexpected git call")
+	}
+	os.Remove(filepath.Join(dir, "alpha", "scripts", "legacy-body.nse"))
+	writeRepoFixture(t, dir, "alpha", map[string]string{"one": "-- one"})
+	report, err := sm.SyncWithOptions(ctx, SyncOptions{PreviousCommits: map[string]string{filepath.Join(dir, "alpha"): strings.Repeat("a", 40)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Removed != 1 || report.Retained != 0 {
+		t.Fatalf("report = %+v (git calls %q)", report, asked)
+	}
+	if _, exists := kv.snapshot()[templates.NseScriptKey("legacy-body")]; exists {
+		t.Fatal("unedited legacy body was kept")
+	}
+}
+
+func TestCatalogReadsOnlyNSEFilesUnderScripts(t *testing.T) {
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{"alpha": {"one": "-- one"}})
+	repo := filepath.Join(dir, "alpha")
+	os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("not a script"), 0o644)
+	os.WriteFile(filepath.Join(repo, ".git", "config"), []byte("[core]"), 0o644)
+	os.WriteFile(filepath.Join(repo, "scripts", "readme.txt"), []byte("text"), 0o644)
+	manifest := `{"name":"alpha","version":"1","scripts":{
+		"one":{"name":"one","path":"scripts/one.nse","protocol":"*"},
+		"outside":{"name":"outside","path":"notes.txt","protocol":"*"},
+		"gitmeta":{"name":"gitmeta","path":".git/config","protocol":"*"},
+		"nested-git":{"name":"nested-git","path":"scripts/.git/x.nse","protocol":"*"},
+		"text":{"name":"text","path":"scripts/readme.txt","protocol":"*"}}}`
+	os.WriteFile(filepath.Join(repo, ManifestFile), []byte(manifest), 0o644)
+	report, err := sm.SyncWithOptions(context.Background(), SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, entries, _ := decodeCatalog(t, kv)
+	if len(entries) != 1 || entries["one"] == nil || report.Skipped != 4 {
+		t.Fatalf("entries = %v, report %+v", entries, report)
+	}
+	for _, id := range []string{"outside", "gitmeta", "nested-git", "text"} {
+		if _, exists := kv.snapshot()[templates.NseScriptKey(id)]; exists {
+			t.Fatalf("%s was read into the catalog", id)
+		}
 	}
 }
 

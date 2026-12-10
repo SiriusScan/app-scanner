@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
-	"sort"
 	"strings"
 	"time"
 
@@ -39,10 +38,20 @@ type Options struct {
 	Concurrency int
 	// HostConcurrency bounds concurrent scripts per host (default 2).
 	HostConcurrency int
-	// MaxParallelHosts bounds concurrent RunForHost calls (default 2), which
-	// caps total VMs at MaxParallelHosts*Concurrency.
+	// MaxParallelHosts bounds concurrent RunForHost calls. Zero uses the
+	// process-wide limit (DefaultMaxParallelHosts, shared by every runner in
+	// the process), which caps total VMs at that limit times Concurrency.
 	MaxParallelHosts int
 }
+
+// DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
+// runs. Scans run up to ten hosts at once; at most this many of them execute
+// Scribe modules at the same time and the rest wait their turn.
+const DefaultMaxParallelHosts = 2
+
+// processHostSlots is shared by every Runner built without an explicit
+// MaxParallelHosts, so the cap holds across scans and run snapshots.
+var processHostSlots = make(chan struct{}, DefaultMaxParallelHosts)
 
 func (o Options) withDefaults() Options {
 	if o.CPU == 0 {
@@ -59,9 +68,6 @@ func (o Options) withDefaults() Options {
 	}
 	if o.HostConcurrency <= 0 || o.HostConcurrency > o.Concurrency {
 		o.HostConcurrency = min(2, o.Concurrency)
-	}
-	if o.MaxParallelHosts <= 0 {
-		o.MaxParallelHosts = 2
 	}
 	return o
 }
@@ -106,7 +112,10 @@ type Summary struct {
 	Cancelled int
 	Records   int
 	Missing   []string
-	Failures  []string
+	// Unsupported lists modules skipped because they request a capability
+	// this engine does not register.
+	Unsupported []string
+	Failures    []string
 }
 
 // Runner executes catalog modules. It is safe for concurrent use.
@@ -147,9 +156,13 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 		httpClient.Close()
 		return nil, fmt.Errorf("create scribe engine: %w", err)
 	}
+	slots := processHostSlots
+	if options.MaxParallelHosts > 0 {
+		slots = make(chan struct{}, options.MaxParallelHosts)
+	}
 	return &Runner{
 		catalog: catalog, engine: engine, http: httpClient, functions: functions,
-		slots: make(chan struct{}, options.MaxParallelHosts), version: EngineVersion(),
+		slots: slots, version: EngineVersion(),
 	}, nil
 }
 
@@ -185,26 +198,11 @@ func (r *Runner) SourceVersion() string {
 	return r.version + "+" + commit
 }
 
-// Resolve returns the modules a selection names, plus unknown explicit IDs.
+// Resolve returns the modules a selection names, in selection order followed
+// by the defaults, plus the explicit IDs the catalog does not hold.
 func (r *Runner) Resolve(selection Selection) (modules []Module, missing []string) {
-	ids := map[string]bool{}
-	for _, id := range selection.IDs {
-		id = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "scribe:"))
-		if id != "" {
-			ids[id] = true
-		}
-	}
-	if selection.IncludeDefaults {
-		for _, id := range r.catalog.Defaults() {
-			ids[id] = true
-		}
-	}
-	sorted := make([]string, 0, len(ids))
-	for id := range ids {
-		sorted = append(sorted, id)
-	}
-	sort.Strings(sorted)
-	for _, id := range sorted {
+	ids, missing := r.catalog.ResolveSelection(selection.IDs, selection.IncludeDefaults)
+	for _, id := range ids {
 		if module, ok := r.catalog.Lookup(id); ok {
 			modules = append(modules, module)
 		} else {
@@ -212,6 +210,18 @@ func (r *Runner) Resolve(selection Selection) (modules []Module, missing []strin
 		}
 	}
 	return modules, missing
+}
+
+// unsupportedCapabilities returns the capabilities a module requests that
+// the engine does not register.
+func (r *Runner) unsupportedCapabilities(module Module) []string {
+	var unsupported []string
+	for _, name := range module.Capabilities {
+		if _, ok := r.functions[strings.TrimSpace(name)]; !ok {
+			unsupported = append(unsupported, name)
+		}
+	}
+	return unsupported
 }
 
 // Targets converts host facts into engine targets: one per open TCP port.
@@ -278,7 +288,14 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 	byID := make(map[string]Module, len(modules))
 	tasks := make([]sdk.Task, 0, len(modules)*len(targets))
 	for _, module := range modules {
+		if unsupported := r.unsupportedCapabilities(module); len(unsupported) > 0 {
+			slog.Warn("Skipping Scribe module that requests unregistered capabilities",
+				"module_id", module.ID, "capabilities", unsupported)
+			summary.Unsupported = append(summary.Unsupported, module.ID)
+			continue
+		}
 		byID[module.ID] = module
+		// The allow-list is never nil: nil would grant every registered name.
 		grants := grantCapabilities(module.Capabilities, r.functions)
 		for _, target := range targets {
 			tasks = append(tasks, sdk.Task{
@@ -289,6 +306,9 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		}
 	}
 	summary.Tasks = len(tasks)
+	if len(tasks) == 0 {
+		return nil, summary, nil
+	}
 
 	select {
 	case r.slots <- struct{}{}:

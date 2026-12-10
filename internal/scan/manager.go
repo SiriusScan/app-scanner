@@ -163,6 +163,8 @@ func NewScanManager(kvStore store.KVStore, toolFactory *ScanToolFactory, updater
 		scribe: newScribeRuntime(kvStore),
 	}
 
+	sm.wireScribeModuleSync()
+
 	// Create and start the worker pool with 10 workers
 	sm.workerPool = NewWorkerPool(DEFAULT_WORKERS, sm)
 	sm.workerPool.Start(ctx)
@@ -368,9 +370,11 @@ func (sm *ScanManager) submitFingerprintResult(ip string, result FingerprintResu
 // unavailable at startup or drops the connection later, the listener will
 // automatically reconnect with exponential backoff instead of crashing.
 func (sm *ScanManager) ListenForScans() {
-	// Update the module repository (bounded by the fetch timeout, never
-	// fatal), sync NSE scripts, initialize system templates and run module
-	// hooks; then keep checking on NSE_SYNC_INTERVAL and sync_modules.
+	// Update the module repository (waiting at most moduleStartupWait for the
+	// first fetch, never fatal), sync NSE scripts, initialize system
+	// templates and run module hooks; then keep checking on NSE_SYNC_INTERVAL
+	// and sync_modules. A slow first fetch finishes in the background while
+	// scans run on the installed revision.
 	sm.startModuleChannel(sm.ctx)
 
 	queue.ListenWithRetry(sm.ctx, "scan", sm.handleMessage)
@@ -378,8 +382,6 @@ func (sm *ScanManager) ListenForScans() {
 
 // handleMessage processes incoming scan requests
 func (sm *ScanManager) handleMessage(msg string) {
-	// Admission waits while a module update rewrites the script tree.
-	sm.moduleState().gate.waitIdle()
 	scanMsg, err := decodeScanMessage([]byte(msg))
 	if err != nil {
 		slog.Error("Invalid scan message", "error", err)
@@ -424,7 +426,11 @@ func (sm *ScanManager) handleScanMessage(scanMsg ScanMessage, lookup templateLoo
 		"scan_types":    scanMsg.Options.ScanTypes,
 	})
 
-	plan, err := resolveScanPlan(sm.ctx, scanMsg.Options, lookup)
+	// Plan resolution reads the module tree (script files, defaults.json,
+	// the Scribe catalog); it never overlaps a module-tree rewrite.
+	release := sm.enterModuleAdmission()
+	plan, err := resolveScanPlanWithModules(sm.ctx, scanMsg.Options, lookup, sm.scribeResolver())
+	release()
 	if err != nil {
 		if !sm.cancelAdmissionIfNeeded(err) {
 			sm.logger.LogScanError(scanMsg.ID, "template_resolution", "template_admission_failed", "Failed to admit scan plan", err)
@@ -435,18 +441,21 @@ func (sm *ScanManager) handleScanMessage(scanMsg ScanMessage, lookup templateLoo
 	sm.admittedScanPlan = plan
 
 	sm.logger.LogScanEvent(scanMsg.ID, "scan_plan_admitted", "Scan plan resolved", map[string]interface{}{
-		"template_id": plan.currentScanOptions.TemplateID,
-		"plan_digest": plan.digest,
+		"template_id":     plan.currentScanOptions.TemplateID,
+		"plan_digest":     plan.digest,
+		"nse_scripts":     len(plan.scriptSelection),
+		"scribe_modules":  append([]string(nil), plan.scribeSelection...),
+		"dropped_nse":     append([]string(nil), plan.droppedNSE...),
+		"dropped_scribe":  append([]string(nil), plan.droppedScribe...),
+		"default_modules": plan.includeDefaultModules,
 	})
+	logModuleSelection(scanMsg.ID, plan)
 	if plan.agentOnly {
 		sm.cancel()
 		sm.finishKeyedRun()
 		return
 	}
 	sm.toolFactory.SetOptions(cloneScanOptions(plan.currentScanOptions))
-	if len(plan.scribeSelection) > 0 || plan.includeDefaultModules {
-		sm.RefreshScribeModules(sm.ctx)
-	}
 
 	// Expand and deduplicate every target before workers start. Incremental
 	// totals let the first fast host complete a scan before later targets exist.
@@ -897,14 +906,13 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip string, por
 	// other workers and can attribute one host's port list to another host.
 	sm = sm.forHostPorts(portList)
 
+	// The port details (TLS tunnel, CPEs) of this one nmap call reach the
+	// Scribe phase through a sink scoped to the call, never a shared table.
+	nmapCtx, detailSink := nmap.WithPortDetailSink(ctx)
 	vulnStrategy := sm.vulnerabilityStrategy()
-	vulnResults, err := vulnStrategy.ExecuteWithContext(ctx, ip)
+	vulnResults, err := vulnStrategy.ExecuteWithContext(nmapCtx, ip)
 	duration := time.Since(startTime)
-	detailsIP := vulnResults.IP
-	if detailsIP == "" {
-		detailsIP = ip
-	}
-	portDetails := nmap.TakePortDetails(detailsIP)
+	portDetails := detailSink.Details()
 
 	if err != nil {
 		sm.logger.LogToolExecution(sm.currentScanID, ip, "nmap", duration, false, map[string]interface{}{

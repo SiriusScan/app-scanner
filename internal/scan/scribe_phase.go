@@ -40,9 +40,23 @@ func newScribeRuntime(kvStore store.KVStore) *scribeRuntime {
 	return &scribeRuntime{catalog: catalog, runner: runner}
 }
 
+// wireScribeModuleSync makes every module repository update refresh the
+// Scribe catalog and its ValKey publication. The catalog reports the
+// channel's activated commit, so scribe:manifest.commit always equals
+// ModuleRepoCommit(). NewScanManager calls it before ListenForScans.
+func (sm *ScanManager) wireScribeModuleSync() {
+	if sm.scribe != nil && sm.scribe.catalog != nil {
+		sm.scribe.catalog.SetCommitSource(func() string {
+			_, full := sm.ModuleRepoCommit()
+			return full
+		})
+	}
+	sm.RegisterModuleSyncHook(sm.RefreshScribeModules)
+}
+
 // RefreshScribeModules reloads the Scribe module catalog if the module repo
 // changed and republishes it to ValKey. It matches the module sync hook
-// signature func(context.Context).
+// signature func(context.Context) and is registered by NewScanManager.
 func (sm *ScanManager) RefreshScribeModules(ctx context.Context) {
 	if sm.scribe == nil || sm.scribe.catalog == nil {
 		return
@@ -52,8 +66,49 @@ func (sm *ScanManager) RefreshScribeModules(ctx context.Context) {
 	}
 }
 
-func (sm *ScanManager) scribeModuleSelection() scribe.Selection {
-	return scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...), IncludeDefaults: sm.includeDefaultModules}
+// scribeResolver returns the admission resolver, or nil without a runtime.
+func (sm *ScanManager) scribeResolver() scribeSelectionResolver {
+	if sm.scribe == nil || sm.scribe.catalog == nil {
+		return nil
+	}
+	return sm.scribe
+}
+
+// resolveScribeSelection resolves a template's Scribe selection against the
+// loaded catalog: explicit ids in template order, then (with
+// includeDefaults) every enabled_by_default module, deduplicated. Explicit
+// ids the catalog does not hold are dropped with one warning each.
+func (rt *scribeRuntime) resolveScribeSelection(ctx context.Context, explicit []string, includeDefaults bool) (selected, dropped []string) {
+	if len(explicit) == 0 && !includeDefaults {
+		return nil, nil
+	}
+	// Cheap when nothing changed (fingerprint check); picks up a tree that
+	// changed outside the module channel.
+	if err := rt.catalog.Refresh(ctx); err != nil {
+		slog.Warn("Scribe catalog refresh failed; resolving against the loaded catalog", "error", err)
+	}
+	selected, dropped = rt.catalog.ResolveSelection(explicit, includeDefaults)
+	for _, id := range dropped {
+		slog.Warn("Dropping Scribe module that is not in the catalog", "module_id", id)
+	}
+	return selected, dropped
+}
+
+// logModuleSelection writes the one structured line per scan that lists
+// what admission selected and dropped.
+func logModuleSelection(scanID string, plan admittedScanPlan) {
+	level := slog.LevelInfo
+	if len(plan.droppedNSE) > 0 || len(plan.droppedScribe) > 0 {
+		level = slog.LevelWarn
+	}
+	slog.Log(context.Background(), level, "Scan module selection resolved",
+		"scan_id", scanID,
+		"template_id", plan.currentScanOptions.TemplateID,
+		"nse_scripts", len(plan.scriptSelection),
+		"scribe_modules", plan.scribeSelection,
+		"default_modules", plan.includeDefaultModules,
+		"dropped_nse", plan.droppedNSE,
+		"dropped_scribe", plan.droppedScribe)
 }
 
 // runScribePhase runs the selected Scribe modules for one host after nmap
@@ -63,30 +118,35 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	if sm.scribe == nil || sm.scribe.runner == nil {
 		return
 	}
-	selection := sm.scribeModuleSelection()
-	if len(selection.IDs) == 0 && !selection.IncludeDefaults {
+	// The selection was resolved once at admission (defaults included).
+	if len(sm.scribeSelection) == 0 || ctx.Err() != nil {
 		return
 	}
-	if ctx.Err() != nil {
-		return
-	}
+	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...)}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
 	start := time.Now()
 	records, summary, err := sm.scribe.runner.RunForHost(ctx, facts, selection)
 	duration := time.Since(start)
 	if err != nil {
-		slog.Warn("Scribe phase did not run", "ip", ip, "error", err)
+		slog.Warn("Scribe phase did not run", "scan_id", sm.currentScanID, "ip", ip, "error", err)
 		return
 	}
+	defer func() {
+		slog.Info("Scribe phase complete", "scan_id", sm.currentScanID, "ip", ip,
+			"modules", summary.Modules, "targets", summary.Targets, "tasks", summary.Tasks,
+			"completed", summary.Completed, "skipped", summary.Skipped, "errors", summary.Failed,
+			"cancelled", summary.Cancelled, "records", summary.Records,
+			"missing_modules", summary.Missing, "unsupported_modules", summary.Unsupported,
+			"duration", duration.Round(time.Millisecond).String())
+	}()
 	if summary.Tasks == 0 {
-		slog.Debug("Scribe phase had nothing to run", "ip", ip, "modules", summary.Modules, "targets", summary.Targets)
 		return
 	}
 	sm.logger.LogToolExecution(sm.currentScanID, ip, scribe.SourceName, duration, summary.Failed == 0, map[string]interface{}{
 		"modules": summary.Modules, "targets": summary.Targets, "tasks": summary.Tasks,
 		"completed": summary.Completed, "skipped": summary.Skipped, "failed": summary.Failed,
 		"cancelled": summary.Cancelled, "records": summary.Records, "missing_modules": summary.Missing,
-		"failures": summary.Failures,
+		"unsupported_modules": summary.Unsupported, "failures": summary.Failures,
 	})
 	if len(records) == 0 || ctx.Err() != nil {
 		return
