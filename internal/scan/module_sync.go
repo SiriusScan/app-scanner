@@ -291,8 +291,8 @@ func (mc *moduleChannel) runCycle(ctx context.Context, trigger cycleTrigger) err
 			cycleErr = errors.Join(cycleErr, err)
 		}
 		if mc.templates != nil {
-			if err := mc.templates.InitializeSystemTemplates(ctx); err != nil {
-				slog.Warn("Failed to initialize system templates", "error", err)
+			if templateErr := mc.templates.InitializeSystemTemplates(ctx); templateErr != nil {
+				slog.Warn("Failed to initialize system templates", "error", templateErr)
 			}
 		}
 		slog.Info("Module repository cycle complete",

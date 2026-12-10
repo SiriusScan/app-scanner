@@ -383,11 +383,11 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 				}
 				switch decision {
 				case precedenceTakeRepository, precedenceStamp:
-					value, err := repositoryEnvelope(*content, candidate, decision == precedenceTakeRepository)
-					if err != nil {
-						return report, err
+					refreshed, envelopeErr := repositoryEnvelope(*content, candidate, decision == precedenceTakeRepository)
+					if envelopeErr != nil {
+						return report, envelopeErr
 					}
-					updates[key] = &value
+					updates[key] = &refreshed
 					if decision == precedenceTakeRepository {
 						body = candidate.body
 						report.Updated++

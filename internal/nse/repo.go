@@ -305,7 +305,7 @@ func (rm *RepoManager) Update(ctx context.Context) (UpdateResult, error) {
 	if target == result.OldCommit {
 		return result, nil
 	}
-	if err := rm.ResetTo(ctx, target); err != nil {
+	if err = rm.ResetTo(ctx, target); err != nil {
 		return result, err
 	}
 	result.NewCommit, err = rm.HeadCommit(ctx)
