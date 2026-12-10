@@ -87,9 +87,10 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	var protocols []string
 
 	// Use explicit script list if provided, otherwise use protocol-based selection
-	if config.ServiceDetectionOnly {
+	switch {
+	case config.ServiceDetectionOnly:
 		slog.Debug("service detection only; no NSE scripts")
-	} else if len(config.ScriptList) > 0 {
+	case len(config.ScriptList) > 0:
 		// Direct script list provided (from template)
 		if len(config.ScriptList) == 1 && config.ScriptList[0] == "*" {
 			// Special case: wildcard means all scripts
@@ -114,7 +115,7 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 			// Infer protocols from script list for port selection
 			protocols = inferProtocolsFromScripts(config.ScriptList)
 		}
-	} else {
+	default:
 		// Legacy protocol-based selection
 		repoManager := nse.NewRepoManager(nse.NSEBasePath, nse.NSERepoURL)
 		manifest, err := repoManager.GetManifest()

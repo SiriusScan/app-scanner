@@ -132,7 +132,7 @@ func numericValue(value any) (float64, bool) {
 	case float64:
 		return v, !math.IsNaN(v)
 	case float32:
-		return float64(v), true
+		return float64(v), !math.IsNaN(float64(v))
 	case int:
 		return float64(v), true
 	case int64:
@@ -304,7 +304,7 @@ func baseMetadata(module Module, result sdk.Result, evidence string, refs []stri
 
 // serviceInfo formats "name (product version)" like the nmap path.
 func serviceInfo(target sdk.Target) string {
-	detail := strings.TrimSpace(strings.Join([]string{target.Product, target.Version}, " "))
+	detail := strings.TrimSpace(target.Product + " " + target.Version)
 	switch {
 	case target.Service != "" && detail != "":
 		return fmt.Sprintf("%s (%s)", target.Service, detail)

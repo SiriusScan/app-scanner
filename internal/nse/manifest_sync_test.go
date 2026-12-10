@@ -96,6 +96,16 @@ func TestCatalogRemovesUneditedUpstreamRemovalsAndKeepsUserEdits(t *testing.T) {
 	data, _ = json.Marshal(root)
 	kv.SetValue(ctx, ValKeyManifestKey, string(data))
 
+	// Upstream updates an edited script before removing it: KeptNotes reports it.
+	writeRepoFixture(t, dir, "alpha", map[string]string{"one": "-- one", "removed": "-- remove", "edited": "-- edited v2"})
+	keptReport, err := sm.SyncWithOptions(ctx, SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keptReport.Kept != 1 || !slices.Contains(keptReport.KeptNotes, "edited") {
+		t.Fatalf("kept over repo report = %+v", keptReport)
+	}
+
 	// Upstream removes both scripts.
 	os.Remove(filepath.Join(dir, "alpha", "scripts", "removed.nse"))
 	os.Remove(filepath.Join(dir, "alpha", "scripts", "edited.nse"))
@@ -120,8 +130,8 @@ func TestCatalogRemovesUneditedUpstreamRemovalsAndKeepsUserEdits(t *testing.T) {
 	if !strings.Contains(kv.snapshot()[templates.NseScriptKey("edited")], "-- user edit") {
 		t.Fatal("user-modified body was not kept")
 	}
-	if body, err := os.ReadFile(filepath.Join(dir, "alpha", "scripts", "edited.nse")); err != nil || string(body) != "-- user edit" {
-		t.Fatalf("kept script is not runnable on disk: %q %v", body, err)
+	if body, readErr := os.ReadFile(filepath.Join(dir, "alpha", "scripts", "edited.nse")); readErr != nil || string(body) != "-- user edit" {
+		t.Fatalf("kept script is not runnable on disk: %q %v", body, readErr)
 	}
 	if _, exists := entries["legacy"]; !exists {
 		t.Fatal("unclassified legacy entry was pruned")

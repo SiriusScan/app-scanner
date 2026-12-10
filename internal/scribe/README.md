@@ -23,7 +23,7 @@ Modules ship in the public module repo, checked out at `NSE_BASE_PATH`
 Each entry is validated on its own, and a bad entry is skipped with a warning:
 
 - the id equals the map key and matches `^[a-z0-9][a-z0-9._-]{0,127}$`;
-- the path is repo-relative and resolves inside `<base>/scribe/`, with no symlinks;
+- the path is repo-relative, resolves inside `<base>/scribe/`, ends in `.lua`, with no `.git` segments and no symlinks;
 - the file is a regular file of at most 1 MiB, and its SHA-256 matches `sha256`;
 - the dialect is `sirius` (the default); others are skipped;
 - `min_api_version` is at most 1.
@@ -99,7 +99,7 @@ this source.
 | --- | --- |
 | Completed with findings | One record per finding. The VID is the finding id if it is a CVE, else `SCRIBE-<MODULE>-<FINDING>`. Title and severity come from the finding. |
 | `vulnerable`, no findings | One record from the manifest. The VID is the first CVE, else `SCRIBE-<MODULE>`. |
-| `unknown`, no findings, `data.patch_review_candidate == true` or manifest `review` rule matches (`review.path` numeric >= `review.min`, or boolean `true` when `min` omitted) | One informational record `SIRIUS-REVIEW-<data.cve, first manifest CVE or module id>` with risk 0, confidence 0.3 and an empty CVE field. It means that a servicing-state review is needed. |
+| `unknown`, no findings, `data.patch_review_candidate == true` or manifest `review` rule matches (`review.path` numeric >= `review.min`, or boolean `true` when `min` omitted) | One informational record `SIRIUS-REVIEW-<first manifest CVE or module id>` with risk 0, confidence 0.3, tags `scribe` and `patch-review`, and an empty CVE field. It means that a servicing-state review is needed. |
 | Anything else (`not_vulnerable`, plain `unknown`, skipped, error, cancelled) | Nothing is stored. Errors are logged. |
 
 Risk scores: critical 9.5, high 7.5, medium 5.0, low 2.0, info 0. Confidence is

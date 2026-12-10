@@ -64,16 +64,17 @@ func (n *NmapStrategy) executeWithContext(ctx context.Context, target string, sc
 	// Use explicit script list if provided, otherwise fall back to protocols.
 	// An empty selection falls back to the wildcard only for the no-template
 	// path; a template-driven empty selection runs service detection only.
-	if n.ServiceDetectionOnly && len(n.ScriptList) == 0 {
+	switch {
+	case n.ServiceDetectionOnly && len(n.ScriptList) == 0:
 		config.ServiceDetectionOnly = true
 		slog.Debug("no NSE scripts selected; running service detection only")
-	} else if len(n.ScriptList) > 0 {
+	case len(n.ScriptList) > 0:
 		config.ScriptList = n.ScriptList
 		slog.Debug("using explicit script list", "script_count", len(n.ScriptList))
-	} else if len(n.Protocols) > 0 {
+	case len(n.Protocols) > 0:
 		config.Protocols = n.Protocols
 		slog.Debug("using protocol-based script selection", "protocols", n.Protocols)
-	} else {
+	default:
 		// Default to all protocols
 		config.Protocols = []string{"*"}
 		slog.Debug("using default wildcard scan")

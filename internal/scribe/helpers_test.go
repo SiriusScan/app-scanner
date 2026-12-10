@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -139,8 +138,4 @@ func moduleIDs(c *Catalog) []string {
 		ids = append(ids, m.ID)
 	}
 	return ids
-}
-
-func luaModule(body string) string {
-	return fmt.Sprintf("return {\n  api_version = 1,\n%s\n}\n", body)
 }

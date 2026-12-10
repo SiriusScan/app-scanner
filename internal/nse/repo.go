@@ -1,6 +1,7 @@
 package nse
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -396,8 +397,8 @@ func (rm *RepoManager) fetchSource() (source, ref string, err error) {
 	if ref == "" {
 		ref = DefaultNSERepoRef
 	}
-	if err = ValidateRepoRef(ref); err != nil {
-		return "", "", err
+	if refErr := ValidateRepoRef(ref); refErr != nil {
+		return "", "", refErr
 	}
 	// NSE_REPO_URL is authoritative; fall back to the clone's origin remote
 	// (its URL is still subject to GIT_ALLOW_PROTOCOL).
@@ -405,8 +406,8 @@ func (rm *RepoManager) fetchSource() (source, ref string, err error) {
 	if source == "" {
 		return "origin", ref, nil
 	}
-	if err = ValidateRepoURL(source); err != nil {
-		return "", "", err
+	if urlErr := ValidateRepoURL(source); urlErr != nil {
+		return "", "", urlErr
 	}
 	return source, ref, nil
 }
@@ -484,8 +485,8 @@ func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) erro
 		return fmt.Errorf("%s at %s is too large", ManifestFile, ShortCommit(commit))
 	}
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return fmt.Errorf("parse %s at %s: %w", ManifestFile, ShortCommit(commit), err)
+	if unmarshalErr := json.Unmarshal(data, &manifest); unmarshalErr != nil {
+		return fmt.Errorf("parse %s at %s: %w", ManifestFile, ShortCommit(commit), unmarshalErr)
 	}
 	if manifest.Scripts == nil {
 		return fmt.Errorf("%s at %s has no scripts object", ManifestFile, ShortCommit(commit))
@@ -505,12 +506,15 @@ func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) erro
 	if len(data) > maxValidatedManifestBytes {
 		return fmt.Errorf("%s at %s is too large", scribeManifest, ShortCommit(commit))
 	}
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		return fmt.Errorf("parse %s at %s: expected JSON object", scribeManifest, ShortCommit(commit))
+	}
 	var scribe struct {
 		SchemaVersion int                        `json:"schema_version"`
 		Modules       map[string]json.RawMessage `json:"modules"`
 	}
-	if err := json.Unmarshal(data, &scribe); err != nil {
-		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+	if unmarshalErr := json.Unmarshal(data, &scribe); unmarshalErr != nil {
+		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), unmarshalErr)
 	}
 	return nil
 }
@@ -531,14 +535,14 @@ func (rm *RepoManager) Update(ctx context.Context) (UpdateResult, error) {
 	if target == result.OldCommit {
 		return result, nil
 	}
-	if err = rm.ValidateRevision(ctx, target); err != nil {
-		return result, err
+	if validateErr := rm.ValidateRevision(ctx, target); validateErr != nil {
+		return result, validateErr
 	}
-	if err = rm.ResetTo(ctx, target); err != nil {
+	if resetErr := rm.ResetTo(ctx, target); resetErr != nil {
 		if result.OldCommit != "" {
 			_ = rm.ResetTo(ctx, result.OldCommit)
 		}
-		return result, err
+		return result, resetErr
 	}
 	result.NewCommit, err = rm.HeadCommit(ctx)
 	if err != nil {

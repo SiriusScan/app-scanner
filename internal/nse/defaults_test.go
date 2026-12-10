@@ -1,7 +1,9 @@
 package nse
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -177,5 +179,47 @@ func TestAppendUniqueScripts(t *testing.T) {
 	got := AppendUniqueScripts([]string{"fixture-one.nse", "vuln"}, "fixture-one", "fixture-two", "fixture-two.nse", "vuln")
 	if !slices.Equal(got, []string{"fixture-one.nse", "vuln", "fixture-two"}) {
 		t.Fatalf("AppendUniqueScripts = %q", got)
+	}
+}
+
+func TestMissingDefaultsWarnedOncePerCommit(t *testing.T) {
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	base := fixtureRepo(t, "fixture-one")
+	gitDir := filepath.Join(base, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte(strings.Repeat("a", 40)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = LoadDefaultNSEScripts(base)
+	_ = LoadDefaultNSEScripts(base)
+	if count := strings.Count(buf.String(), "no module defaults file"); count != 1 {
+		t.Fatalf("expected 1 warning for same commit, got %d:\n%s", count, buf.String())
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte(strings.Repeat("b", 40)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = LoadDefaultNSEScripts(base)
+	if count := strings.Count(buf.String(), "no module defaults file"); count != 2 {
+		t.Fatalf("expected second warning after commit change, got %d:\n%s", count, buf.String())
+	}
+}
+
+func TestResolveScriptEntryRejectsSymlink(t *testing.T) {
+	base := fixtureRepo(t, "fixture-one")
+	target := filepath.Join(t.TempDir(), "outside.nse")
+	if err := os.WriteFile(target, []byte("-- outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(ScriptsDir(base), "linked.nse")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveScriptEntry(base, "linked"); !errors.Is(err, ErrUnknownScript) {
+		t.Fatalf("symlinked script accepted: %v", err)
 	}
 }

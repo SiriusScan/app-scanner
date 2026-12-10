@@ -7,9 +7,9 @@
 The scanner uses a **three-phase scanning pipeline**:
 
 ```
-Fingerprint (ping++) → Enumeration (Naabu) → Vulnerability (Nmap)
+Fingerprint (ping++) → Enumeration (Naabu) → Vulnerability (Nmap + Scribe)
      ↓                       ↓                        ↓
- Host liveness         Find open ports          Scan discovered ports
+ Host liveness         Find open ports          Service/NSE scan + Lua modules
  + OS detection
 ```
 
@@ -17,10 +17,12 @@ Fingerprint (ping++) → Enumeration (Naabu) → Vulnerability (Nmap)
 
 - **Port Discovery Pipeline** - Nmap only scans ports discovered by Naabu
 - **Protocol Agnostic** - No hardcoded protocol-specific logic
-- **Template-Based** - Customizable scan profiles with NSE scripts
+- **Template-Based** - Customizable scan profiles with NSE scripts and Scribe Lua modules
+- **Runtime Module Channel** - Pulls module repository updates at runtime without container rebuilds
+- **Embedded Scribe Runtime** - Runs Lua `sirius`-dialect modules after Nmap in the vulnerability phase
 - **Source Attribution** - Complete audit trail of scan tools and configurations
 - **Parallel Execution** - Worker pool for concurrent host scanning
-- **Fingerprint Ready** - Placeholder for ping++ integration (coming soon)
+- **Fingerprint Ready** - Host liveness and OS detection via ping++
 
 ## Quick Start
 
@@ -61,9 +63,9 @@ docker logs -f sirius-engine
    - Example: discovers [80, 443, 445, 3389]
 
 3. **Vulnerability Phase**:
-   - Nmap scans ONLY discovered ports
-   - Falls back to template `port_range` if no ports discovered
-   - Skips scan if no ports and no template range
+   - Nmap scans ONLY discovered ports (falling back to template `port_range` if no ports were discovered, or skipping if neither exists)
+   - Runs verified NSE scripts selected by the template (or `-sV` service detection only when a template has no NSE scripts)
+   - Runs selected Scribe modules (`scribe:<id>` and default-flagged modules) against the discovered service facts, storing results under scan source `scribe`
 
 ## Creating Scan Templates
 
@@ -132,11 +134,16 @@ app-scanner/
 ├── internal/
 │   ├── scan/              # Core scanning logic
 │   │   ├── manager.go     # Scan orchestration
+│   │   ├── admitted_plan.go # Admission & module selection
+│   │   ├── module_sync.go # Runtime module channel & update gate
+│   │   ├── scribe_phase.go # Vulnerability-phase Scribe integration
 │   │   ├── factory.go     # Tool factory
 │   │   ├── strategies.go  # Scan strategies
 │   │   ├── utils.go       # Helper functions
 │   │   └── worker_pool.go # Parallel execution
-│   ├── nse/               # NSE script management
+│   ├── gitref/            # Exec-free git HEAD reader
+│   ├── nse/               # NSE script & module repo management
+│   ├── scribe/            # Embedded Scribe Lua runtime & catalog
 │   └── templates/         # Template management
 ├── modules/
 │   ├── nmap/              # Nmap integration
@@ -238,6 +245,8 @@ NSE_AUTO_UPDATE=true
 
 - [SCAN-TYPES.md](SCAN-TYPES.md) - Canonical scan types reference
 - [PORT-RANGE-OPTIMIZATION.md](PORT-RANGE-OPTIMIZATION.md) - Port range recommendations
+- [internal/nse/README.md](internal/nse/README.md) - Runtime module channel and NSE catalog sync
+- [internal/scribe/README.md](internal/scribe/README.md) - Embedded Scribe runtime and module contract
 
 ### Archived (Historical)
 

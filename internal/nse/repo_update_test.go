@@ -105,12 +105,12 @@ func TestUpdateMovesToFetchedCommit(t *testing.T) {
 		t.Fatalf("unexpected result %+v (old %s new %s)", result, f.oldCommit, f.newCommit)
 	}
 	for path, want := range map[string]string{"scripts/beta.nse": "-- beta v2\n", "scripts/alpha.nse": "-- alpha v2\n", "scribe/fixture.yaml": "id: fixture\n", "defaults.json": "{}"} {
-		got, err := os.ReadFile(filepath.Join(f.clone, path))
-		if err != nil || string(got) != want {
-			t.Fatalf("%s = %q, %v", path, got, err)
+		got, readErr := os.ReadFile(filepath.Join(f.clone, path))
+		if readErr != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v", path, got, readErr)
 		}
 	}
-	if body, err := os.ReadFile(userScript); err != nil || string(body) != "-- user script\n" {
+	if body, readErr := os.ReadFile(userScript); readErr != nil || string(body) != "-- user script\n" {
 		t.Fatal("untracked user script was removed")
 	}
 	if head, _ := rm.HeadCommit(context.Background()); head != f.newCommit {

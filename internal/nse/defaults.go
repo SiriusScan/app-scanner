@@ -72,7 +72,7 @@ func ScriptFileExists(basePath, name string) bool {
 	if !ok {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(ScriptsDir(basePath), bare+".nse"))
+	info, err := os.Lstat(filepath.Join(ScriptsDir(basePath), bare+".nse"))
 	return err == nil && info.Mode().IsRegular()
 }
 

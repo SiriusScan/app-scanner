@@ -293,9 +293,18 @@ func TestCatalogRequiresLuaModulePaths(t *testing.T) {
 	entry := repo.add("text", neutralModule, nil)
 	os.WriteFile(filepath.Join(repo.base, ModuleDir, "text.txt"), []byte(neutralModule), 0o644)
 	entry["path"] = "scribe/text.txt"
+	gitEntry := repo.add("dotgit", neutralModule, nil)
+	os.MkdirAll(filepath.Join(repo.base, ModuleDir, ".git"), 0o755)
+	os.WriteFile(filepath.Join(repo.base, ModuleDir, ".git", "hidden.lua"), []byte(neutralModule), 0o644)
+	gitEntry["path"] = "scribe/.git/hidden.lua"
+	bareEntry := repo.add("barelua", neutralModule, nil)
+	os.WriteFile(filepath.Join(repo.base, ModuleDir, ".lua"), []byte(neutralModule), 0o644)
+	bareEntry["path"] = "scribe/.lua"
 	c := repo.catalog(nil)
-	if _, ok := c.Lookup("text"); ok {
-		t.Fatal("non-.lua module path loaded")
+	for _, rejected := range []string{"text", "dotgit", "barelua"} {
+		if _, ok := c.Lookup(rejected); ok {
+			t.Fatalf("disallowed module path %q loaded", rejected)
+		}
 	}
 	if _, ok := c.Lookup("good"); !ok {
 		t.Fatal("valid module skipped")

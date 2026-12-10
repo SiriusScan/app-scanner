@@ -899,7 +899,7 @@ func (sm *ScanManager) runVulnerabilityWithPorts(ctx context.Context, ip string,
 
 // runVulnerabilityPhase runs nmap and then the selected Scribe modules. The
 // enumerated ports are Scribe's fallback facts when nmap supplies none.
-func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip string, portList string, enumerated []int, reports *inventoryReportTally) error {
+func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList string, enumerated []int, reports *inventoryReportTally) error {
 	startTime := time.Now()
 
 	// Port overrides are host-local. Mutating the shared options races with

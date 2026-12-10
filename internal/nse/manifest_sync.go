@@ -179,13 +179,11 @@ func entrySource(raw json.RawMessage) (catalogSource, error) {
 // manifest entries that are invalid (bad ID, unsafe path, symlink, missing
 // file, duplicate ID) are skipped and reported; the rest of the catalog still
 // syncs. Colliding IDs are all skipped: picking one would be arbitrary.
-func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *RepositoryList) (map[string]catalogScript, *Manifest, map[string]bool, []skippedEntry, error) {
-	scripts := make(map[string]catalogScript)
-	skipped := make(map[string]bool)
+func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *RepositoryList) (scripts map[string]catalogScript, first *Manifest, skipped map[string]bool, notes []skippedEntry, err error) {
+	scripts = make(map[string]catalogScript)
+	skipped = make(map[string]bool)
 	conflicted := make(map[string]bool)
-	var notes []skippedEntry
 	seen := make(map[string]bool)
-	var first *Manifest
 	for _, repo := range repositories.Repositories {
 		if repo.Name == "" || repo.Name == "." || repo.Name == ".." || filepath.Base(repo.Name) != repo.Name || strings.Contains(repo.Name, `\`) {
 			return nil, nil, nil, nil, fmt.Errorf("invalid repository name %q", repo.Name)
@@ -200,9 +198,9 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 		if !manager.isGitRepo() {
 			return nil, nil, nil, nil, fmt.Errorf("repository %q is not a git repository at %q", repo.Name, repoPath)
 		}
-		manifest, err := manager.GetManifest()
-		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("failed to get manifest from repository %q: %w", repo.Name, err)
+		manifest, manifestErr := manager.GetManifest()
+		if manifestErr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to get manifest from repository %q: %w", repo.Name, manifestErr)
 		}
 		if manifest.Scripts == nil {
 			return nil, nil, nil, nil, fmt.Errorf("repository %q has no scripts object", repo.Name)
@@ -241,22 +239,22 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 				skip(fmt.Sprintf("duplicate canonical script ID %q (also %q in %q)", canonical, other.rawID, other.repository))
 				continue
 			}
-			if err := catalogScriptPath(script.Path); err != nil {
-				skip(err.Error())
+			if pathErr := catalogScriptPath(script.Path); pathErr != nil {
+				skip(pathErr.Error())
 				continue
 			}
-			path, err := safeScriptPath(repoPath, script.Path)
-			if err != nil {
-				skip(err.Error())
+			path, pathErr := safeScriptPath(repoPath, script.Path)
+			if pathErr != nil {
+				skip(pathErr.Error())
 				continue
 			}
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() {
+			info, statErr := os.Lstat(path)
+			if statErr != nil || !info.Mode().IsRegular() {
 				skip(fmt.Sprintf("script file %q is missing or not a regular file", script.Path))
 				continue
 			}
-			data, err := os.ReadFile(path)
-			if err != nil || strings.TrimSpace(string(data)) == "" {
+			data, readErr := os.ReadFile(path)
+			if readErr != nil || strings.TrimSpace(string(data)) == "" {
 				skip(fmt.Sprintf("script file %q is unreadable or empty", script.Path))
 				continue
 			}
@@ -445,6 +443,7 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 					}
 				case precedenceKeepStored:
 					report.Kept++
+					report.KeptNotes = append(report.KeptNotes, id)
 				default:
 					report.Unchanged++
 				}
@@ -530,6 +529,7 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 			report.SkipNotes = append(report.SkipNotes, fmt.Sprintf("%s/%s: %s", note.repository, note.id, note.reason))
 		}
 		report.Skipped = len(notes)
+		sort.Strings(report.KeptNotes)
 		for _, file := range files {
 			if err := writeScriptFile(file.path, file.content); err != nil {
 				failures = append(failures, err)

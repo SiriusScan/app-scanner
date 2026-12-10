@@ -346,7 +346,16 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 		slog.Warn("Scribe module path is not a directory; no modules loaded", "path", dir)
 		return snap, nil
 	}
-	data, err := readBounded(filepath.Join(dir, ManifestFile), maxManifestBytes)
+	manifestPath := filepath.Join(dir, ManifestFile)
+	manifestInfo, err := os.Lstat(manifestPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return snap, nil
+	}
+	if err != nil || !manifestInfo.Mode().IsRegular() {
+		slog.Warn("Scribe manifest is missing or not a regular file; no modules loaded", "path", manifestPath, "error", err)
+		return snap, nil
+	}
+	data, err := readBounded(manifestPath, maxManifestBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return snap, nil
 	}
@@ -377,7 +386,7 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 	return snap, nil
 }
 
-func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (*Module, string) {
+func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Module, reason string) {
 	if !moduleIDPattern.MatchString(key) {
 		return nil, "invalid module id"
 	}
@@ -413,9 +422,9 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (*Module, str
 		return nil, "missing or malformed sha256"
 	}
 	entry.Severity = strings.ToLower(strings.TrimSpace(entry.Severity))
-	path, reason := c.resolveModulePath(dir, entry.Path)
+	path, pathReason := c.resolveModulePath(dir, entry.Path)
 	if path == "" {
-		return nil, reason
+		return nil, pathReason
 	}
 	source, err := readModuleFile(path)
 	if err != nil {
@@ -433,8 +442,8 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (*Module, str
 }
 
 // resolveModulePath confines a manifest path to <base>/scribe/ and rejects
-// symlinks anywhere below the base.
-func (c *Catalog) resolveModulePath(dir, rel string) (string, string) {
+// symlinks and .git paths anywhere below the base.
+func (c *Catalog) resolveModulePath(dir, rel string) (resolvedPath, reason string) {
 	if rel == "" || strings.ContainsRune(rel, 0) || strings.Contains(rel, `\`) {
 		return "", "missing or malformed path"
 	}
@@ -450,7 +459,7 @@ func (c *Catalog) resolveModulePath(dir, rel string) (string, string) {
 	if inner == "" || inner == "." || strings.HasPrefix(inner, "..") {
 		return "", "path escapes the scribe directory"
 	}
-	if !strings.HasSuffix(inner, ".lua") {
+	if !strings.HasSuffix(inner, ".lua") || filepath.Base(inner) == ".lua" {
 		return "", "module path must end in .lua"
 	}
 	// Lstat every component from the module directory down.
@@ -460,6 +469,9 @@ func (c *Catalog) resolveModulePath(dir, rel string) (string, string) {
 	}
 	parts := strings.Split(inner, string(filepath.Separator))
 	for i, part := range parts {
+		if strings.EqualFold(part, ".git") {
+			return "", "path enters .git"
+		}
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
 		if err != nil {
