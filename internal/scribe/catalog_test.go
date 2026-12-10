@@ -154,7 +154,7 @@ func TestCatalogPublishesAndPrunesValKeyKeys(t *testing.T) {
 	if manifest.Name != "sirius-scribe" || manifest.Version != "1.0.0" || manifest.Commit != commit || manifest.SyncedAt == "" || len(manifest.Modules) != 2 {
 		t.Fatalf("manifest = %+v", manifest)
 	}
-	if hints, ok := manifest.Modules["alpha"]["target_hints"].(map[string]any); !ok || hints["ports"] == nil {
+	if hints, isMap := manifest.Modules["alpha"]["target_hints"].(map[string]any); !isMap || hints["ports"] == nil {
 		t.Fatalf("manifest entry not republished verbatim: %v", manifest.Modules["alpha"])
 	}
 	raw, ok = kv.get(ValKeyModulePrefix + "alpha")

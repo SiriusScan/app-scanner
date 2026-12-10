@@ -77,7 +77,7 @@ func TestRunForHostEndToEnd(t *testing.T) {
 
 	facts := HostFacts{IP: ip, Ports: []PortFact{
 		{Port: int(port), Protocol: "tcp", State: "open", Service: "https", Product: "FixtureServer", Version: "7.1", TLS: true},
-		{Port: 1, Protocol: "udp", State: "open"},      // not TCP: no target
+		{Port: 1, Protocol: "udp", State: "open"},     // not TCP: no target
 		{Port: 2, Protocol: "tcp", State: "filtered"}, // not open: no target
 	}}
 	records, summary, err := runner.RunForHost(context.Background(), facts, Selection{IDs: []string{"finding-fixture", "missing-fixture"}, IncludeDefaults: true})

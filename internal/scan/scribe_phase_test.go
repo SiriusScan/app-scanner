@@ -140,8 +140,8 @@ func TestRunScribePhaseSubmitsUnderScribeSource(t *testing.T) {
 	var submitted []SourcedHostRequest
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request SourcedHostRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		if decodeErr := json.NewDecoder(r.Body).Decode(&request); decodeErr != nil {
+			http.Error(w, decodeErr.Error(), http.StatusBadRequest)
 			return
 		}
 		mu.Lock()
@@ -152,7 +152,7 @@ func TestRunScribePhaseSubmitsUnderScribeSource(t *testing.T) {
 	defer api.Close()
 
 	catalog := scribe.NewCatalog(writeScribeFixtureRepo(t, "scan-fixture", scanFixtureModule), nil)
-	if err := catalog.Refresh(context.Background()); err != nil {
+	if err = catalog.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	runner, err := scribe.NewRunner(catalog, scribe.Options{})

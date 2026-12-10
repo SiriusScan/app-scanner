@@ -49,7 +49,7 @@ func (c *Catalog) publish(ctx context.Context, snap catalogSnapshot) error {
 	if err != nil {
 		return fmt.Errorf("encode manifest: %w", err)
 	}
-	if err := c.kv.SetValue(ctx, ValKeyManifestKey, string(value)); err != nil {
+	if err = c.kv.SetValue(ctx, ValKeyManifestKey, string(value)); err != nil {
 		return fmt.Errorf("store manifest: %w", err)
 	}
 	keys, err := c.kv.ListKeys(ctx, ValKeyModulePrefix+"*")

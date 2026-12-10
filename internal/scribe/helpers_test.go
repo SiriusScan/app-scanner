@@ -44,7 +44,7 @@ func (m *memKV) GetValue(_ context.Context, key string) (store.ValkeyResponse, e
 	}
 	return store.ValkeyResponse{Message: store.ValkeyValue{Value: value}}, nil
 }
-func (m *memKV) GetTTL(context.Context, string) (int, error)   { return -1, nil }
+func (m *memKV) GetTTL(context.Context, string) (int, error)  { return -1, nil }
 func (m *memKV) SetExpire(context.Context, string, int) error { return nil }
 func (m *memKV) ListKeys(_ context.Context, pattern string) ([]string, error) {
 	m.mu.Lock()
