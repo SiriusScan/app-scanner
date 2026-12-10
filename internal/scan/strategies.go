@@ -25,6 +25,11 @@ type NmapStrategy struct {
 	Protocols  []string // Deprecated: use ScriptList
 	ScriptList []string // Explicit list of scripts to run
 	PortRange  string   // Port range to scan (from template)
+	// ServiceDetectionOnly runs version detection without NSE scripts. It is
+	// set when a template's NSE selection is empty (for example a Scribe-only
+	// template, or one whose names were all dropped), so an empty list never
+	// widens into a wildcard scan.
+	ServiceDetectionOnly bool
 }
 
 // Execute performs the vulnerability scan using Nmap and expands vulnerability details.
@@ -53,8 +58,13 @@ func (n *NmapStrategy) executeWithContext(ctx context.Context, target string, sc
 		Ctx:       ctx,         // Pass context for cancellation
 	}
 
-	// Use explicit script list if provided, otherwise fall back to protocols
-	if len(n.ScriptList) > 0 {
+	// Use explicit script list if provided, otherwise fall back to protocols.
+	// An empty selection falls back to the wildcard only for the no-template
+	// path; a template-driven empty selection runs service detection only.
+	if n.ServiceDetectionOnly && len(n.ScriptList) == 0 {
+		config.ServiceDetectionOnly = true
+		slog.Debug("no NSE scripts selected; running service detection only")
+	} else if len(n.ScriptList) > 0 {
 		config.ScriptList = n.ScriptList
 		slog.Debug("using explicit script list", "script_count", len(n.ScriptList))
 	} else if len(n.Protocols) > 0 {

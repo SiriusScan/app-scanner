@@ -27,6 +27,10 @@ type ScanConfig struct {
 	PortRange         string          // Explicit port range (e.g., "1-1000", "80,443,3389")
 	SkipHostDiscovery bool            // When true, use -Pn flag (skip host discovery, assume online)
 	Ctx               context.Context // Context for cancellation support
+
+	// ServiceDetectionOnly runs -sV without --script. ScriptList and
+	// Protocols are ignored, so an empty selection never means "all scripts".
+	ServiceDetectionOnly bool
 }
 
 // Scan is a function variable that can be overridden for testing.
@@ -77,7 +81,9 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	var protocols []string
 
 	// Use explicit script list if provided, otherwise use protocol-based selection
-	if len(config.ScriptList) > 0 {
+	if config.ServiceDetectionOnly {
+		slog.Debug("service detection only; no NSE scripts")
+	} else if len(config.ScriptList) > 0 {
 		// Direct script list provided (from template)
 		if len(config.ScriptList) == 1 && config.ScriptList[0] == "*" {
 			// Special case: wildcard means all scripts
@@ -95,8 +101,9 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 			}
 			protocols = []string{"*"}
 		} else {
-			// Use provided script list directly
-			scriptFlag = strings.Join(config.ScriptList, ",")
+			// Use provided script list directly. Scribe modules run in their
+			// own runtime and must never reach nmap.
+			scriptFlag = strings.Join(nmapScriptRules(config.ScriptList), ",")
 			slog.Debug("using template script list", "script_count", len(config.ScriptList))
 			// Infer protocols from script list for port selection
 			protocols = inferProtocolsFromScripts(config.ScriptList)
@@ -164,12 +171,7 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	args = append(args, "-p", config.PortRange)
 
 	// Add script flag (Nmap will use sirius-nse scripts via symlink)
-	args = append(args, "--script", scriptFlag)
-
-	// Add script args file if found
-	if argsFilePath != "" {
-		args = append(args, "--script-args-file", argsFilePath)
-	}
+	args = append(args, scriptArgs(scriptFlag, argsFilePath)...)
 
 	// Add target and output format
 	args = append(args, config.Target, "-oX", "-", "-v")
@@ -209,6 +211,32 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 
 	slog.Info("nmap scan completed successfully")
 	return stdout.String(), nil
+}
+
+// scriptArgs returns the NSE arguments for nmap. An empty rule list adds no
+// --script flag at all (service detection only); it never means every script.
+func scriptArgs(scriptFlag, argsFilePath string) []string {
+	if strings.TrimSpace(scriptFlag) == "" {
+		return nil
+	}
+	args := []string{"--script", scriptFlag}
+	if argsFilePath != "" {
+		args = append(args, "--script-args-file", argsFilePath)
+	}
+	return args
+}
+
+// nmapScriptRules drops blank and scribe: entries from an explicit list.
+func nmapScriptRules(list []string) []string {
+	rules := make([]string, 0, len(list))
+	for _, entry := range list {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || strings.HasPrefix(strings.ToLower(entry), "scribe:") {
+			continue
+		}
+		rules = append(rules, entry)
+	}
+	return rules
 }
 
 // executeFallbackScan runs a basic Nmap scan with only safe, essential scripts

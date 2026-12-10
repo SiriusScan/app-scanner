@@ -48,6 +48,7 @@ func (r *planEventRecorder) LogScanEvent(id, event, message string, fields map[s
 }
 
 func TestAdmittedPlanUsesOneRevisionAcrossHostWorkers(t *testing.T) {
+	useModuleRepo(t, "fixture", "fixture-a", "fixture-b")
 	sm, kv, logger := testManager(t, activeTestScan("run-a", 0))
 	recorder := &planEventRecorder{memoryScanLogger: logger}
 	sm.logger = recorder
@@ -131,6 +132,7 @@ func TestAdmittedPlanUsesOneRevisionAcrossHostWorkers(t *testing.T) {
 }
 
 func TestTemplateAdmissionFailureQueuesNoWork(t *testing.T) {
+	useModuleRepo(t, "fixture", "fixture-a", "fixture-b")
 	for _, tc := range []struct {
 		name string
 		want string
@@ -212,6 +214,7 @@ func TestAdmittedPlanKeepsOmittedAndAgentOnlyTemplatesDistinct(t *testing.T) {
 }
 
 func TestAdmittedPlanCopiesInputsAndHasDeterministicDigest(t *testing.T) {
+	useModuleRepo(t, "fixture", "fixture-a", "fixture-b")
 	template := Template{
 		ID:             "profile",
 		EnabledScripts: []string{"fixture"},
