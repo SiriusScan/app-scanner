@@ -5,27 +5,43 @@
 ### Runtime module channel
 
 - The scanner now updates the module repository (`NSE_BASE_PATH`) at runtime:
-  at startup, every `NSE_SYNC_INTERVAL` (default `1h`, `0` disables) and on the
+  at startup (with a bounded wait so offline starts do not block scan intake),
+  every `NSE_SYNC_INTERVAL` (default `1h`, `0` disables) and on the
   `scan_control` action `{"action":"sync_modules"}`. Fetches are bounded (60s),
-  non-interactive and never fatal; `NSE_AUTO_UPDATE=false` disables all network
-  access and `NSE_REPO_REF` selects the ref (default `main`).
-- The tree is reset only while no scan is executing; new scans wait for the
-  short reset+sync critical section. `git clean` is never run.
+  non-interactive, hardened against unsafe schemes/options/hooks, and never
+  fatal; fetched revisions are validated (`manifest.json` and `scribe/manifest.json`)
+  before activating the working tree. `NSE_AUTO_UPDATE=false` disables all
+  network access and `NSE_REPO_REF` selects a branch, tag, or pinned 40-hex
+  commit SHA (default `main`).
+- The tree is reset only while no scan is executing; a writer-preferring gate
+  ensures long scans do not starve updates indefinitely while new scans wait
+  for the short reset+sync critical section. `git clean` is never run.
 - Repository updates now reach scripts the user has not edited (tracked through
-  `repoSha256` in `nse:script:<id>`); user edits still win.
+  `repoSha256` in `nse:script:<id>`); user edits still win, and removed upstream
+  unmodified scripts are pruned.
 - An invalid manifest entry (bad ID/path/symlink, missing file, duplicate ID) is
   skipped and logged on its own instead of blocking the whole catalog.
 - New `ScanManager.RegisterModuleSyncHook` and `ScanManager.ModuleRepoCommit`.
 
 ### Added
 
+- **Default module selection & strict entry validation**:
+  - `enabled_scripts` supports bare NSE names, `scribe:<id>`, `*`, and the
+    reserved `sirius:defaults` marker (opting custom profiles into repository
+    `defaults.json` scripts and `enabled_by_default` Scribe modules). System
+    profiles and `*` always include defaults.
+  - NSE entries are normalized and strictly validated (`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
+    against files present in the scripts directory; invalid entries, expressions,
+    flags, or missing scripts are dropped with a single structured warning rather
+    than failing Nmap. Scribe-only templates run Nmap `-sV` without `--script`.
+  - Negated NSE output (`NOT VULNERABLE`) is no longer recorded as a confirmed finding.
 - **Scribe modules** (`internal/scribe`): the scanner now embeds the Scribe runtime (`github.com/SiriusScan/scribe` v1.140.0). It runs Lua `sirius`-dialect modules from `<NSE_BASE_PATH>/scribe/` after nmap in the vulnerability phase.
-  - Templates select modules with `scribe:<id>`. System templates and `*` also add modules marked `enabled_by_default`.
-  - Each manifest entry is validated: id format, path confinement, no symlinks, 1 MiB size cap, SHA-256 match and dialect. The catalog is published to ValKey as `scribe:manifest` and `scribe:module:<id>`.
-  - Modules get facts from nmap `-sV` (service, product, version, TLS and CPE), or from enumerated open ports when nmap produced none.
-  - `http.get`/`http.head` stay bound to the target and do not verify certificates, so self-signed services work. `tcp.exchange` is the stock Scribe capability. Each module may call only the capabilities it declares.
-  - Findings are stored under the scan source `scribe`. When a network check cannot prove patch state, the module's result becomes an informational `SIRIUS-REVIEW-*` record. Module errors, timeouts and CPU-limit hits are logged and never fail the scan.
-- **nmap**: parsing keeps each port's TLS tunnel flag and CPEs (`nmap.TakePortDetails`).
+  - Templates select modules with `scribe:<id>`. System templates, `*`, and `sirius:defaults` also add modules marked `enabled_by_default`.
+  - Each manifest entry is validated: id format, path confinement, no symlinks, 1 MiB size cap, SHA-256 match, dialect, and optional `review` rule (`path`, `min`). The catalog is published to ValKey as `scribe:manifest` (always published, even when empty) and `scribe:module:<id>`.
+  - Modules get facts from nmap `-sV` (service, product, version, TLS and CPE) scoped per scan, or from enumerated open ports when nmap produced none.
+  - `http.get`/`http.head` stay bound to the target and do not verify certificates, so self-signed services work. `tcp.exchange` is the stock Scribe capability. Each module receives an explicit non-nil capability allow-list and modules requesting unregistered capabilities are skipped with a warning.
+  - Findings are stored under the scan source `scribe`. When verdict is `unknown` without findings and either `output.data.patch_review_candidate == true` or the manifest `review` rule matches, the result becomes one informational `SIRIUS-REVIEW-*` record (risk `0`). Module errors, timeouts and CPU-limit hits are logged and never fail the scan.
+- **nmap**: parsing keeps each port's TLS tunnel flag and CPEs scoped per scan.
 
 ## [0.4.1] - 2025-10-12
 

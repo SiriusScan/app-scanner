@@ -29,9 +29,11 @@ Each entry is validated on its own, and a bad entry is skipped with a warning:
 - `min_api_version` is at most 1.
 
 An unknown `schema_version`, or a missing directory or manifest, means no
-modules. `Catalog.Refresh` runs at startup and at the start of every scan that
-selects modules. When the module repo HEAD and the module directory have not
-changed, it does nothing. After a load it publishes:
+modules, though `scribe:manifest` is still published to ValKey with `synced_at`
+and an empty `modules` object so the UI can distinguish a Scribe-capable engine
+from an older build. `Catalog.Refresh` runs via `RegisterModuleSyncHook` on
+every repository update (and on startup). When the module repo HEAD and the
+module directory have not changed, it does nothing. After a load it publishes:
 
 - `scribe:module:<id>`: `{"id","content","metadata","updatedAt"}` (the module keys are written first);
 - `scribe:manifest`: `{"name","version","commit","synced_at","modules"}`;
@@ -42,7 +44,9 @@ and it deletes `scribe:module:<id>` keys for modules that are no longer listed.
 
 A template's `enabled_scripts` selects modules with `scribe:<id>`. Modules with
 `enabled_by_default: true` are also added when the template is a system
-template or `enabled_scripts` contains `*`.
+template, or `enabled_scripts` contains `*` or the reserved `sirius:defaults`
+entry. Modules declaring a capability that is not registered by the engine are
+skipped with a warning.
 
 ## Module contract
 
@@ -95,7 +99,7 @@ this source.
 | --- | --- |
 | Completed with findings | One record per finding. The VID is the finding id if it is a CVE, else `SCRIBE-<MODULE>-<FINDING>`. Title and severity come from the finding. |
 | `vulnerable`, no findings | One record from the manifest. The VID is the first CVE, else `SCRIBE-<MODULE>`. |
-| `unknown`, no findings, `data.patch_review_candidate == true` | One informational record `SIRIUS-REVIEW-<data.cve, first manifest CVE or module id>` with risk 0, confidence 0.3 and an empty CVE field. It means that a servicing-state review is needed. |
+| `unknown`, no findings, `data.patch_review_candidate == true` or manifest `review` rule matches (`review.path` numeric >= `review.min`, or boolean `true` when `min` omitted) | One informational record `SIRIUS-REVIEW-<data.cve, first manifest CVE or module id>` with risk 0, confidence 0.3 and an empty CVE field. It means that a servicing-state review is needed. |
 | Anything else (`not_vulnerable`, plain `unknown`, skipped, error, cancelled) | Nothing is stored. Errors are logged. |
 
 Risk scores: critical 9.5, high 7.5, medium 5.0, low 2.0, info 0. Confidence is

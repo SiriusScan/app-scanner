@@ -7,6 +7,7 @@ toolchain go1.24.1
 require (
 	github.com/SiriusScan/go-api v0.0.36
 	github.com/SiriusScan/pingpp v0.0.0-20261125012228-a6e4289ccaf4
+	github.com/SiriusScan/scribe v1.140.0
 	github.com/lair-framework/go-nmap v0.0.0-20191202052157-3507e0b03523
 	github.com/projectdiscovery/goflags v0.1.68
 	github.com/projectdiscovery/naabu/v2 v2.3.4
@@ -18,7 +19,6 @@ require (
 	github.com/Masterminds/semver/v3 v3.2.1 // indirect
 	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057 // indirect
 	github.com/Mzack9999/go-http-digest-auth-client v0.6.1-0.20220414142836-eb8883508809 // indirect
-	github.com/SiriusScan/scribe v1.140.0 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/akrylysov/pogreb v0.10.1 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect

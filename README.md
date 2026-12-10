@@ -41,7 +41,7 @@ docker logs -f sirius-engine
 | `fingerprint`   | ping++\* | Host liveness + OS detection |
 | `enumeration`   | Naabu    | Fast port enumeration        |
 | `port_scan`     | Naabu    | Alias for enumeration        |
-| `vulnerability` | Nmap+NSE | Vulnerability scanning       |
+| `vulnerability` | Nmap+NSE + Scribe | Vulnerability scanning (NSE scripts + embedded Scribe Lua modules) |
 
 \*ping++ is currently a placeholder - full implementation coming soon.
 
@@ -187,10 +187,20 @@ VALKEY_ADDR=sirius-valkey:6379
 # API
 GO_API_URL=http://sirius-go-api:8080
 
-# Scanning
+# Scanning & Module Channel
 NMAP_PATH=/usr/bin/nmap
-NSE_SCRIPTS_DIR=/opt/sirius/nse/sirius-nse
+NSE_BASE_PATH=/sirius-nse
+NSE_REPO_URL=https://github.com/SiriusScan/sirius-nse.git
+NSE_REPO_REF=main
+NSE_SYNC_INTERVAL=1h
+NSE_AUTO_UPDATE=true
 ```
+
+### Runtime Module Updates & Scribe Phase
+
+- At startup (bounded wait so scan intake never blocks indefinitely on the network), on `NSE_SYNC_INTERVAL` (`0` disables), and on a `scan_control` RabbitMQ message `{"action":"sync_modules","timestamp":"<RFC3339>"}`, the scanner fetches `NSE_REPO_URL` (`NSE_REPO_REF`), validates the fetched manifests before activating the new revision, updates the working tree between scans, and refreshes ValKey (`nse:manifest`, `nse:script:<id>`, `scribe:manifest`, `scribe:module:<id>`). Set `NSE_AUTO_UPDATE=false` for air-gapped operation.
+- Templates select NSE scripts by name, Scribe modules with `scribe:<id>`, `*` for wildcard selection, or `sirius:defaults` to opt a custom template into repository default modules (`defaults.json` and Scribe modules with `enabled_by_default: true`).
+- During the vulnerability phase, selected Scribe (`sirius`-dialect Lua) modules run after Nmap using Nmap `-sV` service facts (or enumerated ports) and store findings under scan source `scribe`. See [`internal/nse/README.md`](internal/nse/README.md) and [`internal/scribe/README.md`](internal/scribe/README.md).
 
 ## Troubleshooting
 
