@@ -123,7 +123,8 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 
 	// Potential script args file locations
 	argsFilePaths := []string{
-		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"), // Docker NSE path
+		filepath.Join(nse.NSEBasePath, "nse", "args.txt"),
+		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"), // Legacy custom catalog
 		"/app-scanner/modules/nmap/args/args.txt",             // Docker app-scanner path (production)
 		"/app-scanner-src/modules/nmap/args/args.txt",         // Docker app-scanner-src path (development)
 		"modules/nmap/args/args.txt",                          // Local path (relative to working directory)
@@ -163,8 +164,9 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	slog.Debug("using port range", "port_range", config.PortRange)
 	args = append(args, "-p", config.PortRange)
 
-	// Add script flag (Nmap will use sirius-nse scripts via symlink)
-	args = append(args, "--script", scriptFlag)
+	if scriptFlag != "" {
+		args = append(args, "--script", scriptFlag)
+	}
 
 	// Add script args file if found
 	if argsFilePath != "" {
@@ -211,7 +213,7 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	return stdout.String(), nil
 }
 
-// executeFallbackScan runs a basic Nmap scan with only safe, essential scripts
+// executeFallbackScan runs service detection alone
 // This is used when the full script scan fails due to script errors
 func executeFallbackScan(config ScanConfig) (string, error) {
 	slog.Info("running fallback scan with minimal safe scripts")
@@ -228,16 +230,6 @@ func executeFallbackScan(config ScanConfig) (string, error) {
 		"-Pn",                  // Treat all hosts as online (fallback assumes we know host is up)
 		"-p", config.PortRange, // Use the same ports from original config
 	}
-
-	// Only use the most reliable default scripts (use names, not paths)
-	safeScripts := []string{
-		"banner",
-		"http-title",
-		"ssl-cert",
-	}
-
-	// Add safe scripts (will use sirius-nse via symlink)
-	args = append(args, "--script", strings.Join(safeScripts, ","))
 
 	// Add target and output format
 	args = append(args, config.Target, "-oX", "-", "-v")
@@ -403,7 +395,33 @@ func extractVulnerabilities(result ScriptResult) []sirius.Vulnerability {
 	// Log the script result for debugging
 	slog.Debug("processing script result", "script_id", result.ID)
 
-	// Check if this is an SMB vulnerability script
+	// These negotiation checks report positive configuration evidence without CVE IDs.
+	if result.ID == "sshv1" || result.ID == "smb2-security-mode" {
+		for _, line := range strings.Split(result.Output, "\n") {
+			line = strings.TrimSpace(line)
+			title := ""
+			switch {
+			case result.ID == "sshv1" && line == "Server supports SSHv1":
+				title = "Server supports obsolete SSH version 1"
+			case result.ID == "smb2-security-mode" &&
+				(line == "Message signing enabled but not required" ||
+					line == "Message signing is disabled and not required!" ||
+					line == "Message signing is disabled!"):
+				title = "SMB message signing is not enforced"
+			}
+			if title != "" {
+				return []sirius.Vulnerability{{
+					VID:         result.ID,
+					Title:       title,
+					Description: line,
+					Confidence:  0.90,
+					Metadata:    buildFindingMetadata(line, "", result.ID, nil),
+				}}
+			}
+		}
+		return nil
+	}
+
 	if strings.HasPrefix(result.ID, "smb-vuln") {
 		// For SMB vulnerability scripts, specially handle the output
 		if strings.Contains(result.Output, "VULNERABLE") || strings.Contains(result.Output, "vulnerable") {

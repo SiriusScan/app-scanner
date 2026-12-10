@@ -2,6 +2,7 @@ package nmap
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
@@ -269,8 +270,8 @@ func TestExecuteNmapWithConfig(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping nmap integration test in short mode")
 	}
-	if _, err := os.Stat("/sirius-nse/manifest.json"); err != nil {
-		t.Skip("Skipping: /sirius-nse/manifest.json not present (container-only fixture)")
+	if _, err := os.Stat(filepath.Join(nse.NSEBasePath, nse.ManifestFile)); err != nil {
+		t.Skip("Skipping: NSE catalog manifest not present (container-only fixture)")
 	}
 	tests := []struct {
 		name    string
@@ -488,4 +489,22 @@ func TestProcessNmapOutputPersistsServiceOnPortsWithoutFindings(t *testing.T) {
 	assert.Equal(t, "ajp13", byPort[8009].ServiceName)
 	assert.Equal(t, "Apache Jserv", byPort[8009].ServiceProduct)
 	assert.Equal(t, "Protocol v1.3", byPort[8009].ServiceExtraInfo)
+}
+
+func TestNegotiationFindingsRequirePositiveOutput(t *testing.T) {
+	for _, tc := range []struct {
+		id     string
+		output string
+		want   int
+	}{
+		{"sshv1", "Server supports SSHv1", 1},
+		{"sshv1", "ERROR: Server supports SSHv1 check failed", 0},
+		{"smb2-security-mode", "\n  3:1:1:\n    Message signing enabled but not required", 1},
+		{"smb2-security-mode", "\n  3:1:1:\n    Message signing enabled and required", 0},
+	} {
+		findings := extractVulnerabilities(ScriptResult{ID: tc.id, Output: tc.output})
+		if len(findings) != tc.want {
+			t.Errorf("%s output %q gave %d findings, want %d", tc.id, tc.output, len(findings), tc.want)
+		}
+	}
 }

@@ -141,7 +141,7 @@ func TestNSESyncAndUpdate(t *testing.T) {
 		Repositories: []Repository{
 			{
 				Name: "sirius-nse",
-				URL:  "https://github.com/SiriusScan/sirius-nse.git",
+				URL:  "https://example.invalid/sirius-nse.git",
 			},
 		},
 	}
@@ -156,7 +156,7 @@ func TestNSESyncAndUpdate(t *testing.T) {
 		t.Fatalf("failed to preload repository list: %v", err)
 	}
 
-	repoManager := NewRepoManager(repoRoot, "https://github.com/SiriusScan/sirius-nse.git")
+	repoManager := NewRepoManager(repoRoot, "https://example.invalid/sirius-nse.git")
 	syncManager := NewSyncManager(repoManager, kvStore)
 
 	t.Run("Sync writes canonical manifest and script content", func(t *testing.T) {

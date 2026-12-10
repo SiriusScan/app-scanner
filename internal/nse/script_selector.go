@@ -1,8 +1,9 @@
 package nse
 
 import (
-	"log/slog"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -37,93 +38,25 @@ func (s *ScriptSelector) SelectScripts(protocols ...string) []string {
 // BuildNmapScriptFlag constructs the --script flag value for Nmap command
 // It returns both the flag and any error that occurred during construction
 func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error) {
-	// Directly use script IDs for Nmap rather than full paths
 	var scriptIDs []string
-
-	// Check if this is a wildcard scan (all protocols)
-	isWildcardScan := containsProtocol(protocols, "*")
-
-	// Track blacklist statistics
-	blacklistCount := 0
-	blacklistReasons := make(map[string]int)
-
-	// For wildcard scans, skip manifest iteration - we'll use curated essential scripts only
-	if !isWildcardScan {
-		// For each script in manifest, check if it matches the protocols
-		for id, script := range s.manifest.Scripts {
-			// Ensure script ID doesn't have .nse extension
-			scriptID := strings.TrimSuffix(id, ".nse")
-
-			// Check blacklist first
-			if isBlacklisted, reason := IsBlacklisted(scriptID); isBlacklisted {
-				blacklistCount++
-				blacklistReasons[reason]++
-				continue
-			}
-
-			// Include scripts that match any of the protocols or have "*" protocol
-			if script.Protocol == "*" || containsProtocol(protocols, script.Protocol) {
-				scriptIDs = append(scriptIDs, scriptID)
-			}
+	wildcard := containsProtocol(protocols, "*")
+	reviewed := []string{"rsa-vuln-roca", "smb2-security-mode", "sshv1", "ssl-dh-params", "ssl-poodle"}
+	for id, script := range s.manifest.Scripts {
+		scriptID := strings.TrimSuffix(id, ".nse")
+		if blocked, _ := IsBlacklisted(scriptID); blocked {
+			continue
 		}
-	} else {
-		// For wildcard scans, count blacklisted scripts for stats
-		for id, _ := range s.manifest.Scripts {
-			scriptID := strings.TrimSuffix(id, ".nse")
-			if isBlacklisted, reason := IsBlacklisted(scriptID); isBlacklisted {
-				blacklistCount++
-				blacklistReasons[reason]++
-			}
+		// Wildcard templates use the reviewed defaults even with a custom catalog.
+		if wildcard && slices.Contains(reviewed, scriptID) ||
+			!wildcard && (script.Protocol == "*" || containsProtocol(protocols, script.Protocol)) {
+			scriptIDs = append(scriptIDs, scriptID)
 		}
 	}
-
-	// Log blacklist statistics if any scripts were filtered
-	if blacklistCount > 0 {
-		slog.Debug("filtered blacklisted scripts", "count", blacklistCount)
+	if wildcard && len(scriptIDs) == 0 {
+		return "", fmt.Errorf("NSE manifest contains no reviewed default checks")
 	}
-
-	// For wildcard scans, use ONLY high-value CVE detection scripts
-	// This dramatically reduces scan time (206 scripts = 87min, 10 scripts = ~4min)
-	if isWildcardScan {
-		essentialScripts := []string{
-			// TOP PRIORITY: CVE Detection
-			"vulners", // Comprehensive CVE database lookup (HIGHEST VALUE)
-
-			// Service Identification (needed for context)
-			"banner",     // Basic banner grabbing
-			"http-title", // HTTP service identification
-			"ssl-cert",   // SSL certificate info
-
-			// Critical Vulnerabilities
-			"smb-vuln-ms17-010",      // EternalBlue (critical SMB vulnerability)
-			"http-shellshock",        // Shellshock vulnerability
-			"http-vuln-cve2017-5638", // Apache Struts RCE
-
-			// Service Discovery
-			"http-enum",        // HTTP path enumeration
-			"smb-os-discovery", // SMB OS detection
-			"ftp-anon",         // Anonymous FTP access
-		}
-
-		// Add all essential scripts to the list
-		scriptIDs = essentialScripts
-
-		slog.Debug("wildcard scan - using minimal high-value CVE detection scripts")
-	}
-
-	if len(scriptIDs) == 0 {
-		// If no scripts selected, include vulners as fallback
-		return "vulners", nil
-	}
-
-	// Use script names only (no paths) to avoid duplicate script IDs
-	// Nmap will search its default paths (/usr/local/share/nmap/scripts/)
-	scriptList := strings.Join(scriptIDs, ",")
-
-	// Log the final script count for debugging
-	slog.Debug("vulnerability scan script selection complete", "script_count", len(scriptIDs))
-
-	return scriptList, nil
+	slices.Sort(scriptIDs)
+	return strings.Join(scriptIDs, ","), nil
 }
 
 // isPriorityProtocol determines if a protocol should be included in wildcard scans
