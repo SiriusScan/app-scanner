@@ -11,10 +11,12 @@ import (
 // admittedScanPlan is set before scheduling and shared read-only by the run.
 // A host's port override is applied to a copy of the original options.
 type admittedScanPlan struct {
-	currentScanOptions ScanOptions
-	scriptSelection    []string
-	agentOnly          bool
-	digest             string
+	currentScanOptions    ScanOptions
+	scriptSelection       []string // NSE only
+	scribeSelection       []string // Scribe module IDs, "scribe:" prefix stripped
+	includeDefaultModules bool
+	agentOnly             bool
+	digest                string
 }
 
 type templateAdmissionError struct {
@@ -55,22 +57,40 @@ func resolveScanPlan(ctx context.Context, options ScanOptions, lookup templateLo
 				return plan, &templateAdmissionError{templateID: options.TemplateID, cause: err}
 			}
 		}
-		plan.scriptSelection = append([]string(nil), template.EnabledScripts...)
+		plan.scriptSelection, plan.scribeSelection = splitModuleSelection(template.EnabledScripts)
+		plan.includeDefaultModules = template.Type == SystemTemplate || contains(template.EnabledScripts, "*")
 	}
 	plan.currentScanOptions = cloneScanOptions(options)
 
 	// Use a fixed representation of the effective options and preserve slice
 	// order. Descriptive metadata and the host-local port override are excluded.
 	encoded, err := json.Marshal(struct {
-		Options   ScanOptions `json:"options"`
-		Scripts   []string    `json:"scripts"`
-		AgentOnly bool        `json:"agent_only"`
-	}{plan.currentScanOptions, plan.scriptSelection, plan.agentOnly})
+		Options        ScanOptions `json:"options"`
+		Scripts        []string    `json:"scripts"`
+		ScribeModules  []string    `json:"scribe_modules,omitempty"`
+		DefaultModules bool        `json:"default_modules,omitempty"`
+		AgentOnly      bool        `json:"agent_only"`
+	}{plan.currentScanOptions, plan.scriptSelection, plan.scribeSelection, plan.includeDefaultModules, plan.agentOnly})
 	if err != nil {
 		return admittedScanPlan{}, fmt.Errorf("encode admitted scan plan: %w", err)
 	}
 	plan.digest = fmt.Sprintf("sha256:%x", sha256.Sum256(encoded))
 	return plan, nil
+}
+
+// splitModuleSelection separates "scribe:<id>" entries (returned without the
+// prefix) from NSE script entries.
+func splitModuleSelection(entries []string) (nse, scribe []string) {
+	for _, entry := range entries {
+		if id, ok := strings.CutPrefix(strings.TrimSpace(entry), "scribe:"); ok {
+			if id = strings.TrimSpace(id); id != "" {
+				scribe = append(scribe, id)
+			}
+			continue
+		}
+		nse = append(nse, entry)
+	}
+	return nse, scribe
 }
 
 func applyTemplateDefaults(options ScanOptions, defaults TemplateOptions) ScanOptions {
