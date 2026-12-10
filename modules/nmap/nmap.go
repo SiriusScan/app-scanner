@@ -311,7 +311,9 @@ func processNmapOutput(output string) (sirius.Host, error) {
 	// Process ports and services
 	var ports []sirius.Port
 	var services []sirius.Service
+	details := make([]PortDetail, 0, len(nmapHost.Ports))
 	for _, port := range nmapHost.Ports {
+		details = append(details, portDetailFor(port))
 		serviceName := strings.TrimSpace(port.Service.Name)
 		serviceProduct := strings.TrimSpace(port.Service.Product)
 		serviceVersion := strings.TrimSpace(port.Service.Version)
@@ -356,6 +358,7 @@ func processNmapOutput(output string) (sirius.Host, error) {
 	}
 	host.Ports = ports
 	host.Services = services
+	recordPortDetails(host.IP, details)
 
 	// Process host-level script outputs
 	for _, script := range nmapHost.HostScripts {
