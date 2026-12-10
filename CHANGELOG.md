@@ -1,5 +1,17 @@
 # Changelog - app-scanner
 
+## [Unreleased]
+
+### Added
+
+- **Scribe modules** (`internal/scribe`): the scanner now embeds the Scribe runtime (`github.com/SiriusScan/scribe` v1.140.0). It runs Lua `sirius`-dialect modules from `<NSE_BASE_PATH>/scribe/` after nmap in the vulnerability phase.
+  - Templates select modules with `scribe:<id>`. System templates and `*` also add modules marked `enabled_by_default`.
+  - Each manifest entry is validated: id format, path confinement, no symlinks, 1 MiB size cap, SHA-256 match and dialect. The catalog is published to ValKey as `scribe:manifest` and `scribe:module:<id>`.
+  - Modules get facts from nmap `-sV` (service, product, version, TLS and CPE), or from enumerated open ports when nmap produced none.
+  - `http.get`/`http.head` stay bound to the target and do not verify certificates, so self-signed services work. `tcp.exchange` is the stock Scribe capability. Each module may call only the capabilities it declares.
+  - Findings are stored under the scan source `scribe`. When a network check cannot prove patch state, the module's result becomes an informational `SIRIUS-REVIEW-*` record. Module errors, timeouts and CPU-limit hits are logged and never fail the scan.
+- **nmap**: parsing keeps each port's TLS tunnel flag and CPEs (`nmap.TakePortDetails`).
+
 ## [0.4.1] - 2025-10-12
 
 ### 🚨 Critical Bug Fix: NSE Script Fatal Errors
