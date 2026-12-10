@@ -12,10 +12,13 @@ import (
 const (
 	// DefaultNSERepoURL is the default Git repository URL for Sirius NSE scripts.
 	// Override with the NSE_REPO_URL environment variable.
-	DefaultNSERepoURL = "https://github.com/SiriusScan/sirius-nse.git"
+	DefaultNSERepoURL  = "https://github.com/SiriusScan/sirius-scripts.git"
+	defaultNSERepoName = "sirius-scripts"
+	legacyNSERepoName  = "sirius-nse"
+	legacyNSERepoURL   = "https://github.com/SiriusScan/sirius-nse.git"
 	// DefaultNSEBasePath is the default base path where NSE scripts are stored.
 	// Override with the NSE_BASE_PATH environment variable.
-	DefaultNSEBasePath = "/sirius-nse"
+	DefaultNSEBasePath = "/" + defaultNSERepoName
 	// ManifestFile is the name of the manifest file
 	ManifestFile = "manifest.json"
 )

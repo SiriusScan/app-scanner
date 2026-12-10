@@ -454,3 +454,47 @@ func TestCatalogRejectsIDsUnsupportedByUI(t *testing.T) {
 		})
 	}
 }
+
+func TestCatalogReplacesLegacyDefaultWithoutChangingCustomEntries(t *testing.T) {
+	ctx := context.Background()
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{
+		defaultNSERepoName: {"sshv1": "-- reviewed SSH check"},
+	})
+	oldRepositories := `{"repositories":[{"name":"sirius-nse","url":"https://github.com/SiriusScan/sirius-nse.git"}]}`
+	oldManifest := `{"name":"sirius-nse","scripts":{"sshv1":{"path":"scripts/sshv1.nse","source":{"type":"repository","repository":"sirius-nse"}},"retired":{"path":"scripts/retired.nse","source":{"type":"repository","repository":"sirius-nse"}},"custom":{"path":"scripts/custom.nse","source":{"type":"custom"}}},"deletedScripts":{"deleted":true}}`
+	kv.SetValue(ctx, ValKeyRepoManifestKey, oldRepositories)
+	kv.SetValue(ctx, ValKeyManifestKey, oldManifest)
+	catalogPath := filepath.Join(dir, defaultNSERepoName, ManifestFile)
+	data, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(catalogPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Sync(ctx); err == nil {
+		t.Fatal("missing replacement catalog was accepted")
+	}
+	if got := kv.snapshot(); got[ValKeyRepoManifestKey] != oldRepositories || got[ValKeyManifestKey] != oldManifest {
+		t.Fatal("failed migration changed the published catalog")
+	}
+	if err := os.WriteFile(catalogPath, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := sm.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, entries, deleted := decodeCatalog(t, kv)
+		if len(entries) != 2 || entries["custom"] == nil || !deleted["deleted"] {
+			t.Fatalf("curation or custom data changed: %v %v", entries, deleted)
+		}
+		source, err := entrySource(entries["sshv1"])
+		if err != nil || source.Repository != defaultNSERepoName {
+			t.Fatalf("retained script ownership: %+v, %v", source, err)
+		}
+		if got := kv.snapshot()[ValKeyRepoManifestKey]; !strings.Contains(got, DefaultNSERepoURL) {
+			t.Fatalf("replacement repository not published: %s", got)
+		}
+	}
+}

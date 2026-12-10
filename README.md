@@ -189,7 +189,7 @@ GO_API_URL=http://sirius-go-api:8080
 
 # Scanning
 NMAP_PATH=/usr/bin/nmap
-NSE_SCRIPTS_DIR=/opt/sirius/nse/sirius-nse
+NSE_SCRIPTS_DIR=/opt/sirius/nse/sirius-scripts
 ```
 
 ## Troubleshooting

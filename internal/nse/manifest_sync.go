@@ -230,6 +230,13 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 		if err := json.Unmarshal([]byte(*repoRaw), &repositories); err != nil || repositories.Repositories == nil {
 			return fmt.Errorf("invalid NSE repository list")
 		}
+		migratingDefault := false
+		for i, repo := range repositories.Repositories {
+			if repo.Name == legacyNSERepoName && strings.TrimSuffix(repo.URL, ".git") == strings.TrimSuffix(legacyNSERepoURL, ".git") {
+				repositories.Repositories[i] = Repository{Name: defaultNSERepoName, URL: DefaultNSERepoURL}
+				migratingDefault = true
+			}
+		}
 		candidates, first, err := sm.collectCatalog(&repositories)
 		if err != nil {
 			return err
@@ -257,6 +264,9 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 			}
 			candidate, found := candidates[id]
 			if source.Type == "repository" && (!found || candidate.repository != source.Repository) {
+				if found && migratingDefault && source.Repository == legacyNSERepoName && candidate.repository == defaultNSERepoName {
+					continue
+				}
 				if found {
 					return fmt.Errorf("script %q changes repository ownership from %q to %q", id, source.Repository, candidate.repository)
 				}
@@ -358,7 +368,18 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 			}
 			files = append(files, scriptFile{path: path, content: body})
 		}
-		if manifestRaw == nil && first != nil {
+		if migratingDefault {
+			if err := errors.Join(failures...); err != nil {
+				return fmt.Errorf("validate replacement NSE catalog: %w", err)
+			}
+			repositoryJSON, err := json.Marshal(repositories)
+			if err != nil {
+				return err
+			}
+			value := string(repositoryJSON)
+			updates[ValKeyRepoManifestKey] = &value
+		}
+		if first != nil && (manifestRaw == nil || migratingDefault && string(root["name"]) == `"sirius-nse"` && first.Name == defaultNSERepoName) {
 			root["name"], _ = json.Marshal(first.Name)
 			root["version"], _ = json.Marshal(first.Version)
 			root["description"], _ = json.Marshal(first.Description)

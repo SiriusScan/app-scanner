@@ -12,7 +12,7 @@ This package manages NSE scripts in the Sirius Scanner, providing a robust synch
 ```
 /opt/sirius/nse/               # Base directory in Docker
 ├── manifest.json            # Repository list manifest
-├── sirius-nse/             # Repository directory
+├── sirius-scripts/             # Repository directory
 │   ├── manifest.json      # Repository manifest
 │   └── scripts/          # NSE scripts directory
 │       └── vulners.nse  # Example script
@@ -31,8 +31,8 @@ The NSE system uses several types of manifests that work together:
    {
      "repositories": [
        {
-         "name": "sirius-nse",
-         "url": "https://github.com/SiriusScan/sirius-nse.git"
+         "name": "sirius-scripts",
+         "url": "https://github.com/SiriusScan/sirius-scripts.git"
        }
      ]
    }
@@ -46,7 +46,7 @@ The NSE system uses several types of manifests that work together:
 
    ```json
    {
-     "name": "sirius-nse",
+     "name": "sirius-scripts",
      "version": "0.1.0",
      "description": "NSE scripts for Sirius",
      "scripts": {
@@ -101,7 +101,7 @@ Key naming convention:
 
 ```go
 // Create a repo manager with Docker path
-repoManager := nse.NewRepoManager("/opt/sirius/nse/sirius-nse", repoURL)
+repoManager := nse.NewRepoManager("/sirius-scripts", repoURL)
 
 // Create a sync manager
 syncManager := nse.NewSyncManager(repoManager, kvStore)

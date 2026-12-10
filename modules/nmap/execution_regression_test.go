@@ -16,7 +16,10 @@ func TestNmapArgumentsPathAndProfileFailure(t *testing.T) {
 			name = "script_failure_is_not_successful_fallback"
 		}
 		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			oldWD, err := os.Getwd()
 			if err != nil {
 				t.Fatal(err)

@@ -208,37 +208,11 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 
 	systemTemplates := []Template{
 		{
-			ID:          "high-risk",
-			Name:        "High Risk Scan",
-			Description: "Focused scan targeting critical vulnerabilities. Uses discovery to find open ports, then runs high-value vulnerability scripts.",
-			Type:        SystemTemplate,
-			EnabledScripts: []string{
-				// Critical CVE Detection
-				"vulners", // CVE database matching (highest value)
-
-				// Critical SMB Vulnerabilities
-				"smb-vuln-ms17-010.nse", // EternalBlue (WannaCry)
-				"smb-vuln-ms08-067.nse", // Critical SMB RCE
-
-				// Critical SSL/TLS Vulnerabilities
-				"ssl-heartbleed.nse",    // Heartbleed
-				"ssl-poodle.nse",        // POODLE attack
-				"ssl-ccs-injection.nse", // CCS Injection
-
-				// Critical HTTP Vulnerabilities
-				"http-shellshock.nse",        // Shellshock (bash RCE)
-				"http-vuln-cve2017-5638.nse", // Apache Struts RCE
-
-				// Service Identification
-				"banner.nse",           // Service version detection
-				"http-title.nse",       // HTTP server identification
-				"ssl-cert.nse",         // SSL certificate information
-				"smb-os-discovery.nse", // SMB OS and version
-
-				// Common Misconfigurations
-				"ftp-anon.nse",        // Anonymous FTP access
-				"smb-enum-shares.nse", // SMB share enumeration
-			},
+			ID:             "high-risk",
+			Name:           "High Risk Scan",
+			Description:    "Checks discovered services for vulnerabilities using the reviewed community catalog.",
+			Type:           SystemTemplate,
+			EnabledScripts: []string{"*"},
 			ScanOptions: TemplateOptions{
 				ScanTypes:  []string{"fingerprint", "enumeration", "vulnerability"},
 				PortRange:  "", // Let discovery find open ports
@@ -250,7 +224,7 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 		{
 			ID:             "all",
 			Name:           "All Scripts Scan",
-			Description:    "Comprehensive scan using all available scripts against discovered ports. Thorough but time-intensive.",
+			Description:    "Runs the reviewed community network checks against discovered ports.",
 			Type:           SystemTemplate,
 			EnabledScripts: []string{"*"}, // Special marker for "all scripts"
 			ScanOptions: TemplateOptions{
@@ -262,23 +236,11 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 			},
 		},
 		{
-			ID:          "quick",
-			Name:        "Quick Scan",
-			Description: "Fast reconnaissance scan with essential scripts. Best for rapid assessment of common services.",
-			Type:        SystemTemplate,
-			EnabledScripts: []string{
-				// Essential vulnerability detection
-				"vulners", // CVE database matching
-
-				// Basic service identification
-				"banner.nse",     // Service banners
-				"http-title.nse", // HTTP server info
-				"ssl-cert.nse",   // SSL certificate
-
-				// Quick common issue checks
-				"ftp-anon.nse",      // Anonymous FTP
-				"smb-protocols.nse", // SMB version
-			},
+			ID:             "quick",
+			Name:           "Quick Scan",
+			Description:    "Checks for legacy SSH and weak SMB signing on common service ports.",
+			Type:           SystemTemplate,
+			EnabledScripts: []string{"sshv1", "smb2-security-mode"},
 			ScanOptions: TemplateOptions{
 				ScanTypes:  []string{"fingerprint", "enumeration", "vulnerability"},
 				PortRange:  top20Ports, // Small fallback for speed
@@ -305,25 +267,11 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 			},
 		},
 		{
-			ID:          "full-scan",
-			Name:        "Full Scan (Network + Agent)",
-			Description: "Comprehensive scan combining network scanning with agent-based vulnerability detection for maximum coverage.",
-			Type:        SystemTemplate,
-			EnabledScripts: []string{
-				"vulners",
-				"smb-vuln-ms17-010.nse",
-				"smb-vuln-ms08-067.nse",
-				"ssl-heartbleed.nse",
-				"ssl-poodle.nse",
-				"ssl-ccs-injection.nse",
-				"http-shellshock.nse",
-				"banner.nse",
-				"http-title.nse",
-				"ssl-cert.nse",
-				"smb-os-discovery.nse",
-				"ftp-anon.nse",
-				"smb-enum-shares.nse",
-			},
+			ID:             "full-scan",
+			Name:           "Full Scan (Network + Agent)",
+			Description:    "Combines reviewed community network checks with agent-based vulnerability detection.",
+			Type:           SystemTemplate,
+			EnabledScripts: []string{"*"},
 			ScanOptions: TemplateOptions{
 				ScanTypes:  []string{"fingerprint", "enumeration", "discovery", "vulnerability"},
 				PortRange:  "",
@@ -339,21 +287,6 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 				},
 			},
 		},
-	}
-
-	// Load all NSE scripts from manifest to replace "*" wildcard
-	allScripts, err := tm.loadAllNSEScripts(ctx)
-	if err != nil {
-		slog.Warn("failed to load NSE scripts for 'all' template, wildcard may not work correctly", "error", err)
-	} else {
-		// Replace "*" wildcard with actual script list
-		for i := range systemTemplates {
-			if systemTemplates[i].ID == "all" && len(systemTemplates[i].EnabledScripts) == 1 && systemTemplates[i].EnabledScripts[0] == "*" {
-				systemTemplates[i].EnabledScripts = allScripts
-				slog.Info("loaded NSE scripts for 'All Scripts' template", "script_count", len(allScripts))
-				break
-			}
-		}
 	}
 
 	// Create or update each system template
@@ -460,36 +393,6 @@ func equalAgentScanConfig(a, b *AgentScanConfig) bool {
 
 	return equalStringSlice(a.AgentIDs, b.AgentIDs) &&
 		equalStringSlice(a.TemplateFilter, b.TemplateFilter)
-}
-
-// loadAllNSEScripts loads all NSE script IDs from the manifest
-func (tm *TemplateManager) loadAllNSEScripts(ctx context.Context) ([]string, error) {
-	// Try to get NSE manifest from ValKey
-	manifestKey := "nse:manifest"
-	resp, err := tm.kvStore.GetValue(ctx, manifestKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get NSE manifest from ValKey: %w", err)
-	}
-
-	// Parse manifest JSON
-	var manifest struct {
-		Scripts map[string]interface{} `json:"scripts"`
-	}
-	if err := json.Unmarshal([]byte(resp.Message.Value), &manifest); err != nil {
-		return nil, fmt.Errorf("failed to parse NSE manifest: %w", err)
-	}
-
-	// Extract all script IDs (keys from the scripts map)
-	scriptIDs := make([]string, 0, len(manifest.Scripts))
-	for scriptID := range manifest.Scripts {
-		scriptIDs = append(scriptIDs, scriptID)
-	}
-
-	if len(scriptIDs) == 0 {
-		return nil, fmt.Errorf("no scripts found in NSE manifest")
-	}
-
-	return scriptIDs, nil
 }
 
 // validateTemplate validates template fields
