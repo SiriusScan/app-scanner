@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
+	"github.com/SiriusScan/app-scanner/internal/scribe"
+	"github.com/SiriusScan/app-scanner/modules/nmap"
 	"github.com/SiriusScan/go-api/sirius"
 	"github.com/SiriusScan/go-api/sirius/infraauth"
 	"github.com/SiriusScan/go-api/sirius/postgres/models"
@@ -109,6 +111,9 @@ type ScanManager struct {
 	// Runtime module-repository updates (module_sync.go).
 	modules     *moduleChannel
 	modulesOnce sync.Once
+
+	// Scribe module catalog and engine, shared by run snapshots; nil disables Scribe.
+	scribe *scribeRuntime
 }
 
 // SourcedHostRequest represents the request structure for source-aware API submissions
@@ -155,6 +160,7 @@ func NewScanManager(kvStore store.KVStore, toolFactory *ScanToolFactory, updater
 		scanStrategies: map[string]ScanStrategy{
 			"nmap": &NmapStrategy{},
 		},
+		scribe: newScribeRuntime(kvStore),
 	}
 
 	// Create and start the worker pool with 10 workers
@@ -195,6 +201,11 @@ func (sm *ScanManager) detectScannerVersion(toolName string) string {
 	case "ping++":
 		slog.Debug("ping++ is a library; no CLI version to detect")
 		return "embedded"
+	case scribe.SourceName:
+		if sm.scribe != nil && sm.scribe.runner != nil {
+			return sm.scribe.runner.SourceVersion()
+		}
+		return scribe.EngineVersion()
 	default:
 		slog.Debug("No version detection available for tool", "tool_name", toolName)
 		return "unknown"
@@ -433,6 +444,9 @@ func (sm *ScanManager) handleScanMessage(scanMsg ScanMessage, lookup templateLoo
 		return
 	}
 	sm.toolFactory.SetOptions(cloneScanOptions(plan.currentScanOptions))
+	if len(plan.scribeSelection) > 0 || plan.includeDefaultModules {
+		sm.RefreshScribeModules(sm.ctx)
+	}
 
 	// Expand and deduplicate every target before workers start. Incremental
 	// totals let the first fast host complete a scan before later targets exist.
@@ -703,7 +717,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		}
 
 		// Run vulnerability scan with specific ports
-		if err := sm.runVulnerabilityWithPorts(ctx, ip, portList, &reports); err != nil {
+		if err := sm.runVulnerabilityPhase(ctx, ip, portList, discoveredPorts, &reports); err != nil {
 			slog.Error("Vulnerability scan failed", "ip", ip, "error", err)
 			if ctx.Err() == nil {
 				sm.updateScanStatusWithInventory("failed", reports)
@@ -871,6 +885,12 @@ func (sm *ScanManager) runVulnerability(ctx context.Context, ip string) error {
 
 // runVulnerabilityWithPorts performs vulnerability scan with optional port override
 func (sm *ScanManager) runVulnerabilityWithPorts(ctx context.Context, ip string, portList string, reports *inventoryReportTally) error {
+	return sm.runVulnerabilityPhase(ctx, ip, portList, nil, reports)
+}
+
+// runVulnerabilityPhase runs nmap and then the selected Scribe modules. The
+// enumerated ports are Scribe's fallback facts when nmap supplies none.
+func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip string, portList string, enumerated []int, reports *inventoryReportTally) error {
 	startTime := time.Now()
 
 	// Port overrides are host-local. Mutating the shared options races with
@@ -880,11 +900,17 @@ func (sm *ScanManager) runVulnerabilityWithPorts(ctx context.Context, ip string,
 	vulnStrategy := sm.vulnerabilityStrategy()
 	vulnResults, err := vulnStrategy.ExecuteWithContext(ctx, ip)
 	duration := time.Since(startTime)
+	detailsIP := vulnResults.IP
+	if detailsIP == "" {
+		detailsIP = ip
+	}
+	portDetails := nmap.TakePortDetails(detailsIP)
 
 	if err != nil {
 		sm.logger.LogToolExecution(sm.currentScanID, ip, "nmap", duration, false, map[string]interface{}{
 			"error": err.Error(),
 		})
+		sm.runScribePhase(ctx, ip, sirius.Host{}, nil, enumerated, reports)
 		return fmt.Errorf("vulnerability scan failed for %s: %w", ip, err)
 	}
 
@@ -907,7 +933,9 @@ func (sm *ScanManager) runVulnerabilityWithPorts(ctx context.Context, ip string,
 	}
 	sm.logger.LogVulnerabilityScan(sm.currentScanID, ip, vulnerabilities, "nmap")
 
-	return sm.recordVulnerabilityResults(ip, vulnResults, "nmap", reports)
+	recordErr := sm.recordVulnerabilityResults(ip, vulnResults, "nmap", reports)
+	sm.runScribePhase(ctx, ip, vulnResults, portDetails, enumerated, reports)
+	return recordErr
 }
 
 func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.Host, toolName string, reports *inventoryReportTally) error {

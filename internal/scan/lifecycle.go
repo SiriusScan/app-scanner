@@ -47,6 +47,7 @@ func (sm *ScanManager) executionSnapshot(ctx context.Context, scanID string, opt
 		kvStore: sm.kvStore, apiBaseURL: sm.apiBaseURL,
 		scopedIngestURL: sm.scopedIngestURL, subjectID: sm.subjectID,
 		apiHTTPClient: sm.apiHTTPClient, logger: sm.logger,
+		scribe: sm.scribe,
 	}
 }
 
