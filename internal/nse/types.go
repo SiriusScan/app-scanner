@@ -3,8 +3,12 @@ package nse
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/SiriusScan/go-api/sirius/store/templates"
 )
@@ -91,6 +95,13 @@ type ScriptContent struct {
 	Content   string   `json:"content"`   // The actual script content
 	Metadata  Metadata `json:"metadata"`  // Script metadata
 	UpdatedAt int64    `json:"updatedAt"` // Unix timestamp of last update
+	// RepoSHA256 is the hex SHA-256 of the last body the module repository
+	// provided for this script. When the stored body still hashes to it, the
+	// script is unedited and a newer repository body replaces it. Envelopes
+	// written before this field existed have no hash (see manifest_sync.go).
+	RepoSHA256 string `json:"repoSha256,omitempty"`
+	// RepoCommit is the module repository commit that provided RepoSHA256.
+	RepoCommit string `json:"repoCommit,omitempty"`
 }
 
 // Metadata represents additional information about a script
@@ -131,4 +142,55 @@ func SaveManifest(manifest *Manifest, path string) error {
 	}
 
 	return nil
+}
+
+// Runtime module-update configuration. These are read once at process start;
+// tests and callers may override the fields on RepoManager directly.
+const (
+	// DefaultNSERepoRef is the branch, tag or commit fetched by runtime updates.
+	DefaultNSERepoRef = "main"
+	// DefaultNSESyncInterval is the period between automatic update checks.
+	DefaultNSESyncInterval = time.Hour
+	// DefaultNSEFetchTimeout bounds every git network operation.
+	DefaultNSEFetchTimeout = 60 * time.Second
+)
+
+// NSERepoRef is the ref fetched by runtime updates (NSE_REPO_REF, default "main").
+var NSERepoRef = envOrDefault("NSE_REPO_REF", DefaultNSERepoRef)
+
+// NSEAutoUpdate reports whether runtime updates may touch the network
+// (NSE_AUTO_UPDATE, default true). "false" makes every update a no-op so
+// air-gapped installs only ever use the tree baked into the image.
+var NSEAutoUpdate = parseBoolEnv("NSE_AUTO_UPDATE", true)
+
+// NSESyncInterval returns the periodic update interval (NSE_SYNC_INTERVAL, a Go
+// duration, default 1h). Zero disables the periodic check; startup and manual
+// sync_modules triggers still run. Invalid values fall back to the default.
+func NSESyncInterval() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("NSE_SYNC_INTERVAL"))
+	if raw == "" {
+		return DefaultNSESyncInterval
+	}
+	if raw == "0" {
+		return 0
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil || value < 0 {
+		slog.Warn("invalid NSE_SYNC_INTERVAL, using default", "value", raw, "default", DefaultNSESyncInterval)
+		return DefaultNSESyncInterval
+	}
+	return value
+}
+
+func parseBoolEnv(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("invalid boolean environment value, using default", "key", key, "value", raw, "default", fallback)
+		return fallback
+	}
+	return value
 }

@@ -105,6 +105,10 @@ type ScanManager struct {
 	isCancelling     bool               // Flag to indicate cancellation in progress
 	keyedRuns        map[string]*ScanManager
 	coordinator      *ScanManager
+
+	// Runtime module-repository updates (module_sync.go).
+	modules     *moduleChannel
+	modulesOnce sync.Once
 }
 
 // SourcedHostRequest represents the request structure for source-aware API submissions
@@ -353,21 +357,18 @@ func (sm *ScanManager) submitFingerprintResult(ip string, result FingerprintResu
 // unavailable at startup or drops the connection later, the listener will
 // automatically reconnect with exponential backoff instead of crashing.
 func (sm *ScanManager) ListenForScans() {
-	// Sync NSE scripts before starting to listen for scans
-	if err := sm.nseSync.Sync(sm.ctx); err != nil {
-		slog.Warn("Failed to sync NSE scripts", "error", err)
-	}
-
-	// Initialize system templates
-	if err := sm.templateManager.InitializeSystemTemplates(sm.ctx); err != nil {
-		slog.Warn("Failed to initialize system templates", "error", err)
-	}
+	// Update the module repository (bounded by the fetch timeout, never
+	// fatal), sync NSE scripts, initialize system templates and run module
+	// hooks; then keep checking on NSE_SYNC_INTERVAL and sync_modules.
+	sm.startModuleChannel(sm.ctx)
 
 	queue.ListenWithRetry(sm.ctx, "scan", sm.handleMessage)
 }
 
 // handleMessage processes incoming scan requests
 func (sm *ScanManager) handleMessage(msg string) {
+	// Admission waits while a module update rewrites the script tree.
+	sm.moduleState().gate.waitIdle()
 	scanMsg, err := decodeScanMessage([]byte(msg))
 	if err != nil {
 		slog.Error("Invalid scan message", "error", err)
@@ -1043,10 +1044,14 @@ func (m *ScanManager) SetScanOptions(options *ScanOptions) {
 	}
 }
 
+// ControlActionSyncModules asks the scanner to fetch the module repository
+// now and re-sync its catalogs. It carries no scan_id.
+const ControlActionSyncModules = "sync_modules"
+
 // ControlMessage represents a control command for the scanner
 type ControlMessage struct {
-	Action    string `json:"action"`    // Action to perform (e.g., "cancel")
-	ScanID    string `json:"scan_id"`   // Required: exact scan to cancel
+	Action    string `json:"action"`    // "cancel", "force_cancel" or "sync_modules"
+	ScanID    string `json:"scan_id"`   // Required for cancel actions: exact scan to cancel
 	Timestamp string `json:"timestamp"` // When the command was issued
 	StateMode string `json:"state_mode,omitempty"`
 	SubjectID string `json:"-"`
@@ -1068,6 +1073,11 @@ func (sm *ScanManager) handleControlMessage(msg string) {
 		return
 	}
 	if cmd.SubjectID != "" && sm.scopedIngestURL == "" {
+		return
+	}
+	if cmd.Action == ControlActionSyncModules && cmd.StateMode == "" && cmd.SubjectID == "" {
+		slog.Info("Module sync requested", "timestamp", cmd.Timestamp)
+		sm.TriggerModuleSync()
 		return
 	}
 
