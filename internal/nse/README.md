@@ -87,6 +87,77 @@ Key features:
 - Proper error handling for missing scripts
 - Atomic updates to prevent partial states
 
+### 3a. Runtime module updates
+
+The scanner keeps the module repository (`NSE_BASE_PATH`, a git checkout of
+`sirius-nse`) current without an image rebuild. Each **cycle**:
+
+1. `git fetch --no-tags <NSE_REPO_URL> <NSE_REPO_REF>` with a hard timeout
+   (60s), `GIT_TERMINAL_PROMPT=0` and `-c safe.directory=<path>`. The fetch runs
+   outside any lock and never touches the working tree. `NSE_REPO_URL` wins
+   over the checkout's `origin` remote.
+2. If the fetched commit differs from `HEAD`, and only while **no scan is
+   executing** in this process (the cycle waits up to 2 minutes for running
+   scans, then gives up until the next trigger): detach `HEAD` and
+   `git reset --hard <fetched commit>`. `git clean` is never run, so untracked
+   files (user-created scripts materialized by the sync) survive. The whole tree
+   is updated, including `defaults.json` and `scribe/`.
+3. Re-sync the catalog into ValKey (`nse:manifest`, `nse:script:<id>`), re-run
+   system-template initialization, then run every hook registered with
+   `ScanManager.RegisterModuleSyncHook`. New scans wait for this short critical
+   section.
+4. Log one line: old commit, new commit, scripts added/updated/kept/skipped and
+   duration.
+
+Triggers: process startup (always syncs, even when the fetch fails), every
+`NSE_SYNC_INTERVAL`, and the `scan_control` message
+`{"action":"sync_modules","timestamp":"<RFC3339>"}` (no `scan_id`; requests
+while one is pending are coalesced). Any failure (offline, DNS, auth, timeout,
+not a git repository) is a warning; the existing tree stays in use.
+`ScanManager.ModuleRepoCommit()` returns the checked-out commit.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NSE_REPO_URL` | `https://github.com/SiriusScan/sirius-nse.git` | Fetch source |
+| `NSE_BASE_PATH` | `/sirius-nse` | Module repository checkout |
+| `NSE_REPO_REF` | `main` | Branch, tag or commit to follow |
+| `NSE_SYNC_INTERVAL` | `1h` | Go duration between checks; `0` disables the periodic check |
+| `NSE_AUTO_UPDATE` | `true` | `false` disables every network fetch (air-gapped installs) |
+
+Without a volume, a recreated container starts from the commit baked into the
+image and catches up on its startup cycle.
+
+### 3b. Repository content vs. user edits
+
+Script envelopes (`nse:script:<id>`) record `repoSha256`, the SHA-256 of the
+last body the repository provided, and `repoCommit`, the commit it came from
+(both optional; older envelopes have neither). When the repository body
+differs from the stored body:
+
+- **Hash present**: if the stored body still hashes to `repoSha256` the user
+  never edited it, so the repository body replaces it in ValKey and on disk.
+  Otherwise the user's body is kept (and rewritten to disk, as before).
+- **No hash (legacy envelope)**: the stored body is treated as unedited only if
+  it equals the file at the commit checked out before this update
+  (`git show <old>:<path>`). Otherwise it is kept.
+- **Downgrade guard**: if the stored body came from a commit that is not an
+  ancestor of the checked-out tree and the tree was not just fetched (for
+  example a recreated container that is offline), the stored body is kept.
+- Entries explicitly owned by the UI (`source.type` other than `repository`)
+  never take repository content.
+
+Equal bodies are stamped with the repository hash so later updates can
+recognise them. UI edits keep the old `repoSha256`, so they are detected.
+
+### 3c. Invalid manifest entries
+
+A manifest entry with an invalid ID, an unsafe or symlinked path, a missing or
+empty file, or a duplicate canonical ID (all colliding entries) is skipped and
+logged individually; the rest of the catalog still syncs and a skipped entry
+keeps whatever was already published for it. Repository-level problems (bad
+repository name, unreadable `manifest.json`) still fail the sync so a broken
+checkout never prunes published entries.
+
 ### 4. ValKey Integration
 
 Key naming convention:

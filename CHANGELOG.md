@@ -1,5 +1,22 @@
 # Changelog - app-scanner
 
+## [Unreleased]
+
+### Runtime module channel
+
+- The scanner now updates the module repository (`NSE_BASE_PATH`) at runtime:
+  at startup, every `NSE_SYNC_INTERVAL` (default `1h`, `0` disables) and on the
+  `scan_control` action `{"action":"sync_modules"}`. Fetches are bounded (60s),
+  non-interactive and never fatal; `NSE_AUTO_UPDATE=false` disables all network
+  access and `NSE_REPO_REF` selects the ref (default `main`).
+- The tree is reset only while no scan is executing; new scans wait for the
+  short reset+sync critical section. `git clean` is never run.
+- Repository updates now reach scripts the user has not edited (tracked through
+  `repoSha256` in `nse:script:<id>`); user edits still win.
+- An invalid manifest entry (bad ID/path/symlink, missing file, duplicate ID) is
+  skipped and logged on its own instead of blocking the whole catalog.
+- New `ScanManager.RegisterModuleSyncHook` and `ScanManager.ModuleRepoCommit`.
+
 ## [0.4.1] - 2025-10-12
 
 ### 🚨 Critical Bug Fix: NSE Script Fatal Errors
