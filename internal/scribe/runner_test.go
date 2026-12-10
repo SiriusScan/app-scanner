@@ -1,0 +1,194 @@
+package scribe
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// reviewModule reports a patch-review candidate when the fixture build header
+// is present, and an inconclusive result otherwise.
+const reviewModule = `
+return {
+  api_version = 1,
+  rule = function(target, args)
+    return target.protocol == "tcp" and target.port > 0
+  end,
+  action = function(target, args)
+    local response = sirius.call("http.get", "/")
+    local build = response.headers["x-fixture-build"]
+    if build ~= nil then
+      return { verdict = "unknown", data = { patch_review_candidate = true, cve = "CVE-2099-0002", build = build[1], status = response.status } }
+    end
+    return { verdict = "unknown", data = { status = response.status } }
+  end
+}`
+
+// findingModule reports one neutral finding when the body has a marker.
+const findingModule = `
+return {
+  api_version = 1,
+  action = function(target, args)
+    local response = sirius.call("http.head", "/")
+    local body = sirius.call("http.get", "/marker").body
+    if string.find(body, "fixture-marker", 1, true) then
+      return { verdict = "vulnerable", findings = { {
+        id = "marker-exposed", title = "Fixture marker exposed", severity = "low",
+        evidence = "marker found on " .. target.service, references = { "https://example.test/fixture" }
+      } } }
+    end
+    return { verdict = "not_vulnerable" }
+  end
+}`
+
+const loopModule = `return { api_version = 1, action = function(target, args) while true do end end }`
+
+const undeclaredCapabilityModule = `return { api_version = 1, action = function(target, args) return { data = { r = sirius.call("http.get", "/").status } } end }`
+
+func newTestRunner(t *testing.T, c *Catalog, options Options) *Runner {
+	t.Helper()
+	runner, err := NewRunner(c, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runner.Close)
+	return runner
+}
+
+func TestRunForHostEndToEnd(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Fixture-Build", "7.1")
+		if r.URL.Path == "/marker" {
+			_, _ = w.Write([]byte("<html>fixture-marker</html>"))
+		}
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+
+	repo := newFixtureRepo(t)
+	repo.add("review-fixture", reviewModule, map[string]any{"title": "Review fixture", "cve": []string{"CVE-2099-0002"}, "enabled_by_default": true})
+	repo.add("finding-fixture", findingModule, map[string]any{"capabilities": []string{"http.get", "http.head"}})
+	repo.add("idle-fixture", neutralModule, nil)
+	runner := newTestRunner(t, repo.catalog(nil), Options{})
+
+	facts := HostFacts{IP: ip, Ports: []PortFact{
+		{Port: int(port), Protocol: "tcp", State: "open", Service: "https", Product: "FixtureServer", Version: "7.1", TLS: true},
+		{Port: 1, Protocol: "udp", State: "open"},      // not TCP: no target
+		{Port: 2, Protocol: "tcp", State: "filtered"}, // not open: no target
+	}}
+	records, summary, err := runner.RunForHost(context.Background(), facts, Selection{IDs: []string{"finding-fixture", "missing-fixture"}, IncludeDefaults: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Modules != 2 || summary.Targets != 1 || summary.Tasks != 2 || summary.Completed != 2 || summary.Failed != 0 ||
+		!slices.Equal(summary.Missing, []string{"missing-fixture"}) || summary.Records != 2 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	byVID := map[string]int{}
+	for i, r := range records {
+		byVID[r.VID] = i
+	}
+	review, ok := byVID["SIRIUS-REVIEW-CVE-2099-0002"]
+	if !ok {
+		t.Fatalf("no review record in %v", records)
+	}
+	rr := records[review]
+	if rr.RiskScore != 0 || rr.Confidence != 0.3 || rr.Title != "Review fixture: patch review candidate" || rr.Metadata["port"] != int(port) {
+		t.Fatalf("review record = %+v", rr)
+	}
+	if data, isMap := rr.Metadata["data"].(map[string]any); !isMap || data["build"] != "7.1" {
+		t.Fatalf("review data = %#v", rr.Metadata["data"])
+	}
+	finding, ok := byVID["SCRIBE-FINDING-FIXTURE-MARKER-EXPOSED"]
+	if !ok {
+		t.Fatalf("no finding record in %v", records)
+	}
+	fr := records[finding]
+	if fr.Confidence != 0.9 || fr.RiskScore != 2.0 || fr.Metadata["evidence"] != "marker found on https" || fr.Metadata["module_sha256"] == "" {
+		t.Fatalf("finding record = %+v", fr)
+	}
+}
+
+func TestRunForHostFallbackFactsUseModuleRules(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Fixture-Build", "1")
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	repo := newFixtureRepo(t)
+	repo.add("review-fixture", reviewModule, nil)
+	runner := newTestRunner(t, repo.catalog(nil), Options{})
+
+	// Enumeration-only facts: open port, no service identity.
+	records, summary, err := runner.RunForHost(context.Background(), HostFacts{IP: ip, Ports: []PortFact{{Port: int(port)}}}, Selection{IDs: []string{"scribe:review-fixture"}})
+	if err != nil || summary.Completed != 1 || len(records) != 1 || records[0].Metadata["service"] != nil {
+		t.Fatalf("err=%v summary=%+v records=%+v", err, summary, records)
+	}
+}
+
+func TestRunForHostLimitsAndGrantsDoNotFailTheRun(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Fixture-Build", "1")
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	repo := newFixtureRepo(t)
+	repo.add("loop-fixture", loopModule, nil)
+	repo.add("undeclared-fixture", undeclaredCapabilityModule, map[string]any{"capabilities": []string{}})
+	repo.add("review-fixture", reviewModule, nil)
+	runner := newTestRunner(t, repo.catalog(nil), Options{})
+
+	start := time.Now()
+	records, summary, err := runner.RunForHost(context.Background(),
+		HostFacts{IP: ip, Ports: []PortFact{{Port: int(port), Service: "http"}}},
+		Selection{IDs: []string{"loop-fixture", "undeclared-fixture", "review-fixture"}})
+	if err != nil {
+		t.Fatalf("a failing module must not fail the run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Fatalf("infinite loop was not cut off (%s)", elapsed)
+	}
+	if summary.Failed != 2 || summary.Completed != 1 || len(records) != 1 {
+		t.Fatalf("summary=%+v records=%+v", summary, records)
+	}
+	joined := strings.Join(summary.Failures, "\n")
+	if !strings.Contains(joined, "loop-fixture") || !strings.Contains(joined, "undeclared-fixture") || !strings.Contains(joined, "denied") {
+		t.Fatalf("failures = %v", summary.Failures)
+	}
+}
+
+func TestRunForHostWithoutSelectionOrFactsDoesNothing(t *testing.T) {
+	repo := newFixtureRepo(t)
+	repo.add("review-fixture", reviewModule, map[string]any{"enabled_by_default": true})
+	runner := newTestRunner(t, repo.catalog(nil), Options{})
+	for _, tc := range []struct {
+		facts HostFacts
+		sel   Selection
+	}{
+		{HostFacts{IP: "127.0.0.1", Ports: []PortFact{{Port: 80}}}, Selection{}},
+		{HostFacts{IP: "127.0.0.1"}, Selection{IncludeDefaults: true}},
+		{HostFacts{IP: "not-an-ip", Ports: []PortFact{{Port: 80}}}, Selection{IncludeDefaults: true}},
+	} {
+		records, summary, err := runner.RunForHost(context.Background(), tc.facts, tc.sel)
+		if err != nil || summary.Tasks != 0 || len(records) != 0 {
+			t.Errorf("%+v: err=%v summary=%+v", tc, err, summary)
+		}
+	}
+}
+
+func TestSourceVersionIncludesModuleCommit(t *testing.T) {
+	repo := newFixtureRepo(t)
+	c := repo.catalog(nil)
+	runner := newTestRunner(t, c, Options{})
+	if got := runner.SourceVersion(); got != EngineVersion() || !strings.HasPrefix(got, "v") {
+		t.Fatalf("source version = %q", got)
+	}
+	c.snap.commit = strings.Repeat("c", 40)
+	if got := runner.SourceVersion(); got != EngineVersion()+"+cccccccccccc" {
+		t.Fatalf("source version = %q", got)
+	}
+}

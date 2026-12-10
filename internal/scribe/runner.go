@@ -1,0 +1,327 @@
+package scribe
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/SiriusScan/go-api/sirius"
+	sdk "github.com/SiriusScan/scribe"
+	"github.com/SiriusScan/scribe/runtime/lua54"
+)
+
+// SourceName is the scan source under which Scribe records are stored.
+const SourceName = "scribe"
+
+const (
+	scribeModulePath = "github.com/SiriusScan/scribe"
+	// fallbackEngineVersion is the pinned go.mod version, used when build
+	// info is unavailable (for example in some test binaries).
+	fallbackEngineVersion = "v1.140.0"
+	maxReportedFailures   = 16
+)
+
+// Options configures the engine. Zero values select the defaults below.
+type Options struct {
+	// CPU bounds Lua VM accounting units per script (default 10,000,000).
+	CPU uint64
+	// Memory bounds Lua VM allocation per script (default 32 MiB).
+	Memory uint64
+	// ScriptTimeout bounds one script invocation (default 10 s).
+	ScriptTimeout time.Duration
+	// Concurrency is the number of concurrent scripts per host run (default 4).
+	Concurrency int
+	// HostConcurrency bounds concurrent scripts per host (default 2).
+	HostConcurrency int
+	// MaxParallelHosts bounds concurrent RunForHost calls (default 2), which
+	// caps total VMs at MaxParallelHosts*Concurrency.
+	MaxParallelHosts int
+}
+
+func (o Options) withDefaults() Options {
+	if o.CPU == 0 {
+		o.CPU = 10_000_000
+	}
+	if o.Memory == 0 {
+		o.Memory = 32 << 20
+	}
+	if o.ScriptTimeout <= 0 {
+		o.ScriptTimeout = 10 * time.Second
+	}
+	if o.Concurrency <= 0 {
+		o.Concurrency = 4
+	}
+	if o.HostConcurrency <= 0 || o.HostConcurrency > o.Concurrency {
+		o.HostConcurrency = min(2, o.Concurrency)
+	}
+	if o.MaxParallelHosts <= 0 {
+		o.MaxParallelHosts = 2
+	}
+	return o
+}
+
+// PortFact is one observed endpoint on the host.
+type PortFact struct {
+	Port     int
+	Protocol string
+	State    string
+	Service  string
+	Product  string
+	Version  string
+	TLS      bool
+	CPE      []string
+}
+
+// HostFacts are the facts a host run is evaluated against. Hostname, when
+// set, becomes the logical Host (HTTP Host header and TLS SNI); connections
+// always go to IP.
+type HostFacts struct {
+	IP       string
+	Hostname string
+	Ports    []PortFact
+}
+
+// Selection names the modules to run for a scan.
+type Selection struct {
+	// IDs are explicit module IDs (without the "scribe:" prefix).
+	IDs []string
+	// IncludeDefaults adds every module enabled by default.
+	IncludeDefaults bool
+}
+
+// Summary describes one host run. It never establishes a verdict by itself.
+type Summary struct {
+	Modules   int
+	Targets   int
+	Tasks     int
+	Completed int
+	Skipped   int
+	Failed    int
+	Cancelled int
+	Records   int
+	Missing   []string
+	Failures  []string
+}
+
+// Runner executes catalog modules. It is safe for concurrent use.
+type Runner struct {
+	catalog   *Catalog
+	engine    *sdk.Engine
+	http      *HTTPClient
+	functions map[string]sdk.Function
+	slots     chan struct{}
+	version   string
+}
+
+// NewRunner builds the engine and capability registry once.
+func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
+	if catalog == nil {
+		return nil, errors.New("scribe catalog is required")
+	}
+	options = options.withDefaults()
+	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: options.ScriptTimeout})
+	if err != nil {
+		return nil, err
+	}
+	functions := Functions(httpClient)
+	rt, err := lua54.NewNative(lua54.Options{
+		Limits:    lua54.Limits{CPU: options.CPU, Memory: options.Memory, Timeout: options.ScriptTimeout},
+		Functions: functions,
+	})
+	if err != nil {
+		httpClient.Close()
+		return nil, fmt.Errorf("create scribe runtime: %w", err)
+	}
+	engine, err := sdk.New(sdk.Options{
+		Concurrency:     options.Concurrency,
+		HostConcurrency: options.HostConcurrency,
+		ScriptTimeout:   options.ScriptTimeout,
+	}, rt)
+	if err != nil {
+		httpClient.Close()
+		return nil, fmt.Errorf("create scribe engine: %w", err)
+	}
+	return &Runner{
+		catalog: catalog, engine: engine, http: httpClient, functions: functions,
+		slots: make(chan struct{}, options.MaxParallelHosts), version: EngineVersion(),
+	}, nil
+}
+
+// Close releases idle HTTP connections. Runs started afterwards fail their
+// HTTP calls but never panic.
+func (r *Runner) Close() { r.http.Close() }
+
+// Catalog returns the runner's module catalog.
+func (r *Runner) Catalog() *Catalog { return r.catalog }
+
+// EngineVersion reports the linked Scribe module version.
+func EngineVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == scribeModulePath && dep.Version != "" && dep.Version != "(devel)" {
+				return dep.Version
+			}
+		}
+	}
+	return fallbackEngineVersion
+}
+
+// SourceVersion is the stored source version: the engine version plus the
+// short module repo commit when known.
+func (r *Runner) SourceVersion() string {
+	commit := r.catalog.Commit()
+	if len(commit) > 12 {
+		commit = commit[:12]
+	}
+	if commit == "" {
+		return r.version
+	}
+	return r.version + "+" + commit
+}
+
+// Resolve returns the modules a selection names, plus unknown explicit IDs.
+func (r *Runner) Resolve(selection Selection) (modules []Module, missing []string) {
+	ids := map[string]bool{}
+	for _, id := range selection.IDs {
+		id = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "scribe:"))
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	if selection.IncludeDefaults {
+		for _, id := range r.catalog.Defaults() {
+			ids[id] = true
+		}
+	}
+	sorted := make([]string, 0, len(ids))
+	for id := range ids {
+		sorted = append(sorted, id)
+	}
+	sort.Strings(sorted)
+	for _, id := range sorted {
+		if module, ok := r.catalog.Lookup(id); ok {
+			modules = append(modules, module)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	return modules, missing
+}
+
+// Targets converts host facts into engine targets: one per open TCP port.
+func Targets(facts HostFacts) []sdk.Target {
+	ip := strings.TrimSpace(facts.IP)
+	if net.ParseIP(ip) == nil {
+		return nil
+	}
+	host := ip
+	if name := strings.TrimSuffix(strings.TrimSpace(facts.Hostname), "."); name != "" {
+		host = name
+	}
+	seen := map[int]bool{}
+	var targets []sdk.Target
+	for _, port := range facts.Ports {
+		protocol := strings.ToLower(strings.TrimSpace(port.Protocol))
+		if protocol == "" {
+			protocol = "tcp"
+		}
+		state := strings.ToLower(strings.TrimSpace(port.State))
+		if state == "" {
+			state = "open"
+		}
+		if protocol != "tcp" || state != "open" || port.Port <= 0 || port.Port > 65535 || seen[port.Port] {
+			continue
+		}
+		target := sdk.Target{
+			Host: host, IP: ip, Port: uint16(port.Port), Protocol: "tcp", State: "open",
+			Service: strings.TrimSpace(port.Service), Product: strings.TrimSpace(port.Product),
+			Version: strings.TrimSpace(port.Version), TLS: port.TLS,
+		}
+		if len(port.CPE) > 0 {
+			target.CPE = append([]string(nil), port.CPE...)
+		}
+		if target.Validate() != nil {
+			// A hostname the engine rejects must not drop the endpoint.
+			target.Host = ip
+			if target.Validate() != nil {
+				continue
+			}
+		}
+		seen[port.Port] = true
+		targets = append(targets, target)
+	}
+	return targets
+}
+
+// RunForHost runs the selected modules against every open TCP endpoint of a
+// host and maps the results. Module failures are counted and logged, never
+// returned: the error reports only that the run could not start.
+func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Selection) ([]sirius.Vulnerability, Summary, error) {
+	var summary Summary
+	modules, missing := r.Resolve(selection)
+	summary.Modules, summary.Missing = len(modules), missing
+	for _, id := range missing {
+		slog.Warn("Selected Scribe module is not in the catalog", "module_id", id)
+	}
+	targets := Targets(facts)
+	summary.Targets = len(targets)
+	if len(modules) == 0 || len(targets) == 0 {
+		return nil, summary, nil
+	}
+
+	byID := make(map[string]Module, len(modules))
+	tasks := make([]sdk.Task, 0, len(modules)*len(targets))
+	for _, module := range modules {
+		byID[module.ID] = module
+		grants := grantCapabilities(module.Capabilities, r.functions)
+		for _, target := range targets {
+			tasks = append(tasks, sdk.Task{
+				Script:       sdk.Script{ID: module.ID, Dialect: sdk.Sirius, Source: module.Source, Args: map[string]any{}},
+				Target:       target,
+				Capabilities: grants,
+			})
+		}
+	}
+	summary.Tasks = len(tasks)
+
+	select {
+	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
+	case <-ctx.Done():
+		return nil, summary, ctx.Err()
+	}
+
+	var records []sirius.Vulnerability
+	runErr := r.engine.Run(ctx, tasks, func(result sdk.Result) error {
+		switch result.Status {
+		case sdk.Completed:
+			summary.Completed++
+		case sdk.Skipped:
+			summary.Skipped++
+		case sdk.Cancelled:
+			summary.Cancelled++
+		default:
+			summary.Failed++
+			if len(summary.Failures) < maxReportedFailures {
+				summary.Failures = append(summary.Failures, fmt.Sprintf("%s@%d: %s", result.ScriptID, result.Target.Port, result.Error))
+			}
+			slog.Warn("Scribe module failed", "module_id", result.ScriptID, "ip", result.Target.IP,
+				"port", result.Target.Port, "elapsed_ms", result.ElapsedMS, "error", result.Error)
+		}
+		mapped := MapResult(byID[result.ScriptID], result)
+		records = append(records, mapped...)
+		return nil
+	})
+	if runErr != nil {
+		// Run reports any failed script as an error; the summary carries it.
+		slog.Debug("Scribe run reported errors", "ip", facts.IP, "error", runErr)
+	}
+	summary.Records = len(records)
+	return records, summary, nil
+}
