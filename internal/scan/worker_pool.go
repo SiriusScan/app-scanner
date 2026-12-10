@@ -107,7 +107,10 @@ func (wp *WorkerPool) worker(ctx context.Context, id int) {
 			if task.run == nil || task.run.ctx.Err() != nil {
 				continue
 			}
+			// Module updates never rewrite the script tree under a running scan.
+			release := wp.manager.enterModuleGate()
 			task.run.scanIP(task.run.ctx, task.IP)
+			release()
 
 		case <-ctx.Done():
 			slog.Info("worker context cancelled", "worker_id", id)
