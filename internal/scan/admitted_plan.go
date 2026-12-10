@@ -61,17 +61,6 @@ type admittedScanPlan struct {
 	digest        string
 }
 
-type templateAdmissionError struct {
-	templateID string
-	cause      error
-}
-
-func (e *templateAdmissionError) Error() string {
-	return fmt.Sprintf("cannot admit template %q: %v", e.templateID, e.cause)
-}
-
-func (e *templateAdmissionError) Unwrap() error { return e.cause }
-
 type templateLookup func(context.Context, string) (*Template, error)
 
 func resolveScanPlan(ctx context.Context, options ScanOptions, lookup templateLookup) (admittedScanPlan, error) {
@@ -91,43 +80,68 @@ func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return plan, ctxErr
 		}
-		if err != nil {
-			return plan, &templateAdmissionError{templateID: options.TemplateID, cause: err}
-		}
-		if template == nil || template.ID != options.TemplateID {
-			return plan, &templateAdmissionError{templateID: options.TemplateID, cause: fmt.Errorf("template ID does not match the request")}
-		}
-
-		options = applyTemplateDefaults(options, template.ScanOptions)
-		agent := template.ScanOptions.AgentScan
-		plan.agentOnly = len(options.ScanTypes) == 0 && agent != nil && agent.Enabled
-		if !plan.agentOnly {
-			if err := validateNamedNetworkPlan(options.ScanTypes, template.EnabledScripts); err != nil {
-				return plan, &templateAdmissionError{templateID: options.TemplateID, cause: err}
+		if err != nil || template == nil {
+			slog.Warn("Template lookup failed; failing open with default scan options and modules",
+				"template_id", options.TemplateID, "error", err)
+			if len(options.ScanTypes) == 0 {
+				options.ScanTypes = []string{"enumeration", "vulnerability"}
 			}
-		}
-		split := splitModuleSelection(template.EnabledScripts)
-		plan.includeDefaultModules = template.Type == SystemTemplate || split.wildcard || split.defaults
-		for _, id := range split.invalidScribe {
-			slog.Warn("Dropping invalid Scribe module id from scan plan", "template_id", template.ID, "module_id", id)
-		}
-		plan.droppedScribe = append(plan.droppedScribe, split.invalidScribe...)
-		func() {
-			if gate != nil {
-				release := gate.enterAdmission()
-				defer release()
+			plan.includeDefaultModules = true
+			func() {
+				if gate != nil {
+					release := gate.enterAdmission()
+					defer release()
+				}
+				plan.scriptSelection, plan.droppedNSE = resolveNSESelection(options.TemplateID, []string{wildcardSelectionEntry}, true, moduleRepoPath())
+				if scribeModules != nil {
+					selected, dropped := scribeModules.resolveScribeSelection(nil, true)
+					plan.scribeSelection = selected
+					plan.droppedScribe = append(plan.droppedScribe, dropped...)
+				}
+			}()
+			if err := ctx.Err(); err != nil {
+				return admittedScanPlan{}, err
 			}
-			plan.scriptSelection, plan.droppedNSE = resolveNSESelection(template.ID, split.nse, plan.includeDefaultModules, moduleRepoPath())
-			if scribeModules != nil {
-				selected, dropped := scribeModules.resolveScribeSelection(split.scribe, plan.includeDefaultModules)
-				plan.scribeSelection = selected
-				plan.droppedScribe = append(plan.droppedScribe, dropped...)
-			} else {
-				plan.scribeSelection = split.scribe
+		} else {
+			if template.ID != options.TemplateID {
+				slog.Warn("Resolved template ID differs from requested ID; continuing anyway",
+					"requested_id", options.TemplateID, "resolved_id", template.ID)
 			}
-		}()
-		if err := ctx.Err(); err != nil {
-			return admittedScanPlan{}, err
+			options = applyTemplateDefaults(options, template.ScanOptions)
+			agent := template.ScanOptions.AgentScan
+			plan.agentOnly = len(options.ScanTypes) == 0 && agent != nil && agent.Enabled
+			if !plan.agentOnly {
+				if len(options.ScanTypes) == 0 {
+					slog.Warn("Template has no scan types; defaulting to enumeration and vulnerability", "template_id", options.TemplateID)
+					options.ScanTypes = []string{"enumeration", "vulnerability"}
+				}
+				if err := validateNamedNetworkPlan(options.ScanTypes, template.EnabledScripts); err != nil {
+					slog.Warn("Template plan validation warning; continuing fail-open", "template_id", options.TemplateID, "warning", err)
+				}
+			}
+			split := splitModuleSelection(template.EnabledScripts)
+			plan.includeDefaultModules = template.Type == SystemTemplate || split.wildcard || split.defaults
+			for _, id := range split.invalidScribe {
+				slog.Warn("Dropping invalid Scribe module id from scan plan", "template_id", template.ID, "module_id", id)
+			}
+			plan.droppedScribe = append(plan.droppedScribe, split.invalidScribe...)
+			func() {
+				if gate != nil {
+					release := gate.enterAdmission()
+					defer release()
+				}
+				plan.scriptSelection, plan.droppedNSE = resolveNSESelection(template.ID, split.nse, plan.includeDefaultModules, moduleRepoPath())
+				if scribeModules != nil {
+					selected, dropped := scribeModules.resolveScribeSelection(split.scribe, plan.includeDefaultModules)
+					plan.scribeSelection = selected
+					plan.droppedScribe = append(plan.droppedScribe, dropped...)
+				} else {
+					plan.scribeSelection = split.scribe
+				}
+			}()
+			if err := ctx.Err(); err != nil {
+				return admittedScanPlan{}, err
+			}
 		}
 	}
 	plan.currentScanOptions = cloneScanOptions(options)
@@ -239,6 +253,15 @@ func resolveNSESelection(templateID string, entries []string, includeDefaults bo
 	for _, entry := range entries {
 		if entry == wildcardSelectionEntry {
 			candidates = append(candidates, nse.CuratedWildcardScripts()...)
+			continue
+		}
+		if matched, isGlob := nse.ExpandScriptGlob(basePath, entry); isGlob {
+			if len(matched) == 0 {
+				slog.Warn("NSE glob matched no scripts in module repository", "template_id", templateID, "entry", entry)
+				dropped = append(dropped, entry)
+				continue
+			}
+			candidates = append(candidates, matched...)
 			continue
 		}
 		candidates = append(candidates, entry)

@@ -29,14 +29,43 @@ type defaultsDocument struct {
 	} `json:"nse"`
 }
 
-// scriptNamePattern is the only form an NSE selection entry may take after
-// normalisation: one bare script name, never a category, wildcard, boolean
-// expression, option or list.
+// scriptNamePattern is the bare script name grammar accepted for --script.
 var scriptNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
+
+// scriptGlobPattern matches safe NSE filename globs (e.g. "http-vuln-*", "ssl-*")
+// without spaces, commas, parentheses, path traversal or leading flags.
+var scriptGlobPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+*-]{0,127}$`)
 
 // ScriptsDir returns the directory nmap resolves module-repo scripts from.
 func ScriptsDir(basePath string) string {
 	return filepath.Join(basePath, "scripts")
+}
+
+// ExpandScriptGlob expands a safe NSE glob pattern (containing '*') against
+// <basePath>/scripts/*.nse and returns matching bare script names.
+func ExpandScriptGlob(basePath, entry string) ([]string, bool) {
+	pattern := strings.TrimSpace(entry)
+	pattern = strings.TrimSuffix(pattern, ".nse")
+	if !strings.Contains(pattern, "*") || !scriptGlobPattern.MatchString(pattern) || strings.Contains(pattern, "..") {
+		return nil, false
+	}
+	entries, err := os.ReadDir(ScriptsDir(basePath))
+	if err != nil {
+		return nil, true
+	}
+	var matched []string
+	for _, item := range entries {
+		name := item.Name()
+		if !strings.HasSuffix(name, ".nse") {
+			continue
+		}
+		bare := strings.TrimSuffix(name, ".nse")
+		ok, matchErr := filepath.Match(pattern, bare)
+		if matchErr == nil && ok && scriptNamePattern.MatchString(bare) && bareScriptFileExists(basePath, bare) {
+			matched = append(matched, bare)
+		}
+	}
+	return matched, true
 }
 
 // NormalizeScriptEntry turns one NSE selection entry into a bare script
@@ -76,7 +105,11 @@ func ScriptFileExists(basePath, name string) bool {
 }
 
 func bareScriptFileExists(basePath, bare string) bool {
-	info, err := os.Lstat(filepath.Join(ScriptsDir(basePath), bare+".nse"))
+	path := filepath.Join(ScriptsDir(basePath), bare+".nse")
+	if linfo, lerr := os.Lstat(path); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+		slog.Warn("NSE script is a symlink; following it", "script", bare, "path", path)
+	}
+	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
 }
 
@@ -138,9 +171,8 @@ func LoadDefaultNSEScripts(basePath string) []string {
 		return nil
 	}
 	if doc.SchemaVersion != defaultsSchemaVersion {
-		warnDefaultsOnce(basePath, "unsupported module defaults schema_version; ignoring file",
+		warnDefaultsOnce(basePath, "unexpected module defaults schema_version; attempting to load anyway",
 			"path", path, "schema_version", doc.SchemaVersion, "supported", defaultsSchemaVersion)
-		return nil
 	}
 
 	seen := make(map[string]bool, len(doc.NSE.DefaultScripts))

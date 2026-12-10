@@ -96,9 +96,9 @@ func TestResolveScanPlanModuleSelection(t *testing.T) {
 			wantDefaults: true,
 		},
 		{
-			name:        "unknown names, categories, expressions and lists are dropped",
-			template:    Template{EnabledScripts: []string{"fixture-a", "fixture-unknown", "../fixture-a", "vuln", "http-*", "default and safe", "fixture-a.nse,fixture-b"}},
-			wantScripts: []string{"fixture-a"},
+			name:        "unknown names, expressions and lists are dropped while safe globs expand",
+			template:    Template{EnabledScripts: []string{"fixture-a", "fixture-unknown", "../fixture-a", "vuln", "fixture-*", "default and safe", "fixture-a.nse,fixture-b"}},
+			wantScripts: []string{"fixture-a", "fixture-b", "fixture-default", "fixture-new"},
 		},
 		{
 			name:         "sirius:defaults opts a custom template into defaults",

@@ -305,7 +305,7 @@ func (mc *moduleChannel) startWorker(run func()) {
 func (mc *moduleChannel) waitForShutdown() {
 	// The caller has cancelled the context, so no new controller can register.
 	mc.startMu.Lock()
-	mc.startMu.Unlock()
+	mc.startMu.Unlock() //nolint:gocritic,staticcheck // barrier wait until any in-flight startModuleChannel finishes registering
 	mc.workers.Wait()
 }
 

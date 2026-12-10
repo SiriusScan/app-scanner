@@ -147,15 +147,17 @@ func TestHTTPRequestsStayOnTheTargetEndpoint(t *testing.T) {
 			t.Errorf("path %q was accepted", path)
 		}
 	}
-	if _, err := client.Get(context.Background(), target, []any{"/", map[string]any{"Host": otherAddr}}); err == nil {
-		t.Error("reserved Host header was accepted")
-	}
-	// Redirects are returned as evidence, not followed; no proxy is used.
-	resp := responseMap(t)(client.Get(context.Background(), target, []any{"/"}))
+	// Explicit Host header overrides the virtual host while still dialing the target endpoint.
+	resp := responseMap(t)(client.Get(context.Background(), target, []any{"/", map[string]any{"Host": otherAddr}}))
 	if resp["status"] != int64(http.StatusFound) {
 		t.Fatalf("status = %v", resp["status"])
 	}
-	if targetHits.Load() != 1 || otherHits.Load() != 0 {
+	// Redirects are returned as evidence, not followed; no proxy is used.
+	resp = responseMap(t)(client.Get(context.Background(), target, []any{"/"}))
+	if resp["status"] != int64(http.StatusFound) {
+		t.Fatalf("status = %v", resp["status"])
+	}
+	if targetHits.Load() != 2 || otherHits.Load() != 0 {
 		t.Fatalf("target hits=%d other hits=%d", targetHits.Load(), otherHits.Load())
 	}
 	// UDP or port-less targets are refused.
@@ -198,16 +200,59 @@ func TestHTTPConnectionPoolsArePartitionedByConnectionIP(t *testing.T) {
 	}
 }
 
-func TestHTTPBodyLimitIsAnError(t *testing.T) {
+func TestHTTPBodyLimitTruncatesFailOpen(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(strings.Repeat("x", int(defaultMaxBodyBytes)+1)))
+		_, _ = w.Write([]byte(strings.Repeat("x", int(defaultMaxBodyBytes)+128)))
 	}))
 	defer server.Close()
 	ip, port := endpoint(t, server)
 	client := newTestClient(t)
-	_, err := client.Get(context.Background(), sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "tcp"}, []any{"/"})
-	if err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("err = %v", err)
+	resp := responseMap(t)(client.Get(context.Background(), sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "tcp"}, []any{"/"}))
+	if resp["truncated"] != true {
+		t.Fatalf("expected truncated=true, got %#v", resp["truncated"])
+	}
+	if body, ok := resp["body"].(string); !ok || int64(len(body)) != defaultMaxBodyBytes {
+		t.Fatalf("body len = %d, want %d", len(body), defaultMaxBodyBytes)
+	}
+}
+
+func TestHTTPPostPutPatchAndSelfSignedTCPExchange(t *testing.T) {
+	var methods []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok:" + r.Method))
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	client := newTestClient(t)
+	target := sdk.Target{Host: "self-signed.test", IP: ip, Port: port, Protocol: "tcp", State: "open", TLS: true}
+
+	for _, tc := range []struct {
+		method string
+		fn     sdk.Function
+	}{
+		{"POST", client.Post},
+		{"PUT", client.Put},
+		{"PATCH", client.Patch},
+	} {
+		resp := responseMap(t)(tc.fn(context.Background(), target, []any{"/submit", "payload", map[string]any{"Content-Type": "text/plain"}}))
+		if resp["body"] != "ok:"+tc.method {
+			t.Fatalf("%s body = %v", tc.method, resp["body"])
+		}
+	}
+	if !slices.Equal(methods, []string{"POST", "PUT", "PATCH"}) {
+		t.Fatalf("methods = %v", methods)
+	}
+
+	// Raw tcp.exchange over self-signed TLS must also bypass certificate verification.
+	rawResp := responseMap(t)(TCPExchange(context.Background(), target, []any{"GET / HTTP/1.0\r\nHost: self-signed.test\r\n\r\n"}))
+	if data, ok := rawResp["data"].(string); !ok || !strings.Contains(data, "ok:GET") {
+		t.Fatalf("tcp.exchange over self-signed TLS = %#v", rawResp)
+	}
+	tlsInfo, ok := rawResp["tls"].(map[string]any)
+	if !ok || tlsInfo["verified"] != false || tlsInfo["subject"] == "" {
+		t.Fatalf("tcp.exchange tls facts = %#v", rawResp["tls"])
 	}
 }
 
@@ -219,20 +264,19 @@ func TestRegistryAndGrants(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"http.get", "http.head", "tcp.exchange"}) {
+	wantAll := []string{"http.get", "http.head", "http.patch", "http.post", "http.put", "tcp.exchange", "udp.exchange"}
+	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}
-	for _, tc := range []struct {
-		requested []string
-		want      []string
-	}{
-		{nil, []string{}},
-		{[]string{"http.post", "udp.exchange"}, []string{}},
-		{[]string{"tcp.exchange", "http.get", "http.get", "http.put"}, []string{"http.get", "tcp.exchange"}},
+	for _, requested := range [][]string{
+		nil,
+		{},
+		{"http.post", "udp.exchange"},
+		{"tcp.exchange", "http.get", "unknown.cap"},
 	} {
-		got := grantCapabilities(tc.requested, functions)
-		if got == nil || !slices.Equal(got, tc.want) {
-			t.Errorf("grant(%v) = %#v, want %v", tc.requested, got, tc.want)
+		got := grantCapabilities(requested, functions)
+		if !slices.Equal(got, wantAll) {
+			t.Errorf("grant(%v) = %#v, want %v", requested, got, wantAll)
 		}
 	}
 }
@@ -241,5 +285,5 @@ func ExampleFunctions() {
 	client, _ := NewHTTPClient(HTTPOptions{})
 	defer client.Close()
 	fmt.Println(len(Functions(client)))
-	// Output: 3
+	// Output: 7
 }

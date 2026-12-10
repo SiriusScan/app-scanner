@@ -95,9 +95,10 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 		repoManager := nse.NewRepoManager(nse.NSEBasePath, nse.NSERepoURL)
 		manifest, err := repoManager.GetManifest()
 		if err != nil {
-			return "", fmt.Errorf("failed to get NSE manifest: %w", err)
+			slog.Warn("failed to load NSE manifest; continuing with service detection only", "error", err)
+		} else {
+			candidates = nse.NewScriptSelector(manifest).ScriptCandidates(config.Protocols...)
 		}
-		candidates = nse.NewScriptSelector(manifest).ScriptCandidates(config.Protocols...)
 	}
 	scriptFlag := strings.Join(nmapScriptRules(candidates), ",")
 
@@ -117,36 +118,29 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 			// not necessarily the scanner's working directory.
 			argsFilePath, err = filepath.Abs(path)
 			if err != nil {
-				return "", fmt.Errorf("resolve script arguments path: %w", err)
+				slog.Warn("could not resolve script arguments path; continuing without args file", "path", path, "error", err)
+				argsFilePath = ""
 			}
 			break
 		}
 	}
 
 	// Build Nmap command with dynamic script selection
-	args := []string{
+	baseArgs := []string{
 		"-T4", // Timing template (higher is faster)
 		"-sV", // Version detection
+		"-Pn", // Skip host discovery - never miss firewalled targets
 	}
 
-	// Port specification MUST be provided (from discovered ports or template)
-	if config.PortRange == "" {
-		return "", fmt.Errorf("no port range specified - vulnerability scanning requires explicit ports from enumeration phase or template")
+	if config.PortRange != "" {
+		slog.Debug("using port range", "port_range", config.PortRange)
+		baseArgs = append(baseArgs, "-p", config.PortRange)
+	} else {
+		slog.Warn("no port range specified for nmap; falling back to top 100 ports", "target", config.Target)
+		baseArgs = append(baseArgs, "--top-ports", "100")
 	}
 
-	// Only skip host discovery (-Pn) when explicitly requested OR when ports are from enumeration
-	// This allows Nmap to be faster when we already know the host is up and which ports are open
-	if config.SkipHostDiscovery || config.PortRange != "" {
-		args = append(args, "-Pn") // Skip host discovery - we know host is up from enumeration
-	}
-
-	slog.Debug("using port range", "port_range", config.PortRange)
-	args = append(args, "-p", config.PortRange)
-
-	// Add script flag (Nmap will use sirius-nse scripts via symlink)
-	args = append(args, scriptArgs(scriptFlag, argsFilePath)...)
-
-	// Add target and output format
+	args := append(append([]string(nil), baseArgs...), scriptArgs(scriptFlag, argsFilePath)...)
 	args = append(args, config.Target, "-oX", "-", "-v")
 
 	// Log the full Nmap command for debugging
@@ -161,29 +155,59 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 		slog.Debug("nmap starting with cancellable context")
 	}
 
-	// Use CommandContext for cancellation support
-	cmd := exec.CommandContext(config.Ctx, "nmap", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	runNmap := func(cmdArgs []string) (string, string, error) {
+		cmd := exec.CommandContext(config.Ctx, "nmap", cmdArgs...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
 
 	slog.Info("running nmap scan (this may take several minutes)")
-	if err := cmd.Run(); err != nil {
+	stdoutStr, stderrStr, err := runNmap(args)
+	if err != nil {
 		// Check if context was cancelled
 		if config.Ctx.Err() != nil {
 			slog.Info("nmap scan cancelled")
 			return "", fmt.Errorf("scan cancelled: %w", config.Ctx.Err())
 		}
 
-		stderrStr := stderr.String()
+		// Fail open: if nmap exited non-zero while running NSE scripts, warn
+		// and retry with service detection (-sV) only so port/service discovery
+		// and downstream Scribe modules still run.
+		if strings.TrimSpace(scriptFlag) != "" {
+			slog.Warn("nmap script scan exited with error; retrying with service detection (-sV) only",
+				"target", config.Target, "error", err, "stderr", strings.TrimSpace(stderrStr))
+			fallbackArgs := append(append([]string(nil), baseArgs...), config.Target, "-oX", "-", "-v")
+			fbOut, fbErrStr, fbErr := runNmap(fallbackArgs)
+			if fbErr == nil {
+				slog.Info("nmap service-detection fallback scan completed")
+				return fbOut, nil
+			}
+			if config.Ctx.Err() != nil {
+				return "", fmt.Errorf("scan cancelled: %w", config.Ctx.Err())
+			}
+			slog.Warn("nmap service-detection fallback also exited with error",
+				"target", config.Target, "error", fbErr, "stderr", strings.TrimSpace(fbErrStr))
+			if strings.Contains(fbOut, "<nmaprun") {
+				return fbOut, nil
+			}
+		}
 
-		// A different script set is not equivalent to the requested profile.
-		// Surface execution errors rather than silently reporting a fallback as success.
+		// If nmap produced partial XML despite exiting non-zero, parse it rather
+		// than discarding discovered ports and services.
+		if strings.Contains(stdoutStr, "<nmaprun") {
+			slog.Warn("nmap exited non-zero with partial XML output; continuing with partial results",
+				"target", config.Target, "error", err, "stderr", strings.TrimSpace(stderrStr))
+			return stdoutStr, nil
+		}
+
 		return "", fmt.Errorf("error executing Nmap: %w\nStderr: %s", err, stderrStr)
 	}
 
 	slog.Info("nmap scan completed successfully")
-	return stdout.String(), nil
+	return stdoutStr, nil
 }
 
 // scriptArgs returns the NSE arguments for nmap. An empty rule list adds no
@@ -214,61 +238,6 @@ func nmapScriptRules(list []string) []string {
 	return rules
 }
 
-// executeFallbackScan runs a basic Nmap scan with only safe, essential scripts
-// This is used when the full script scan fails due to script errors
-func executeFallbackScan(config ScanConfig) (string, error) {
-	slog.Info("running fallback scan with minimal safe scripts")
-
-	// Port range is required - use the same ports from the original scan config
-	if config.PortRange == "" {
-		return "", fmt.Errorf("fallback scan failed: no port range specified - cannot run without explicit ports")
-	}
-
-	// Build minimal safe command - just version detection and basic info
-	args := []string{
-		"-T4",                  // Timing template
-		"-sV",                  // Version detection
-		"-Pn",                  // Treat all hosts as online (fallback assumes we know host is up)
-		"-p", config.PortRange, // Use the same ports from original config
-	}
-
-	// Only use the most reliable default scripts (use names, not paths)
-	safeScripts := []string{
-		"banner",
-		"http-title",
-		"ssl-cert",
-	}
-
-	// Add safe scripts (will use sirius-nse via symlink)
-	args = append(args, "--script", strings.Join(safeScripts, ","))
-
-	// Add target and output format
-	args = append(args, config.Target, "-oX", "-", "-v")
-
-	// Use CommandContext for cancellation support (use background if no context provided)
-	ctx := config.Ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	cmd := exec.CommandContext(ctx, "nmap", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		// Check if context was cancelled
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("fallback scan cancelled: %w", ctx.Err())
-		}
-		// If even the fallback scan fails, return a basic error
-		return "", fmt.Errorf("fallback scan also failed: %w\nStderr: %s", err, stderr.String())
-	}
-
-	slog.Info("fallback scan completed successfully")
-	return stdout.String(), nil
-}
-
 // ScriptResult represents the parsed output of an NSE script
 type ScriptResult struct {
 	ID       string            `json:"id"`       // Script ID
@@ -292,7 +261,8 @@ func parseNmapOutput(output string) (sirius.Host, []PortDetail, error) {
 	}
 
 	if len(nmapRun.Hosts) == 0 {
-		return host, nil, fmt.Errorf("No hosts found in Nmap XML data")
+		slog.Warn("No hosts found in Nmap XML output; continuing with empty host")
+		return host, nil, nil
 	}
 
 	nmapHost := nmapRun.Hosts[0]

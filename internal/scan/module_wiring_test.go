@@ -187,11 +187,15 @@ func capturedNmapConfig(t *testing.T, plan admittedScanPlan) nmap.ScanConfig {
 
 func TestTemplateWithoutModulesNeverRunsEverything(t *testing.T) {
 	_, runtime := moduleTestRepo(t)
-	// No entries at all: a vulnerability template is refused at admission.
+	// No entries at all: admitted fail-open as service detection only (never widened to wildcard).
 	template := Template{ID: "empty", Type: CustomTemplate, ScanOptions: TemplateOptions{ScanTypes: []string{"vulnerability"}}}
-	if _, err := resolveScanPlanWithModules(context.Background(), ScanOptions{TemplateID: "empty"},
-		func(context.Context, string) (*Template, error) { return &template, nil }, runtime, nil); err == nil {
-		t.Fatal("template with no modules was admitted")
+	emptyPlan, err := resolveScanPlanWithModules(context.Background(), ScanOptions{TemplateID: "empty"},
+		func(context.Context, string) (*Template, error) { return &template, nil }, runtime, nil)
+	if err != nil {
+		t.Fatalf("empty custom template should fail open: %v", err)
+	}
+	if cfg := capturedNmapConfig(t, emptyPlan); !cfg.ServiceDetectionOnly || len(cfg.ScriptList) != 0 || len(cfg.Protocols) != 0 {
+		t.Fatalf("empty selection widened: %+v", cfg)
 	}
 	// Only entries that all get dropped: service detection only, no Scribe.
 	plan := admit(t, Template{EnabledScripts: []string{"fixture-unknown", "vuln", "scribe:missing"}}, runtime)

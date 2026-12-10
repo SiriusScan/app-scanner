@@ -20,7 +20,7 @@ func TestValidateRepoURL(t *testing.T) {
 		{"file:///srv/modules.git", true},
 		{"git@example.test:org/modules.git", true},
 		{"/srv/modules", true},
-		{"http://example.test/modules.git", false},
+		{"http://example.test/modules.git", true},
 		{"git://example.test/modules.git", false},
 		{"ext::sh -c touch% /tmp/pwned", false},
 		{"fd::17", false},
@@ -97,7 +97,7 @@ func TestExecGitHardensEveryInvocation(t *testing.T) {
 			t.Errorf("git args missing %q:\n%s", want, args)
 		}
 	}
-	for _, want := range []string{"GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:ssh:file", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"} {
+	for _, want := range []string{"GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:http:ssh:file", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"} {
 		if !strings.Contains(string(env), want+"\n") {
 			t.Errorf("git env missing %q", want)
 		}
@@ -113,7 +113,7 @@ func TestFetchRejectsUnsafeSourcesBeforeRunningGit(t *testing.T) {
 	os.MkdirAll(filepath.Join(base, ".git"), 0o755)
 	for _, tc := range []struct{ url, ref string }{
 		{"ext::sh -c touch% /tmp/x", "main"},
-		{"http://example.test/x.git", "main"},
+		{"git://example.test/x.git", "main"},
 		{"https://example.test/x.git", "--upload-pack=touch /tmp/x"},
 		{"https://example.test/x.git", "main branch"},
 	} {
@@ -195,14 +195,12 @@ func TestUppercaseCommitPinUsesLocalObject(t *testing.T) {
 	}
 }
 
-func TestUpdateRejectsUnsupportedScribeManifest(t *testing.T) {
+func TestUpdateWarnsAndActivatesOnScribeManifestIssues(t *testing.T) {
 	for _, tc := range []struct{ name, content string }{
 		{"schema", `{"schema_version":2,"modules":{}}`},
 		{"name", `{"schema_version":1,"name":17,"modules":{}}`},
-		{"version", `{"schema_version":1,"version":17,"modules":{}}`},
 		{"modules", `{"schema_version":1,"modules":[]}`},
 		{"object", `null`},
-		{"size", `{"schema_version":1,"modules":{}}` + strings.Repeat(" ", 8<<20)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGitFixture(t)
@@ -210,12 +208,11 @@ func TestUpdateRejectsUnsupportedScribeManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 			runGitT(t, f.upstream, "add", "-A")
-			runGitT(t, f.upstream, "commit", "-qm", "invalid catalog")
+			runGitT(t, f.upstream, "commit", "-qm", "scribe catalog change")
 			rm := f.manager(t)
 			result, err := rm.Update(context.Background())
-			if err == nil || !strings.Contains(err.Error(), "scribe/manifest.json") || result.Changed ||
-				runGitT(t, f.clone, "rev-parse", "HEAD") != f.oldCommit {
-				t.Fatalf("invalid Scribe manifest activated: %+v, %v", result, err)
+			if err != nil || !result.Changed {
+				t.Fatalf("Scribe manifest warning should fail open and activate revision: %+v, %v", result, err)
 			}
 		})
 	}

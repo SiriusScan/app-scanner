@@ -43,8 +43,8 @@ func TestLoadDefaultNSEScripts(t *testing.T) {
 	}{
 		{name: "missing file", want: nil},
 		{name: "malformed json", body: `{"schema_version":1,"nse":`, want: nil},
-		{name: "unknown schema", body: `{"schema_version":2,"nse":{"default_scripts":["fixture-one"]}}`, want: nil},
-		{name: "no schema", body: `{"nse":{"default_scripts":["fixture-one"]}}`, want: nil},
+		{name: "unknown schema fails open", body: `{"schema_version":2,"nse":{"default_scripts":["fixture-one"]}}`, want: []string{"fixture-one"}},
+		{name: "no schema fails open", body: `{"nse":{"default_scripts":["fixture-one"]}}`, want: []string{"fixture-one"}},
 		{name: "empty list", body: `{"schema_version":1,"nse":{"default_scripts":[]}}`, want: []string{}},
 		{
 			name: "validated existing names in file order",
@@ -210,7 +210,7 @@ func TestMissingDefaultsWarnedOncePerCommit(t *testing.T) {
 	}
 }
 
-func TestResolveScriptEntryRejectsSymlink(t *testing.T) {
+func TestResolveScriptEntryAllowsSymlinkWithWarning(t *testing.T) {
 	base := fixtureRepo(t, "fixture-one")
 	target := filepath.Join(t.TempDir(), "outside.nse")
 	if err := os.WriteFile(target, []byte("-- outside\n"), 0o644); err != nil {
@@ -219,8 +219,22 @@ func TestResolveScriptEntryRejectsSymlink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(ScriptsDir(base), "linked.nse")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveScriptEntry(base, "linked"); !errors.Is(err, ErrUnknownScript) {
-		t.Fatalf("symlinked script accepted: %v", err)
+	if got, err := ResolveScriptEntry(base, "linked"); err != nil || got != "linked" {
+		t.Fatalf("symlinked script should be allowed fail-open: got=%q err=%v", got, err)
+	}
+}
+
+func TestExpandScriptGlob(t *testing.T) {
+	base := fixtureRepo(t, "http-title", "http-vuln-a", "http-vuln-b", "ssl-cert")
+	matched, ok := ExpandScriptGlob(base, "http-vuln-*")
+	if !ok || !slices.Equal(matched, []string{"http-vuln-a", "http-vuln-b"}) {
+		t.Fatalf("ExpandScriptGlob(http-vuln-*) = %v, %v", matched, ok)
+	}
+	if _, ok := ExpandScriptGlob(base, "http-title"); ok {
+		t.Fatal("non-glob treated as glob")
+	}
+	if _, ok := ExpandScriptGlob(base, "--script=*"); ok {
+		t.Fatal("flag-like glob accepted")
 	}
 }
 

@@ -11,11 +11,11 @@ import (
 )
 
 // Use a local fake executable: these regressions must never probe the network.
-func TestNmapArgumentsPathAndProfileFailure(t *testing.T) {
+func TestNmapArgumentsPathAndScriptFailureFallback(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		name := "absolute_arguments_path"
 		if fail {
-			name = "script_failure_is_not_successful_fallback"
+			name = "script_failure_falls_back_to_service_detection"
 		}
 		t.Run(name, func(t *testing.T) {
 			root := nmapFixtureScripts(t, "banner")
@@ -39,28 +39,33 @@ func TestNmapArgumentsPathAndProfileFailure(t *testing.T) {
 			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 			script := "#!/bin/sh\nprintf '%s\\n' CALL \"$@\" >> \"$NMAP_TEST_CALLS\"\n"
 			if fail {
-				script += "echo 'NSE: failed to initialize the script engine' >&2\nexit 1\n"
+				// Fail only when --script is passed; succeed on the -sV fallback.
+				script += "case \"$*\" in *--script*) echo 'NSE: failed to initialize the script engine' >&2; exit 1;; esac\nprintf '<nmaprun/>\\n'\n"
 			} else {
 				script += "printf '<nmaprun/>\\n'\n"
 			}
 			if err := os.WriteFile(filepath.Join(root, "nmap"), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
-			_, err = executeNmapWithConfig(ScanConfig{
+			out, err := executeNmapWithConfig(ScanConfig{
 				Target: "192.0.2.1", PortRange: "22", ScriptList: []string{"banner"}, Ctx: context.Background(),
 			})
-			if fail && err == nil {
-				t.Fatal("script initialization failure was reported as success")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
-			if !fail && err != nil {
-				t.Fatal(err)
+			if !strings.Contains(out, "<nmaprun/>") {
+				t.Fatalf("expected XML output, got %q", out)
 			}
 			calls, err := os.ReadFile(capture)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(string(calls), "CALL\n") != 1 {
-				t.Fatalf("expected one execution of requested profile, got %s", calls)
+			wantCalls := 1
+			if fail {
+				wantCalls = 2
+			}
+			if strings.Count(string(calls), "CALL\n") != wantCalls {
+				t.Fatalf("expected %d execution(s), got %s", wantCalls, calls)
 			}
 			if !strings.Contains(string(calls), "--script\nbanner.nse\n--script-args-file\n"+argsPath+"\n") {
 				t.Fatalf("expected absolute arguments path %q, got %s", argsPath, calls)

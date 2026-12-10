@@ -37,7 +37,7 @@ func TestScribeHostFactsFromNmapAndFallback(t *testing.T) {
 	for _, port := range facts.Ports {
 		tls[port.Port] = port.TLS
 	}
-	if len(facts.Ports) != 4 || !tls[443] || !tls[8443] || !tls[9443] || tls[80] {
+	if len(facts.Ports) != 5 || !tls[443] || !tls[8443] || !tls[9443] || tls[80] || tls[53] {
 		t.Fatalf("facts = %+v", facts.Ports)
 	}
 	if facts.Ports[0].Product != "FixtureServer" || !slices.Equal(facts.Ports[0].CPE, []string{"cpe:/a:fixture:server:1.0"}) {

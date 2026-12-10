@@ -171,9 +171,9 @@ type UpdateResult struct {
 }
 
 // allowedGitProtocols is exported to every git process as GIT_ALLOW_PROTOCOL,
-// so git itself refuses any other transport (ext::, fd::, git://, http://),
-// including for URLs it discovers on its own such as submodules.
-const allowedGitProtocols = "https:ssh:file"
+// allowing standard network and local transports while blocking dangerous
+// helpers like ext:: and fd::.
+const allowedGitProtocols = "https:http:ssh:file"
 
 // gitCommandTimeout bounds every git command whose context has no earlier
 // deadline. Network operations use RepoManager.FetchTimeout instead.
@@ -200,10 +200,10 @@ func IsFullCommitSHA(ref string) bool {
 	return fullCommitPattern.MatchString(ref)
 }
 
-// ValidateRepoURL accepts https://, ssh://, file://, scp-style ssh
-// (user@host:path) and absolute local paths. It rejects every other scheme,
-// remote-helper syntax (<transport>::<address>), option-like values and
-// whitespace or control characters.
+// ValidateRepoURL accepts https://, http://, ssh://, file://, scp-style ssh
+// (user@host:path) and absolute local paths. It rejects remote-helper syntax
+// (<transport>::<address>), option-like values and whitespace or control
+// characters.
 func ValidateRepoURL(raw string) error {
 	if raw == "" {
 		return fmt.Errorf("module repository URL is empty")
@@ -212,16 +212,19 @@ func ValidateRepoURL(raw string) error {
 		return fmt.Errorf("invalid module repository URL %q", raw)
 	}
 	lower := strings.ToLower(raw)
-	for _, scheme := range []string{"https://", "ssh://", "file://"} {
+	for _, scheme := range []string{"https://", "http://", "ssh://", "file://"} {
 		if strings.HasPrefix(lower, scheme) {
 			if len(raw) == len(scheme) {
 				return fmt.Errorf("invalid module repository URL %q", raw)
+			}
+			if scheme == "http://" {
+				slog.Warn("Using plaintext http:// module repository URL", "url", raw)
 			}
 			return nil
 		}
 	}
 	if strings.Contains(raw, "://") {
-		return fmt.Errorf("module repository URL scheme not allowed (https, ssh, file only): %q", raw)
+		return fmt.Errorf("module repository URL scheme not allowed (https, http, ssh, file only): %q", raw)
 	}
 	if filepath.IsAbs(raw) {
 		return nil
@@ -230,7 +233,7 @@ func ValidateRepoURL(raw string) error {
 	if host, path, ok := strings.Cut(raw, ":"); ok && path != "" && scpHostPattern.MatchString(host) {
 		return nil
 	}
-	return fmt.Errorf("module repository URL must be https://, ssh://, file://, user@host:path or an absolute path: %q", raw)
+	return fmt.Errorf("module repository URL must be https://, http://, ssh://, file://, user@host:path or an absolute path: %q", raw)
 }
 
 // ValidateRepoRef accepts a branch or tag name or a full commit SHA.
@@ -502,17 +505,22 @@ func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) erro
 	const scribeManifest = scribe.ModuleDir + "/" + scribe.ManifestFile
 	exists, err := rm.PathAtCommit(ctx, commit, scribeManifest)
 	if err != nil {
-		return fmt.Errorf("list %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+		slog.Warn("Could not inspect Scribe manifest at fetched revision; continuing fail-open",
+			"path", scribeManifest, "commit", ShortCommit(commit), "error", err)
+		return nil
 	}
 	if !exists {
 		return nil
 	}
 	data, err = rm.FileAtCommit(ctx, commit, scribeManifest)
 	if err != nil {
-		return fmt.Errorf("read %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+		slog.Warn("Could not read Scribe manifest at fetched revision; continuing fail-open",
+			"path", scribeManifest, "commit", ShortCommit(commit), "error", err)
+		return nil
 	}
 	if err := scribe.ValidateManifestBytes(data); err != nil {
-		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), err)
+		slog.Warn("Scribe manifest validation warning at fetched revision; activating revision anyway",
+			"path", scribeManifest, "commit", ShortCommit(commit), "error", err)
 	}
 	return nil
 }

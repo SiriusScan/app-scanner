@@ -114,6 +114,10 @@ type ScanManager struct {
 
 	// Scribe module catalog and engine, shared by run snapshots; nil disables Scribe.
 	scribe *scribeRuntime
+
+	// targetHostnames maps resolved IPs back to their original DNS target names
+	// so Scribe sends proper HTTP Host headers and TLS SNI.
+	targetHostnames map[string]string
 }
 
 // SourcedHostRequest represents the request structure for source-aware API submissions
@@ -498,19 +502,31 @@ func (sm *ScanManager) validateScanMessage(msg *ScanMessage) error {
 	return nil
 }
 
-// prepareScanTargets validates the complete request before any work is queued.
+// prepareScanTargets resolves every target before work is queued. Individual
+// target resolution failures are logged as warnings so valid targets still scan;
+// an error is returned only when zero target IPs could be resolved.
 func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 	seen := make(map[string]bool)
+	hostnames := make(map[string]string)
 	var ips []string
+	var lastErr error
 	for _, target := range targets {
 		if err := sm.ctx.Err(); err != nil {
 			return nil, err
 		}
 		expanded, err := sm.prepareTarget(target)
 		if err != nil {
-			return nil, fmt.Errorf("target %q: %w", target.Value, err)
+			slog.Warn("Skipping target that could not be resolved; continuing with remaining targets",
+				"target", target.Value, "type", target.Type, "error", err)
+			lastErr = fmt.Errorf("target %q: %w", target.Value, err)
+			continue
 		}
 		for _, ip := range expanded {
+			if target.Type == DNSName {
+				if _, exists := hostnames[ip]; !exists {
+					hostnames[ip] = strings.TrimSpace(target.Value)
+				}
+			}
 			if !seen[ip] {
 				seen[ip] = true
 				ips = append(ips, ip)
@@ -518,7 +534,13 @@ func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 		}
 	}
 	if len(ips) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
 		return nil, fmt.Errorf("no target IPs resolved")
+	}
+	if len(hostnames) > 0 {
+		sm.targetHostnames = hostnames
 	}
 	return ips, nil
 }
@@ -585,7 +607,11 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 
 	// PHASE 0: Fingerprinting (ping++ - host liveness and OS detection)
 	// Uses ping++ for ICMP/TCP probing and TTL-based OS detection.
-	// Discovered hosts are immediately submitted to the API for real-time visibility.
+	// Failures or non-responsive ICMP probes are logged as warnings and never
+	// abort port enumeration, nmap, or Scribe phases on this or other hosts.
+	hasFollowupPhases := contains(sm.currentScanOptions.ScanTypes, "enumeration") ||
+		contains(sm.currentScanOptions.ScanTypes, "port_scan") ||
+		contains(sm.currentScanOptions.ScanTypes, "vulnerability")
 	if contains(sm.currentScanOptions.ScanTypes, "fingerprint") {
 		slog.Debug("Phase 0: Fingerprinting scan", "ip", ip)
 		startTime := time.Now()
@@ -594,20 +620,19 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		duration := time.Since(startTime)
 
 		if err != nil {
-			slog.Error("Fingerprinting failed", "ip", ip, "error", err)
-			if ctx.Err() == nil {
-				sm.updateScanStatusWithInventory("failed", reports)
-			}
+			slog.Warn("Fingerprinting failed; continuing scan pipeline", "ip", ip, "error", err)
 			sm.logger.LogToolExecution(sm.currentScanID, ip, "ping++", duration, false, map[string]interface{}{
 				"error": err.Error(),
 			})
 		} else if !result.IsAlive {
-			slog.Warn("Host appears to be down, skipping further scans", "ip", ip)
 			sm.logger.LogToolExecution(sm.currentScanID, ip, "ping++", duration, true, map[string]interface{}{
 				"is_alive": false,
 			})
-			slog.Debug("Scan completed for host down", "ip", ip)
-			return
+			if !hasFollowupPhases {
+				slog.Warn("Host did not respond to fingerprint probes", "ip", ip)
+				return
+			}
+			slog.Warn("Host did not respond to fingerprint probes; continuing with remaining scan phases", "ip", ip)
 		} else {
 			slog.Debug("Fingerprint result", "host", ip, "alive", result.IsAlive, "os", result.OSFamily, "ttl", result.TTL)
 
@@ -675,17 +700,17 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 	}
 
 	var discoveredPorts []int
+	enumFailed := false
 
 	// PHASE 1: Port Enumeration (Naabu - fast, accurate port discovery)
-	// Supports both "enumeration" and "port_scan" scan types for backward compatibility
+	// Supports both "enumeration" and "port_scan" scan types for backward compatibility.
+	// Failures are logged as warnings and never cancel the scan or skip Phase 2.
 	if contains(sm.currentScanOptions.ScanTypes, "enumeration") || contains(sm.currentScanOptions.ScanTypes, "port_scan") {
 		slog.Debug("Phase 1: Port enumeration scan", "ip", ip)
 		ports, err := sm.runEnumeration(ctx, ip, &reports)
 		if err != nil {
-			slog.Error("Enumeration failed", "ip", ip, "error", err)
-			if ctx.Err() == nil {
-				sm.updateScanStatusWithInventory("failed", reports)
-			}
+			enumFailed = true
+			slog.Warn("Enumeration failed; continuing scan pipeline", "ip", ip, "error", err)
 		} else if len(ports) > 0 {
 			discoveredPorts = ports
 			slog.Debug("Enumeration found ports", "ip", ip, "count", len(ports), "ports", ports)
@@ -700,33 +725,32 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		return
 	}
 
-	// PHASE 2: Vulnerability Scanning (Nmap - uses discovered ports ONLY)
+	// PHASE 2: Vulnerability Scanning (Nmap + Scribe)
 	if contains(sm.currentScanOptions.ScanTypes, "vulnerability") {
 		slog.Debug("Phase 2: Vulnerability scan", "ip", ip)
 
 		// Determine which ports to scan
 		var portList string
-		if len(discoveredPorts) > 0 {
-			// Use discovered ports from discovery/enumeration
+		switch {
+		case len(discoveredPorts) > 0:
 			portList = portsToString(discoveredPorts)
 			slog.Debug("Using discovered ports", "ip", ip, "count", len(discoveredPorts), "port_list", portList)
-		} else if sm.currentScanOptions.PortRange != "" {
-			// Fallback to template port range if no ports discovered
+		case sm.currentScanOptions.PortRange != "":
 			portList = sm.currentScanOptions.PortRange
 			slog.Warn("No ports discovered, falling back to template port_range", "port_list", portList)
-		} else {
-			// No ports discovered and no template range - skip
+		case enumFailed:
+			portList = "22,80,443,445,3389,8080,8443,8530,8531"
+			slog.Warn("Enumeration failed with no port_range; falling back to common service ports for vulnerability scan", "ip", ip, "port_list", portList)
+		default:
 			slog.Warn("No ports discovered and no port_range specified, skipping vulnerability scan", "ip", ip)
 			slog.Debug("Scan completed", "ip", ip)
 			return
 		}
 
-		// Run vulnerability scan with specific ports
+		// Run vulnerability scan with specific ports; log warnings on failure
+		// without cancelling other hosts or marking the entire scan failed.
 		if err := sm.runVulnerabilityPhase(ctx, ip, portList, discoveredPorts, &reports); err != nil {
-			slog.Error("Vulnerability scan failed", "ip", ip, "error", err)
-			if ctx.Err() == nil {
-				sm.updateScanStatusWithInventory("failed", reports)
-			}
+			slog.Warn("Vulnerability scan reported an error; continuing scan", "ip", ip, "error", err)
 		} else {
 			slog.Debug("Vulnerability scan completed", "ip", ip)
 		}

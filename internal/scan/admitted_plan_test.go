@@ -131,15 +131,16 @@ func TestAdmittedPlanUsesOneRevisionAcrossHostWorkers(t *testing.T) {
 	}
 }
 
-func TestTemplateAdmissionFailureQueuesNoWork(t *testing.T) {
+func TestTemplateAdmissionFailsOpenUnlessCancelled(t *testing.T) {
 	useModuleRepo(t, "fixture", "fixture-a", "fixture-b")
 	for _, tc := range []struct {
-		name string
-		want string
+		name      string
+		want      string
+		wantTasks int
 	}{
-		{name: "lookup error", want: "failed"},
-		{name: "missing explicit selection", want: "failed"},
-		{name: "cancelled lookup", want: "cancelled"},
+		{name: "lookup error", want: "running", wantTasks: 1},
+		{name: "missing explicit selection", want: "running", wantTasks: 1},
+		{name: "cancelled lookup", want: "cancelled", wantTasks: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sm, kv, _ := testManager(t, activeTestScan("other-run", 1))
@@ -176,8 +177,8 @@ func TestTemplateAdmissionFailureQueuesNoWork(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if calls != 1 || len(sm.workerPool.tasks) != 0 || len(sm.keyedRuns) != 0 || readTestScan(t, kv).Status != "running" {
-				t.Fatal("failed admission scheduled work or changed another run")
+			if calls != 1 || len(sm.workerPool.tasks) != tc.wantTasks || readTestScan(t, kv).Status != "running" {
+				t.Fatalf("unexpected admission outcome: calls=%d tasks=%d wantTasks=%d", calls, len(sm.workerPool.tasks), tc.wantTasks)
 			}
 		})
 	}
@@ -204,12 +205,11 @@ func TestAdmittedPlanKeepsOmittedAndAgentOnlyTemplatesDistinct(t *testing.T) {
 	if err != nil || omitted.agentOnly || len(omitted.scriptSelection) != 0 || omitted.digest == run.digest {
 		t.Fatalf("omitted template lost its legacy selection behavior: %v", err)
 	}
-	_, err = resolveScanPlan(sm.ctx, ScanOptions{TemplateID: "profile"}, func(context.Context, string) (*Template, error) {
+	mismatched, err := resolveScanPlan(sm.ctx, ScanOptions{TemplateID: "profile"}, func(context.Context, string) (*Template, error) {
 		return &Template{ID: "wrong-id"}, nil
 	})
-	var admissionError *templateAdmissionError
-	if !errors.As(err, &admissionError) {
-		t.Fatalf("mismatched named template returned %v", err)
+	if err != nil || len(mismatched.currentScanOptions.ScanTypes) == 0 {
+		t.Fatalf("mismatched named template should fail open with warning, got plan=%+v err=%v", mismatched, err)
 	}
 }
 

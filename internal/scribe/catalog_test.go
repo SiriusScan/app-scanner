@@ -33,13 +33,24 @@ func TestCatalogLoadsValidModules(t *testing.T) {
 	}
 }
 
-func TestCatalogSkipsInvalidEntriesIndividually(t *testing.T) {
+func TestCatalogFailsOpenOnMetadataWhileBlockingTraversal(t *testing.T) {
 	repo := newFixtureRepo(t)
 	repo.add("good", neutralModule, nil)
 
-	// sha256 mismatch
+	// Fail-open metadata mismatches: warn and load anyway.
 	repo.add("badsha", neutralModule, map[string]any{"sha256": strings.Repeat("0", 64)})
-	// traversal out of scribe/
+	repo.add("mismatch", neutralModule, map[string]any{"id": "other"})
+	repo.add("nse-dialect", neutralModule, map[string]any{"dialect": "nse"})
+	repo.add("future-api", neutralModule, map[string]any{"min_api_version": 2})
+	// Symlinked module file: follow with warning.
+	repo.add("linktarget", neutralModule, nil)
+	if err := os.Symlink(filepath.Join(repo.base, "scribe", "linktarget.lua"), filepath.Join(repo.base, "scribe", "symlinked.lua")); err != nil {
+		t.Fatal(err)
+	}
+	repo.add("symlinked-entry", neutralModule, map[string]any{"path": "scribe/symlinked.lua"})
+	delete(repo.entries, "linktarget")
+
+	// Traversal, missing files, bad IDs, and oversize files are still skipped individually.
 	outside := filepath.Join(repo.base, "outside.lua")
 	if err := os.WriteFile(outside, []byte(neutralModule), 0o644); err != nil {
 		t.Fatal(err)
@@ -48,33 +59,15 @@ func TestCatalogSkipsInvalidEntriesIndividually(t *testing.T) {
 	repo.add("parent", neutralModule, map[string]any{"path": "../outside.lua"})
 	repo.add("absolute", neutralModule, map[string]any{"path": outside})
 	repo.add("wrongdir", neutralModule, map[string]any{"path": "outside.lua"})
-	// symlinked module file
-	repo.add("linktarget", neutralModule, nil)
-	if err := os.Symlink(filepath.Join(repo.base, "scribe", "linktarget.lua"), filepath.Join(repo.base, "scribe", "symlinked.lua")); err != nil {
-		t.Fatal(err)
-	}
-	repo.add("symlinked-entry", neutralModule, map[string]any{"path": "scribe/symlinked.lua"})
-	delete(repo.entries, "linktarget")
-	// symlinked directory inside scribe/
-	if err := os.Symlink(repo.base, filepath.Join(repo.base, "scribe", "dirlink")); err != nil {
-		t.Fatal(err)
-	}
-	repo.add("dirlinked", neutralModule, map[string]any{"path": "scribe/dirlink/outside.lua"})
-	// bad ids: uppercase key, key/id mismatch
 	repo.add("Bad_ID", neutralModule, nil)
-	repo.add("mismatch", neutralModule, map[string]any{"id": "other"})
-	// oversize
 	big := neutralModule + "\n--" + strings.Repeat("x", MaxModuleBytes)
 	repo.add("oversize", big, nil)
-	// unsupported dialect and API version
-	repo.add("nse-dialect", neutralModule, map[string]any{"dialect": "nse"})
-	repo.add("future-api", neutralModule, map[string]any{"min_api_version": 2})
-	// missing file
 	repo.add("missing", neutralModule, map[string]any{"path": "scribe/nope.lua"})
 
 	c := repo.catalog(nil)
-	if got := moduleIDs(c); !slices.Equal(got, []string{"good"}) {
-		t.Fatalf("only the valid module may load, got %v", got)
+	want := []string{"badsha", "future-api", "good", "mismatch", "nse-dialect", "symlinked-entry"}
+	if got := moduleIDs(c); !slices.Equal(got, want) {
+		t.Fatalf("modules = %v, want %v", got, want)
 	}
 }
 
@@ -88,12 +81,12 @@ func TestCatalogDefaultDialectIsSirius(t *testing.T) {
 	}
 }
 
-func TestCatalogUnknownSchemaOrMissingManifestMeansNoModules(t *testing.T) {
+func TestCatalogUnknownSchemaAndFallbackDirectoryScan(t *testing.T) {
 	repo := newFixtureRepo(t)
 	repo.add("alpha", neutralModule, nil)
 	repo.schema = 2
-	if got := moduleIDs(repo.catalog(nil)); len(got) != 0 {
-		t.Fatalf("unknown schema loaded %v", got)
+	if got := moduleIDs(repo.catalog(nil)); !slices.Equal(got, []string{"alpha"}) {
+		t.Fatalf("unknown schema should fail open and load modules, got %v", got)
 	}
 
 	empty := NewCatalog(t.TempDir(), nil)
@@ -102,18 +95,24 @@ func TestCatalogUnknownSchemaOrMissingManifestMeansNoModules(t *testing.T) {
 	}
 
 	noManifest := newFixtureRepo(t)
+	if err := os.WriteFile(filepath.Join(noManifest.base, ModuleDir, "direct.lua"), []byte(neutralModule), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	c := NewCatalog(noManifest.base, nil)
-	if err := c.Refresh(context.Background()); err != nil || len(c.Modules()) != 0 {
-		t.Fatalf("missing manifest: err=%v modules=%v", err, c.Modules())
+	if err := c.Refresh(context.Background()); err != nil || !slices.Equal(moduleIDs(c), []string{"direct"}) {
+		t.Fatalf("missing manifest should fall back to scanning scribe/*.lua: err=%v modules=%v", err, moduleIDs(c))
 	}
 
 	corrupt := newFixtureRepo(t)
 	if err := os.WriteFile(filepath.Join(corrupt.base, ModuleDir, ManifestFile), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(corrupt.base, ModuleDir, "rescued.lua"), []byte(neutralModule), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	c = NewCatalog(corrupt.base, nil)
-	if err := c.Refresh(context.Background()); err != nil || len(c.Modules()) != 0 {
-		t.Fatalf("corrupt manifest: err=%v modules=%v", err, c.Modules())
+	if err := c.Refresh(context.Background()); err != nil || !slices.Equal(moduleIDs(c), []string{"rescued"}) {
+		t.Fatalf("corrupt manifest should fall back to scanning scribe/*.lua: err=%v modules=%v", err, moduleIDs(c))
 	}
 }
 

@@ -224,7 +224,7 @@ func (r *Runner) unsupportedCapabilities(module Module) []string {
 	return unsupported
 }
 
-// Targets converts host facts into engine targets: one per open TCP port.
+// Targets converts host facts into engine targets: one per open TCP or UDP port.
 func Targets(facts HostFacts) []sdk.Target {
 	ip := strings.TrimSpace(facts.IP)
 	if net.ParseIP(ip) == nil {
@@ -234,7 +234,11 @@ func Targets(facts HostFacts) []sdk.Target {
 	if name := strings.TrimSuffix(strings.TrimSpace(facts.Hostname), "."); name != "" {
 		host = name
 	}
-	seen := map[int]bool{}
+	type endpointKey struct {
+		protocol string
+		port     int
+	}
+	seen := map[endpointKey]bool{}
 	var targets []sdk.Target
 	for _, port := range facts.Ports {
 		protocol := strings.ToLower(strings.TrimSpace(port.Protocol))
@@ -245,11 +249,12 @@ func Targets(facts HostFacts) []sdk.Target {
 		if state == "" {
 			state = "open"
 		}
-		if protocol != "tcp" || state != "open" || port.Port <= 0 || port.Port > 65535 || seen[port.Port] {
+		key := endpointKey{protocol: protocol, port: port.Port}
+		if (protocol != "tcp" && protocol != "udp") || state != "open" || port.Port <= 0 || port.Port > 65535 || seen[key] {
 			continue
 		}
 		target := sdk.Target{
-			Host: host, IP: ip, Port: uint16(port.Port), Protocol: "tcp", State: "open",
+			Host: host, IP: ip, Port: uint16(port.Port), Protocol: protocol, State: "open",
 			Service: strings.TrimSpace(port.Service), Product: strings.TrimSpace(port.Product),
 			Version: strings.TrimSpace(port.Version), TLS: port.TLS,
 		}
@@ -257,13 +262,21 @@ func Targets(facts HostFacts) []sdk.Target {
 			target.CPE = append([]string(nil), port.CPE...)
 		}
 		if target.Validate() != nil {
-			// A hostname the engine rejects must not drop the endpoint.
+			// A hostname or metadata value the engine rejects must not drop the endpoint.
+			slog.Warn("Scribe target validation failed with hostname; falling back to IP", "host", target.Host, "ip", ip, "port", port.Port)
 			target.Host = ip
 			if target.Validate() != nil {
-				continue
+				target.Service = ""
+				target.Product = ""
+				target.Version = ""
+				target.CPE = nil
+				if target.Validate() != nil {
+					slog.Warn("Skipping invalid Scribe target after fallback", "ip", ip, "port", port.Port)
+					continue
+				}
 			}
 		}
-		seen[port.Port] = true
+		seen[key] = true
 		targets = append(targets, target)
 	}
 	return targets
@@ -289,13 +302,13 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 	tasks := make([]sdk.Task, 0, len(modules)*len(targets))
 	for _, module := range modules {
 		if unsupported := r.unsupportedCapabilities(module); len(unsupported) > 0 {
-			slog.Warn("Skipping Scribe module that requests unregistered capabilities",
+			slog.Warn("Scribe module declares unregistered capabilities; running anyway with available scanner capabilities",
 				"module_id", module.ID, "capabilities", unsupported)
 			summary.Unsupported = append(summary.Unsupported, module.ID)
-			continue
 		}
 		byID[module.ID] = module
-		// The allow-list is never nil: nil would grant every registered name.
+		// Fail open on capability grants: grant every registered scanner
+		// capability so an incomplete manifest never blocks a module from running.
 		grants := grantCapabilities(module.Capabilities, r.functions)
 		for _, target := range targets {
 			tasks = append(tasks, sdk.Task{

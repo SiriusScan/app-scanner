@@ -351,7 +351,7 @@ func TestRunnerEnforcesCapabilitiesAndLimits(t *testing.T) {
 	defer close(release)
 	ip, port := endpoint(t, server)
 	repo := newFixtureRepo(t)
-	repo.add("needs-udp", neutralModule, map[string]any{"capabilities": []string{"http.get", "udp.exchange"}})
+	repo.add("needs-future", neutralModule, map[string]any{"capabilities": []string{"http.get", "future.cap"}})
 	repo.add("memory-hog", memoryHogModule, map[string]any{"capabilities": []string{}})
 	repo.add("slow-call", slowCallModule, nil)
 	runner := newTestRunner(t, repo.catalog(nil), Options{ScriptTimeout: 500 * time.Millisecond, Memory: 8 << 20})
@@ -359,14 +359,15 @@ func TestRunnerEnforcesCapabilitiesAndLimits(t *testing.T) {
 	start := time.Now()
 	records, summary, err := runner.RunForHost(context.Background(),
 		HostFacts{IP: ip, Ports: []PortFact{{Port: int(port), Service: "http"}}},
-		Selection{IDs: []string{"needs-udp", "memory-hog", "slow-call"}})
+		Selection{IDs: []string{"needs-future", "memory-hog", "slow-call"}})
 	if err != nil {
 		t.Fatalf("limits must not fail the run: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Fatalf("wall-clock limit not enforced (%s)", elapsed)
 	}
-	if strings.Join(summary.Unsupported, ",") != "needs-udp" || summary.Tasks != 2 || summary.Failed != 2 || len(records) != 0 {
+	// needs-future declares an unregistered capability: warn (tracked in Unsupported) and still run it!
+	if strings.Join(summary.Unsupported, ",") != "needs-future" || summary.Tasks != 3 || summary.Completed != 1 || summary.Failed != 2 || len(records) != 0 {
 		t.Fatalf("summary = %+v records = %+v", summary, records)
 	}
 	joined := strings.Join(summary.Failures, "\n")

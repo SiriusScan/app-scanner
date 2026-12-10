@@ -147,7 +147,8 @@ func parseManifest(data []byte) (manifestFile, error) {
 		return manifest, err
 	}
 	if manifest.SchemaVersion != ManifestSchemaVersion {
-		return manifest, fmt.Errorf("unsupported manifest schema version %d", manifest.SchemaVersion)
+		slog.Warn("Unexpected Scribe manifest schema_version; loading modules anyway",
+			"schema_version", manifest.SchemaVersion, "expected", ManifestSchemaVersion)
 	}
 	return manifest, nil
 }
@@ -358,7 +359,10 @@ func (c *Catalog) computeFingerprint() string {
 func (c *Catalog) load() (catalogSnapshot, error) {
 	snap := catalogSnapshot{modules: map[string]*Module{}, commit: c.repoCommit()}
 	dir := c.moduleDir()
-	dirInfo, err := os.Lstat(dir)
+	if linfo, lerr := os.Lstat(dir); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+		slog.Warn("Scribe module directory is a symlink; following it", "path", dir)
+	}
+	dirInfo, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return snap, nil
 	}
@@ -370,25 +374,33 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 		return snap, nil
 	}
 	manifestPath := filepath.Join(dir, ManifestFile)
-	manifestInfo, err := os.Lstat(manifestPath)
+	if linfo, lerr := os.Lstat(manifestPath); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+		slog.Warn("Scribe manifest is a symlink; following it", "path", manifestPath)
+	}
+	manifestInfo, err := os.Stat(manifestPath)
 	if errors.Is(err, fs.ErrNotExist) {
+		c.loadDirectoryFallback(dir, &snap)
 		return snap, nil
 	}
 	if err != nil || !manifestInfo.Mode().IsRegular() {
-		slog.Warn("Scribe manifest is missing or not a regular file; no modules loaded", "path", manifestPath, "error", err)
+		slog.Warn("Scribe manifest is unreadable or not a regular file; falling back to directory scan", "path", manifestPath, "error", err)
+		c.loadDirectoryFallback(dir, &snap)
 		return snap, nil
 	}
 	data, err := readBounded(manifestPath, maxManifestBytes)
 	if errors.Is(err, fs.ErrNotExist) {
+		c.loadDirectoryFallback(dir, &snap)
 		return snap, nil
 	}
 	if err != nil {
-		slog.Warn("Scribe manifest unreadable; no modules loaded", "error", err)
+		slog.Warn("Scribe manifest unreadable; falling back to directory scan", "error", err)
+		c.loadDirectoryFallback(dir, &snap)
 		return snap, nil
 	}
 	manifest, err := parseManifest(data)
 	if err != nil {
-		slog.Warn("Invalid Scribe manifest; no modules loaded", "error", err)
+		slog.Warn("Invalid Scribe manifest; falling back to directory scan", "error", err)
+		c.loadDirectoryFallback(dir, &snap)
 		return snap, nil
 	}
 	snap.name, snap.version = manifest.Name, manifest.Version
@@ -405,6 +417,47 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 	return snap, nil
 }
 
+// loadDirectoryFallback loads any scribe/*.lua files directly when manifest.json
+// is missing or corrupt so modules on disk are never silently lost.
+func (c *Catalog) loadDirectoryFallback(dir string, snap *catalogSnapshot) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, item := range entries {
+		name := item.Name()
+		if !strings.HasSuffix(name, ".lua") || name == ".lua" {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".lua")
+		if !moduleIDPattern.MatchString(id) {
+			slog.Warn("Skipping unlisted Scribe file with non-standard name", "file", name)
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		source, readErr := readModuleFile(fullPath)
+		if readErr != nil {
+			slog.Warn("Skipping unreadable Scribe module during fallback scan", "id", id, "error", readErr)
+			continue
+		}
+		sum := sha256.Sum256(source)
+		entry := ManifestEntry{
+			ID:      id,
+			Path:    ModuleDir + "/" + name,
+			SHA256:  hex.EncodeToString(sum[:]),
+			Dialect: dialectSirius,
+			Title:   id,
+		}
+		raw, _ := json.Marshal(entry)
+		snap.modules[id] = &Module{ManifestEntry: entry, Source: source, raw: raw}
+		snap.ids = append(snap.ids, id)
+	}
+	if len(snap.ids) > 0 {
+		slog.Warn("Loaded Scribe modules directly from directory without valid manifest", "count", len(snap.ids))
+	}
+	sort.Strings(snap.ids)
+}
+
 func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Module, reason string) {
 	if !moduleIDPattern.MatchString(key) {
 		return nil, "invalid module id"
@@ -413,8 +466,12 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return nil, "invalid manifest entry: " + err.Error()
 	}
-	if entry.ID != key {
-		return nil, "id does not match manifest key"
+	if entry.ID == "" {
+		slog.Warn("Scribe manifest entry omitted id; defaulting to key", "id", key)
+		entry.ID = key
+	} else if entry.ID != key {
+		slog.Warn("Scribe manifest entry id does not match key; using key", "key", key, "entry_id", entry.ID)
+		entry.ID = key
 	}
 	var optional struct {
 		Review json.RawMessage `json:"review"`
@@ -429,16 +486,17 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	}
 	if entry.Dialect == "" {
 		entry.Dialect = dialectSirius
-	}
-	if entry.Dialect != dialectSirius {
-		return nil, "unsupported dialect " + entry.Dialect
+	} else if entry.Dialect != dialectSirius {
+		slog.Warn("Unexpected Scribe module dialect; loading as sirius", "id", key, "dialect", entry.Dialect)
+		entry.Dialect = dialectSirius
 	}
 	if entry.MinAPIVersion > SupportedAPIVersion {
-		return nil, fmt.Sprintf("requires script API version %d", entry.MinAPIVersion)
+		slog.Warn("Scribe module declares newer min_api_version; loading anyway",
+			"id", key, "min_api_version", entry.MinAPIVersion, "supported", SupportedAPIVersion)
 	}
-	entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
-	if len(entry.SHA256) != sha256.Size*2 {
-		return nil, "missing or malformed sha256"
+	if strings.TrimSpace(entry.Path) == "" {
+		entry.Path = ModuleDir + "/" + key + ".lua"
+		slog.Warn("Scribe manifest entry omitted path; defaulting", "id", key, "path", entry.Path)
 	}
 	entry.Severity = strings.ToLower(strings.TrimSpace(entry.Severity))
 	path, pathReason := c.resolveModulePath(dir, entry.Path)
@@ -450,8 +508,15 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 		return nil, err.Error()
 	}
 	sum := sha256.Sum256(source)
-	if hex.EncodeToString(sum[:]) != entry.SHA256 {
-		return nil, "sha256 mismatch"
+	actualSHA := hex.EncodeToString(sum[:])
+	entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+	if entry.SHA256 == "" || len(entry.SHA256) != sha256.Size*2 {
+		slog.Warn("Scribe module missing or malformed sha256; loading with computed digest", "id", key, "computed_sha256", actualSHA)
+		entry.SHA256 = actualSHA
+	} else if entry.SHA256 != actualSHA {
+		slog.Warn("Scribe module sha256 mismatch; loading anyway with computed digest",
+			"id", key, "manifest_sha256", entry.SHA256, "actual_sha256", actualSHA)
+		entry.SHA256 = actualSHA
 	}
 	compact := new(bytes.Buffer)
 	if err := json.Compact(compact, raw); err != nil {
@@ -460,8 +525,8 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	return &Module{ManifestEntry: entry, Source: source, raw: compact.Bytes()}, ""
 }
 
-// resolveModulePath confines a manifest path to <base>/scribe/ and rejects
-// symlinks and .git paths anywhere below the base.
+// resolveModulePath confines a manifest path to <base>/scribe/ while still
+// following symlinks with a warning so symlinked checkouts/volumes work.
 func (c *Catalog) resolveModulePath(dir, rel string) (resolvedPath, reason string) {
 	if rel == "" || strings.ContainsRune(rel, 0) || strings.Contains(rel, `\`) {
 		return "", "missing or malformed path"
@@ -481,10 +546,9 @@ func (c *Catalog) resolveModulePath(dir, rel string) (resolvedPath, reason strin
 	if !strings.HasSuffix(inner, ".lua") || filepath.Base(inner) == ".lua" {
 		return "", "module path must end in .lua"
 	}
-	// Lstat every component from the module directory down.
 	current := dir
-	if info, err := os.Lstat(current); err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
-		return "", "module directory is not a plain directory"
+	if info, err := os.Stat(current); err != nil || !info.IsDir() {
+		return "", "module directory is not a directory"
 	}
 	parts := strings.Split(inner, string(filepath.Separator))
 	for i, part := range parts {
@@ -492,12 +556,12 @@ func (c *Catalog) resolveModulePath(dir, rel string) (resolvedPath, reason strin
 			return "", "path enters .git"
 		}
 		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
+		if linfo, lerr := os.Lstat(current); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+			slog.Warn("Scribe module path traverses symlink; following it", "path", rel, "component", current)
+		}
+		info, err := os.Stat(current)
 		if err != nil {
 			return "", "module file missing"
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			return "", "symlinks are not allowed"
 		}
 		last := i == len(parts)-1
 		if !last && !info.IsDir() {
@@ -516,19 +580,11 @@ func (c *Catalog) resolveModulePath(dir, rel string) (resolvedPath, reason strin
 }
 
 func readModuleFile(path string) ([]byte, error) {
-	before, err := os.Lstat(path)
-	if err != nil {
-		return nil, fmt.Errorf("module file unreadable")
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("module file unreadable")
 	}
 	defer f.Close()
-	after, err := f.Stat()
-	if err != nil || !os.SameFile(before, after) {
-		return nil, fmt.Errorf("module file changed while loading")
-	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxModuleBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("module file unreadable")

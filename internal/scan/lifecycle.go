@@ -48,6 +48,7 @@ func (sm *ScanManager) executionSnapshot(ctx context.Context, scanID string, opt
 		scopedIngestURL: sm.scopedIngestURL, subjectID: sm.subjectID,
 		apiHTTPClient: sm.apiHTTPClient, logger: sm.logger,
 		scribe: sm.scribe, modules: sm.moduleState(),
+		targetHostnames: sm.targetHostnames,
 	}
 }
 

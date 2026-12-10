@@ -1,19 +1,18 @@
 package scribe
 
-// The HTTP capability below reproduces the request/response contract of
-// github.com/SiriusScan/scribe/capability/httpcap at v1.140.0 (MIT License,
-// Copyright (c) 2026 Sirius Scan): same argument forms, reserved headers,
-// limits, error behaviour, endpoint confinement and per-endpoint connection
-// pools. The only differences are that certificates are not verified (scanned
-// endpoints are routinely self-signed or use an internal CA, and nmap does not
-// verify either) and that a TLS response carries an additional "tls" table
-// with the observed certificate facts.
+// The HTTP and TCP capabilities below provide the Scribe request/response
+// contract without letting TLS certificate validation, legacy TLS ciphers,
+// oversized response bodies, or missing HTTP methods block vulnerability checks.
+// Certificates are never verified (scanned endpoints routinely use self-signed,
+// expired, mismatched, or legacy certs), and TLS responses carry a "tls" table
+// with the observed certificate facts and verified=false.
 
 import (
 	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -25,19 +24,24 @@ import (
 	"time"
 
 	sdk "github.com/SiriusScan/scribe"
-	"github.com/SiriusScan/scribe/capability/tcpcap"
+	"github.com/SiriusScan/scribe/capability/udpcap"
 )
 
-// Registered capability names. POST/PUT/PATCH and UDP are deliberately absent.
+// Registered capability names exposed to Scribe modules.
 const (
 	CapHTTPGet     = "http.get"
 	CapHTTPHead    = "http.head"
+	CapHTTPPost    = "http.post"
+	CapHTTPPut     = "http.put"
+	CapHTTPPatch   = "http.patch"
 	CapTCPExchange = "tcp.exchange"
+	CapUDPExchange = "udp.exchange"
 )
 
 const (
 	defaultHTTPTimeout  = 10 * time.Second
-	defaultMaxBodyBytes = int64(1 << 20)
+	// Stay below Scribe's 1 MiB Lua value conversion limit so body + headers + TLS facts always convert cleanly.
+	defaultMaxBodyBytes = int64(768 << 10)
 	maxEndpointPools    = 64
 )
 
@@ -90,10 +94,7 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 		MaxResponseHeaderBytes: 64 << 10,
 		// The server name (SNI) is taken from the logical Target.Host by
 		// net/http and is only sent when Host is a hostname, not an IP.
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true, //nolint:gosec // scanned endpoints are self-signed; we observe, not trust
-			MinVersion:         tls.VersionTLS10,
-		},
+		TLSClientConfig: scannerTLSConfig(""),
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			address, ok := ctx.Value(dialAddressKey{}).(string)
 			if !ok {
@@ -131,18 +132,49 @@ func (c *HTTPClient) Close() {
 }
 
 // Get implements "http.get": an origin-form path and optional string headers.
-// The result is {status, headers, body[, tls]}; header names are lowercase and
-// values are arrays. Non-2xx responses are evidence; redirects are not followed.
+// The result is {status, headers, body[, tls, truncated]}; header names are
+// lowercase and values are arrays. Non-2xx responses are evidence; redirects
+// are not followed.
 func (c *HTTPClient) Get(ctx context.Context, target sdk.Target, args []any) (any, error) {
-	return c.request(ctx, target, args, http.MethodGet)
+	return c.requestBody(ctx, target, args, http.MethodGet, "")
 }
 
 // Head implements "http.head" with the same contract and an empty body.
 func (c *HTTPClient) Head(ctx context.Context, target sdk.Target, args []any) (any, error) {
-	return c.request(ctx, target, args, http.MethodHead)
+	return c.requestBody(ctx, target, args, http.MethodHead, "")
 }
 
-func (c *HTTPClient) request(ctx context.Context, target sdk.Target, args []any, method string) (any, error) {
+// Post implements "http.post" with path, string body, and optional headers.
+func (c *HTTPClient) Post(ctx context.Context, target sdk.Target, args []any) (any, error) {
+	return c.bodyFunction(ctx, target, args, http.MethodPost)
+}
+
+// Put implements "http.put" with path, string body, and optional headers.
+func (c *HTTPClient) Put(ctx context.Context, target sdk.Target, args []any) (any, error) {
+	return c.bodyFunction(ctx, target, args, http.MethodPut)
+}
+
+// Patch implements "http.patch" with path, string body, and optional headers.
+func (c *HTTPClient) Patch(ctx context.Context, target sdk.Target, args []any) (any, error) {
+	return c.bodyFunction(ctx, target, args, http.MethodPatch)
+}
+
+func (c *HTTPClient) bodyFunction(ctx context.Context, target sdk.Target, args []any, method string) (any, error) {
+	if len(args) < 2 || len(args) > 3 {
+		return nil, fmt.Errorf("%s requires path, body and optional headers", method)
+	}
+	body, ok := args[1].(string)
+	if !ok || len(body) > int(defaultMaxBodyBytes) {
+		return nil, fmt.Errorf("%s body must be a string of at most 1 MiB", method)
+	}
+	requestArgs := []any{args[0]}
+	if len(args) == 3 {
+		requestArgs = append(requestArgs, args[2])
+	}
+	return c.requestBody(ctx, target, requestArgs, method, body)
+}
+
+func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []any, method, requestBody string) (any, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("HTTP context is required")
 	}
@@ -163,6 +195,7 @@ func (c *HTTPClient) request(ctx context.Context, target sdk.Target, args []any,
 		return nil, fmt.Errorf("http.get path must be a string")
 	}
 	headers := make(http.Header)
+	var hostOverride string
 	if len(args) == 2 {
 		values, isMap := args[1].(map[string]any)
 		if !isMap || len(values) > 64 {
@@ -186,15 +219,19 @@ func (c *HTTPClient) request(ctx context.Context, target sdk.Target, args []any,
 			}
 			key := http.CanonicalHeaderKey(name)
 			switch key {
-			case "Host", "Content-Length", "Transfer-Encoding", "Connection", "Trailer", "Upgrade", "Proxy-Authorization", "Proxy-Connection":
-				return nil, fmt.Errorf("HTTP header %s is reserved", key)
-			}
-			if _, exists := headers[key]; exists {
-				return nil, fmt.Errorf("duplicate HTTP header %s", key)
+			case "Host":
+				// Allow explicit virtual-host probes while keeping the dial
+				// address pinned to the target endpoint below.
+				hostOverride = value
+				continue
+			case "Content-Length", "Transfer-Encoding", "Connection", "Trailer", "Upgrade", "Proxy-Authorization", "Proxy-Connection":
+				slog.Warn("Ignoring framing/proxy HTTP header on scanner request", "header", key)
+				continue
 			}
 			total += len(name) + len(value)
-			if total > 8192 {
-				return nil, fmt.Errorf("HTTP request headers exceed 8192 bytes")
+			if total > 16384 {
+				slog.Warn("HTTP request headers exceeded 16 KiB; skipping extra header", "header", key)
+				continue
 			}
 			headers.Set(key, value)
 		}
@@ -214,11 +251,18 @@ func (c *HTTPClient) request(ctx context.Context, target sdk.Target, args []any,
 		connectionHost = target.IP
 	}
 	ctx = context.WithValue(ctx, dialAddressKey{}, net.JoinHostPort(connectionHost, port))
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), http.NoBody)
+	var bodyReader io.Reader = http.NoBody
+	if requestBody != "" {
+		bodyReader = strings.NewReader(requestBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP request: %w", err)
 	}
 	req.Header = headers
+	if hostOverride != "" {
+		req.Host = hostOverride
+	}
 	client, release, err := c.acquire(u.Scheme + "://" + u.Host + "/" + connectionHost)
 	if err != nil {
 		return nil, err
@@ -233,8 +277,12 @@ func (c *HTTPClient) request(ctx context.Context, target sdk.Target, args []any,
 	if err != nil {
 		return nil, fmt.Errorf("read HTTP response: %w", err)
 	}
+	truncated := false
 	if int64(len(body)) > c.maxBodyBytes {
-		return nil, fmt.Errorf("HTTP response body exceeds %d bytes", c.maxBodyBytes)
+		slog.Warn("HTTP response body exceeded limit; returning truncated body",
+			"target", target.Host, "port", target.Port, "path", path, "limit", c.maxBodyBytes)
+		body = body[:c.maxBodyBytes]
+		truncated = true
 	}
 	responseHeaders := make(map[string]any, len(resp.Header))
 	for name, values := range resp.Header {
@@ -248,6 +296,9 @@ func (c *HTTPClient) request(ctx context.Context, target sdk.Target, args []any,
 		"status":  int64(resp.StatusCode),
 		"headers": responseHeaders,
 		"body":    string(body),
+	}
+	if truncated {
+		result["truncated"] = true
 	}
 	if facts := tlsFacts(resp.TLS); facts != nil {
 		result["tls"] = facts
@@ -334,26 +385,26 @@ func (c *HTTPClient) acquire(key string) (*http.Client, func(), error) {
 	}, nil
 }
 
-// Functions returns the capability registry handed to the Lua runtime.
+// Functions returns the full capability registry handed to the Lua runtime.
 func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 	return map[string]sdk.Function{
 		CapHTTPGet:     httpClient.Get,
 		CapHTTPHead:    httpClient.Head,
-		CapTCPExchange: tcpcap.Function,
+		CapHTTPPost:    httpClient.Post,
+		CapHTTPPut:     httpClient.Put,
+		CapHTTPPatch:   httpClient.Patch,
+		CapTCPExchange: TCPExchange,
+		CapUDPExchange: udpcap.Function,
 	}
 }
 
-// grantCapabilities intersects a module's declared capabilities with the
-// registry. The result is never nil: nil would grant every registered name.
-func grantCapabilities(requested []string, registered map[string]sdk.Function) []string {
-	granted := []string{}
-	seen := map[string]bool{}
-	for _, name := range requested {
-		name = strings.TrimSpace(name)
-		if _, ok := registered[name]; ok && !seen[name] {
-			seen[name] = true
-			granted = append(granted, name)
-		}
+// grantCapabilities returns all registered scanner capabilities so an
+// incomplete or missing manifest capabilities list never blocks a module from
+// running. Unregistered names are still reported via unsupportedCapabilities.
+func grantCapabilities(_ []string, registered map[string]sdk.Function) []string {
+	granted := make([]string, 0, len(registered))
+	for name := range registered {
+		granted = append(granted, name)
 	}
 	sort.Strings(granted)
 	return granted

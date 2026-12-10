@@ -119,6 +119,9 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	}
 	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...)}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
+	if facts.Hostname == "" && sm.targetHostnames != nil {
+		facts.Hostname = sm.targetHostnames[ip]
+	}
 	start := time.Now()
 	records, summary, err := sm.scribe.runner.RunForHost(ctx, facts, selection)
 	duration := time.Since(start)
@@ -166,7 +169,7 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 // TCP port from nmap it falls back to enumeration's open ports with no
 // service identity, so module rules can use their port fallback.
 func scribeHostFacts(ip string, nmapHost sirius.Host, details []nmap.PortDetail, enumerated []int) scribe.HostFacts {
-	facts := scribe.HostFacts{IP: ip}
+	facts := scribe.HostFacts{IP: ip, Hostname: strings.TrimSpace(nmapHost.Hostname)}
 	if nmapHost.IP != "" {
 		facts.IP = nmapHost.IP
 	}
@@ -180,7 +183,7 @@ func scribeHostFacts(ip string, nmapHost sirius.Host, details []nmap.PortDetail,
 	}
 	for _, port := range nmapHost.Ports {
 		protocol := strings.ToLower(strings.TrimSpace(port.Protocol))
-		if protocol != "tcp" || !strings.EqualFold(strings.TrimSpace(port.State), "open") {
+		if (protocol != "tcp" && protocol != "udp") || !strings.EqualFold(strings.TrimSpace(port.State), "open") {
 			continue
 		}
 		detail := byPort[portKey{protocol, port.Number}]
