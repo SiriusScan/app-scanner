@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SiriusScan/app-scanner/internal/scribe"
 	"github.com/SiriusScan/app-scanner/modules/nmap"
@@ -95,7 +96,7 @@ func admit(t *testing.T, template Template, resolver scribeSelectionResolver) ad
 	}
 	template.ScanOptions.ScanTypes = []string{"vulnerability"}
 	plan, err := resolveScanPlanWithModules(context.Background(), ScanOptions{TemplateID: "profile"},
-		func(context.Context, string) (*Template, error) { return &template, nil }, resolver)
+		func(context.Context, string) (*Template, error) { return &template, nil }, resolver, nil)
 	if err != nil {
 		t.Fatalf("admission failed: %v", err)
 	}
@@ -189,7 +190,7 @@ func TestTemplateWithoutModulesNeverRunsEverything(t *testing.T) {
 	// No entries at all: a vulnerability template is refused at admission.
 	template := Template{ID: "empty", Type: CustomTemplate, ScanOptions: TemplateOptions{ScanTypes: []string{"vulnerability"}}}
 	if _, err := resolveScanPlanWithModules(context.Background(), ScanOptions{TemplateID: "empty"},
-		func(context.Context, string) (*Template, error) { return &template, nil }, runtime); err == nil {
+		func(context.Context, string) (*Template, error) { return &template, nil }, runtime, nil); err == nil {
 		t.Fatal("template with no modules was admitted")
 	}
 	// Only entries that all get dropped: service detection only, no Scribe.
@@ -326,4 +327,40 @@ func TestScribeCatalogCommitMatchesModuleChannel(t *testing.T) {
 	if _, ok := kv.data[scribe.ValKeyModulePrefix+"widget-default"]; !ok {
 		t.Fatal("module key not published")
 	}
+}
+
+func TestVulnerabilityTemplateIgnoresBlankEntries(t *testing.T) {
+	_, runtime := moduleTestRepo(t)
+	plan := admit(t, Template{EnabledScripts: []string{"http-title", " "}}, runtime)
+	if !slices.Equal(plan.scriptSelection, []string{"http-title"}) || len(plan.droppedNSE) != 0 {
+		t.Fatalf("admitted selection = %q, dropped = %q", plan.scriptSelection, plan.droppedNSE)
+	}
+	for _, scripts := range [][]string{nil, {" "}} {
+		if err := validateNamedNetworkPlan([]string{"vulnerability"}, scripts); err == nil {
+			t.Fatalf("empty vulnerability selection accepted: %q", scripts)
+		}
+	}
+}
+
+func TestAdmissionTemplateLookupDoesNotHoldModuleGate(t *testing.T) {
+	ctx := context.Background()
+	gate := newModuleGate()
+	started, unblock := make(chan struct{}), make(chan struct{})
+	defer close(unblock)
+	go func() {
+		_, _ = resolveScanPlanWithModules(ctx, ScanOptions{TemplateID: "fixture"}, func(context.Context, string) (*Template, error) {
+			close(started)
+			<-unblock
+			return nil, nil
+		}, nil, gate)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("template lookup did not start")
+	}
+	if !gate.lockForUpdate(ctx, 100*time.Millisecond) {
+		t.Fatal("slow template lookup held the gate")
+	}
+	gate.unlockUpdate()
 }

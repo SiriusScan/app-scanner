@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
+	"github.com/SiriusScan/go-api/sirius/store/templates"
 )
 
 // captureLogs routes slog to a buffer for the duration of the test.
@@ -313,5 +314,204 @@ func TestModuleCycleReportsFetchFailureAndKeepsTree(t *testing.T) {
 	}
 	if head := f.git(f.clone, "rev-parse", "HEAD"); head != first {
 		t.Fatalf("tree moved: %s", head)
+	}
+}
+
+type moduleCatalogStore struct {
+	*fakeKVStore
+	publishErr error
+}
+
+func (s *moduleCatalogStore) CompareAndSwapValues(_ context.Context, expected, updates map[string]*string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.publishErr != nil {
+		return false, s.publishErr
+	}
+	for key, want := range expected {
+		got, exists := s.data[key]
+		if (want == nil && exists) || (want != nil && (!exists || got != *want)) {
+			return false, nil
+		}
+	}
+	for key, value := range updates {
+		if value == nil {
+			delete(s.data, key)
+		} else {
+			s.data[key] = *value
+		}
+	}
+	return true, nil
+}
+
+type moduleTemplateInitializer struct {
+	err   error
+	calls int
+}
+
+func (t *moduleTemplateInitializer) InitializeSystemTemplates(context.Context) error {
+	t.calls++
+	return t.err
+}
+
+func TestPeriodicModuleCycleRetriesReconciliationWithOldestCommit(t *testing.T) {
+	ctx := context.Background()
+	f, sm, first := newUpstreamFixture(t)
+	legacyKey := templates.NseScriptKey("one")
+	kv := &moduleCatalogStore{fakeKVStore: &fakeKVStore{data: map[string]string{
+		legacyKey: "-- one v1\n",
+	}}}
+	sm.nseSync = nse.NewSyncManager(sm.nseSync.Repo(), kv)
+	mc := sm.moduleState()
+	templateFailure := errors.New("template store unavailable")
+	tmpl := &moduleTemplateInitializer{err: templateFailure}
+	mc.templates = tmpl
+	valkeyFailure := errors.New("catalog store unavailable")
+	kv.publishErr = valkeyFailure
+
+	for _, body := range []string{"-- one v2\n", "-- one v3\n"} {
+		head := f.commit(map[string]string{"scripts/one.nse": body})
+		err := mc.runCycle(ctx, cyclePeriod)
+		if !errors.Is(err, valkeyFailure) || mc.pendingPrevCommit != first || mc.nseSyncedCommit == head {
+			t.Fatalf("after %s: pending=%s synced=%s, error=%v", head, mc.pendingPrevCommit, mc.nseSyncedCommit, err)
+		}
+	}
+	kv.publishErr = nil
+	if err := mc.runCycle(ctx, cyclePeriod); !errors.Is(err, templateFailure) {
+		t.Fatalf("retry error = %v", err)
+	}
+	head := f.git(f.clone, "rev-parse", "HEAD")
+	record, err := kv.GetValue(ctx, legacyKey)
+	if err != nil || !strings.Contains(record.Message.Value, `"content":"-- one v3\n"`) || mc.pendingPrevCommit != "" || mc.nseSyncedCommit != head {
+		t.Fatalf("unchanged HEAD did not reconcile from oldest SHA: record=%q pending=%q synced=%q error=%v",
+			record.Message.Value, mc.pendingPrevCommit, mc.nseSyncedCommit, err)
+	}
+
+	tmpl.err = nil
+	if err := mc.runCycle(ctx, cyclePeriod); err != nil || tmpl.calls != 4 || !mc.templatesSynced {
+		t.Fatalf("templates not retried at unchanged HEAD: calls=%d synced=%v error=%v", tmpl.calls, mc.templatesSynced, err)
+	}
+	if err := mc.runCycle(ctx, cyclePeriod); err != nil || tmpl.calls != 4 {
+		t.Fatalf("reconciled HEAD reran setup: calls=%d error=%v", tmpl.calls, err)
+	}
+}
+
+func TestModuleGateAdmissionsYieldAfterActiveScansDrain(t *testing.T) {
+	g := newModuleGate()
+	scanDone := g.enterScan()
+	defer scanDone()
+	earlyAdmissionDone := g.enterAdmission()
+	defer earlyAdmissionDone()
+
+	acquired := make(chan bool, 1)
+	go func() { acquired <- g.lockForUpdate(context.Background(), 3*time.Second) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		pending := g.pending > 0
+		g.mu.Unlock()
+		if pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	scanDone()
+
+	entered := make(chan struct{})
+	go func() {
+		release := g.enterAdmission()
+		close(entered)
+		release()
+	}()
+	select {
+	case <-entered:
+		t.Fatal("new admission bypassed a writer with no active scans")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	earlyAdmissionDone()
+	if !<-acquired {
+		t.Fatal("writer did not acquire gate when admissions drained")
+	}
+	g.unlockUpdate()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("admission did not resume after rewrite")
+	}
+}
+
+type rollbackModuleRepo struct {
+	*scriptedRepo
+	owner      context.Context
+	activation chan struct{}
+	rollback   chan error
+	resume     chan struct{}
+}
+
+func (r *rollbackModuleRepo) ResetTo(ctx context.Context, commit string) error {
+	if commit == r.target {
+		close(r.activation)
+		<-r.owner.Done()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_ = r.scriptedRepo.ResetTo(ctx, commit)
+		return errors.New("fixture reset failed after writing HEAD")
+	}
+	r.rollback <- ctx.Err()
+	<-r.resume
+	return r.scriptedRepo.ResetTo(ctx, commit)
+}
+
+func TestShutdownWaitsForModuleRollback(t *testing.T) {
+	sm, old := moduleFixture(t)
+	sm.ctx, sm.cancel = context.WithCancel(context.Background())
+	t.Cleanup(sm.cancel)
+	sm.workerPool = NewWorkerPool(0, sm)
+	repo := &rollbackModuleRepo{
+		scriptedRepo: &scriptedRepo{head: old, target: strings.Repeat("b", 40), fetchGo: make(chan struct{})},
+		owner:        sm.ctx, activation: make(chan struct{}), rollback: make(chan error, 1), resume: make(chan struct{}),
+	}
+	mc := sm.moduleState()
+	mc.repo = repo
+	// Run the loop against a controlled fetch so shutdown happens once the
+	// update is inside the gate and has begun changing the tree.
+	mc.startWorker(func() { mc.loop(sm.ctx, 0) })
+	close(repo.fetchGo)
+	sm.TriggerModuleSync()
+	select {
+	case <-repo.activation:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reset did not start")
+	}
+
+	done := make(chan struct{})
+	go func() { sm.Shutdown(); close(done) }()
+	defer close(repo.resume)
+	select {
+	case err := <-repo.rollback:
+		if err != nil {
+			t.Fatalf("rollback context cancelled during shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown interrupted rollback")
+	}
+	select {
+	case <-done:
+		t.Fatal("shutdown returned before rollback")
+	case <-time.After(50 * time.Millisecond):
+	}
+	repo.resume <- struct{}{}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not join module loop")
+	}
+	if head, _ := repo.HeadCommit(context.Background()); head != old {
+		t.Fatalf("rollback left HEAD at %s, want %s", head, old)
 	}
 }

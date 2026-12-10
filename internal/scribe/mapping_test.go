@@ -3,6 +3,7 @@ package scribe
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
 )
@@ -128,5 +129,19 @@ func TestBoundedDataOmitsLargeValues(t *testing.T) {
 	got, ok := boundedData(large).(map[string]any)
 	if !ok || got["omitted"] != true {
 		t.Fatalf("large = %v", got)
+	}
+}
+
+func TestBoundedKeepsWholeUTF8Runes(t *testing.T) {
+	for _, count := range []int{maxEvidenceLen - 2, maxEvidenceLen - 1} {
+		prefix := strings.Repeat("a", count)
+		s := prefix + "é" + "𐐀"
+		want := prefix
+		if count+len("é") <= maxEvidenceLen {
+			want += "é"
+		}
+		if got := bounded(s); got != want || !utf8.ValidString(got) {
+			t.Fatalf("bounded length=%d, want %d and valid UTF-8", len(got), len(want))
+		}
 	}
 }

@@ -58,11 +58,12 @@ var errUpdateDeferred = errors.New("module update deferred: scans running")
 // so a continuous stream of hosts cannot starve it, but only for at most the
 // update's bounded wait.
 type moduleGate struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	active   int // per-host scans and admissions inside the gate
-	pending  int // updates waiting for active to drain
-	updating bool
+	mu               sync.Mutex
+	cond             *sync.Cond
+	activeScans      int
+	activeAdmissions int
+	pending          int
+	updating         bool
 }
 
 func newModuleGate() *moduleGate {
@@ -71,18 +72,22 @@ func newModuleGate() *moduleGate {
 	return g
 }
 
-func (g *moduleGate) enter(yieldToPending bool) func() {
+func (g *moduleGate) enter(admission bool) func() {
 	g.mu.Lock()
-	for g.updating || (yieldToPending && g.pending > 0) {
+	for g.updating || (g.pending > 0 && (!admission || g.activeScans == 0)) {
 		g.cond.Wait()
 	}
-	g.active++
+	active := &g.activeScans
+	if admission {
+		active = &g.activeAdmissions
+	}
+	*active++
 	g.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			g.mu.Lock()
-			g.active--
+			*active--
 			g.cond.Broadcast()
 			g.mu.Unlock()
 		})
@@ -91,12 +96,12 @@ func (g *moduleGate) enter(yieldToPending bool) func() {
 
 // enterScan blocks while an update rewrites the tree or waits to, and
 // returns the release function for the executing per-host scan.
-func (g *moduleGate) enterScan() func() { return g.enter(true) }
+func (g *moduleGate) enterScan() func() { return g.enter(false) }
 
 // enterAdmission is for short readers of the tree (plan resolution). It
-// waits only for a running rewrite, never for a pending one, so admission
-// cannot deadlock behind an update that is itself waiting for scans.
-func (g *moduleGate) enterAdmission() func() { return g.enter(false) }
+// bypasses pending updates while a scan is active so queue admission can
+// keep progressing. Once scans drain, new admissions yield to the update.
+func (g *moduleGate) enterAdmission() func() { return g.enter(true) }
 
 // waitIdle blocks while an update's critical section runs.
 func (g *moduleGate) waitIdle() {
@@ -125,11 +130,11 @@ func (g *moduleGate) lockForUpdate(ctx context.Context, maxWait time.Duration) b
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.pending++
-	for (g.active > 0 || g.updating) && ctx.Err() == nil && time.Now().Before(deadline) {
+	for (g.activeScans+g.activeAdmissions > 0 || g.updating) && ctx.Err() == nil && time.Now().Before(deadline) {
 		g.cond.Wait()
 	}
 	g.pending--
-	acquired := g.active == 0 && !g.updating && ctx.Err() == nil
+	acquired := g.activeScans+g.activeAdmissions == 0 && !g.updating && ctx.Err() == nil
 	if acquired {
 		g.updating = true
 	}
@@ -168,8 +173,11 @@ type moduleChannel struct {
 	gate      *moduleGate
 	busyWait  time.Duration
 
-	cycleMu sync.Mutex // one cycle at a time
-	trigger chan struct{}
+	cycleMu           sync.Mutex // protects reconciliation state and serializes cycles
+	nseSyncedCommit   string
+	pendingPrevCommit string
+	templatesSynced   bool
+	trigger           chan struct{}
 
 	hooksMu sync.Mutex
 	hooks   []func(context.Context)
@@ -177,16 +185,19 @@ type moduleChannel struct {
 	commitMu sync.RWMutex
 	commit   string
 
-	loopOnce sync.Once
+	startOnce sync.Once
+	startMu   sync.Mutex // serializes controller registration with shutdown
+	workers   sync.WaitGroup
 }
 
 func newModuleChannel(syncManager *nse.SyncManager, templates templateInitializer) *moduleChannel {
 	mc := &moduleChannel{
-		sync:      syncManager,
-		templates: templates,
-		gate:      newModuleGate(),
-		busyWait:  moduleBusyWait,
-		trigger:   make(chan struct{}, 1),
+		sync:            syncManager,
+		templates:       templates,
+		templatesSynced: templates == nil,
+		gate:            newModuleGate(),
+		busyWait:        moduleBusyWait,
+		trigger:         make(chan struct{}, 1),
 	}
 	if syncManager != nil {
 		mc.repo = syncManager.Repo()
@@ -218,14 +229,6 @@ func (sm *ScanManager) enterModuleGate() func() {
 		return func() {}
 	}
 	return sm.moduleState().gate.enterScan()
-}
-
-// enterModuleAdmission is held while admission reads the module tree.
-func (sm *ScanManager) enterModuleAdmission() func() {
-	if sm == nil {
-		return func() {}
-	}
-	return sm.moduleState().gate.enterAdmission()
 }
 
 // RegisterModuleSyncHook adds fn to the hooks run after every completed
@@ -274,8 +277,36 @@ func (sm *ScanManager) TriggerModuleSync() {
 // the installed revision; the fetched one is activated when it arrives.
 func (sm *ScanManager) startModuleChannel(ctx context.Context) {
 	mc := sm.moduleState()
-	mc.startup(ctx, moduleStartupWait)
-	mc.loopOnce.Do(func() { go mc.loop(ctx, nse.NSESyncInterval()) })
+	mc.startOnce.Do(func() {
+		mc.startMu.Lock()
+		if ctx.Err() != nil {
+			mc.startMu.Unlock()
+			return
+		}
+		mc.workers.Add(1)
+		mc.startMu.Unlock()
+		defer mc.workers.Done()
+
+		mc.startup(ctx, moduleStartupWait)
+		if ctx.Err() == nil {
+			mc.startWorker(func() { mc.loop(ctx, nse.NSESyncInterval()) })
+		}
+	})
+}
+
+func (mc *moduleChannel) startWorker(run func()) {
+	mc.workers.Add(1)
+	go func() {
+		defer mc.workers.Done()
+		run()
+	}()
+}
+
+func (mc *moduleChannel) waitForShutdown() {
+	// The caller has cancelled the context, so no new controller can register.
+	mc.startMu.Lock()
+	mc.startMu.Unlock()
+	mc.workers.Wait()
 }
 
 func (mc *moduleChannel) fetch(ctx context.Context) fetchOutcome {
@@ -293,7 +324,7 @@ func (mc *moduleChannel) startup(ctx context.Context, wait time.Duration) {
 	}
 	mc.cycleMu.Lock()
 	result := make(chan fetchOutcome, 1)
-	go func() { result <- mc.fetch(ctx) }()
+	mc.startWorker(func() { result <- mc.fetch(ctx) })
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
@@ -304,14 +335,14 @@ func (mc *moduleChannel) startup(ctx context.Context, wait time.Duration) {
 		slog.Warn("Module repository fetch still running; accepting scans on the installed revision",
 			"waited", wait.String())
 		_ = mc.apply(ctx, cycleStartup, fetchOutcome{err: errFetchPending})
-		go func() {
+		mc.startWorker(func() {
 			defer mc.cycleMu.Unlock()
 			select {
 			case outcome := <-result:
 				_ = mc.apply(ctx, cycleStartupLate, outcome)
 			case <-ctx.Done():
 			}
-		}()
+		})
 	case <-ctx.Done():
 		mc.cycleMu.Unlock()
 	}
@@ -379,7 +410,7 @@ func (mc *moduleChannel) apply(ctx context.Context, trigger cycleTrigger, outcom
 	}
 
 	// Nothing to activate and the installed revision is already synced.
-	if !moved && (trigger == cyclePeriod || trigger == cycleStartupLate) {
+	if !moved && oldCommit != "" && mc.nseSyncedCommit == oldCommit && mc.templatesSynced && (trigger == cyclePeriod || trigger == cycleStartupLate) {
 		mc.setCommit(oldCommit)
 		slog.Info("Module repository cycle complete", "trigger", string(trigger),
 			"commit", nse.ShortCommit(oldCommit), "changed", false,
@@ -397,43 +428,60 @@ func (mc *moduleChannel) apply(ctx context.Context, trigger cycleTrigger, outcom
 	func() {
 		defer mc.gate.unlockUpdate()
 		if moved {
-			if err := mc.repo.ResetTo(ctx, target); err != nil {
+			reset := func(commit string) error {
+				resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				return mc.repo.ResetTo(resetCtx, commit)
+			}
+			if err := reset(target); err != nil {
 				slog.Warn("Module repository reset failed; restoring the installed revision",
 					"installed_commit", oldCommit, "fetched_commit", target, "error", err)
 				cycleErr = err
 				if oldCommit != "" {
-					if restoreErr := mc.repo.ResetTo(ctx, oldCommit); restoreErr != nil {
+					if restoreErr := reset(oldCommit); restoreErr != nil {
 						slog.Error("Module repository restore failed", "commit", oldCommit, "error", restoreErr)
 						cycleErr = errors.Join(cycleErr, restoreErr)
 					}
 				}
+			} else {
+				newCommit = target
 			}
 		}
 		if head, err := mc.repo.HeadCommit(ctx); err == nil {
 			newCommit = head
 		}
 		if newCommit != oldCommit {
+			if mc.pendingPrevCommit == "" {
+				mc.pendingPrevCommit = oldCommit
+			}
 			// One audit line per activation, with full SHAs.
 			slog.Info("Module repository revision activated", "trigger", string(trigger),
 				"old_commit", oldCommit, "new_commit", newCommit)
 		}
 		base := filepath.Clean(mc.sync.Repo().BasePath)
 		opts := nse.SyncOptions{FreshRepos: map[string]bool{base: outcome.err == nil && target != "" && newCommit == target}}
-		if oldCommit != "" && newCommit != oldCommit {
-			opts.PreviousCommits = map[string]string{base: oldCommit}
+		if mc.pendingPrevCommit != "" {
+			opts.PreviousCommits = map[string]string{base: mc.pendingPrevCommit}
 		}
 		report, err := mc.sync.SyncWithOptions(ctx, opts)
 		if err != nil {
 			slog.Warn("Failed to sync NSE scripts", "error", err)
+			mc.nseSyncedCommit = ""
 			cycleErr = errors.Join(cycleErr, err)
+		} else {
+			mc.nseSyncedCommit = newCommit
+			mc.pendingPrevCommit = ""
 		}
 		if report.Kept > 0 || report.Retained > 0 {
 			slog.Info("NSE catalog kept user-modified scripts",
 				"kept_over_repository", report.Kept, "kept_removed_upstream", report.Retained, "scripts", report.KeptNotes)
 		}
 		if mc.templates != nil {
-			if templateErr := mc.templates.InitializeSystemTemplates(ctx); templateErr != nil {
+			templateErr := mc.templates.InitializeSystemTemplates(ctx)
+			mc.templatesSynced = templateErr == nil
+			if templateErr != nil {
 				slog.Warn("Failed to initialize system templates", "error", templateErr)
+				cycleErr = errors.Join(cycleErr, templateErr)
 			}
 		}
 		mc.setCommit(newCommit)

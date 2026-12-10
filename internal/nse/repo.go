@@ -1,7 +1,6 @@
 package nse
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/SiriusScan/app-scanner/internal/scribe"
 )
 
 // GitOperations defines the interface for Git operations
@@ -179,7 +180,7 @@ const allowedGitProtocols = "https:ssh:file"
 const gitCommandTimeout = 30 * time.Second
 
 var (
-	fullCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	fullCommitPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	refNamePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$`)
 	scpHostPattern    = regexp.MustCompile(`^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$`)
 )
@@ -325,7 +326,11 @@ func (rm *RepoManager) HeadCommit(ctx context.Context) (string, error) {
 	if !rm.isGitRepo() {
 		return "", fmt.Errorf("%s is not a git repository", rm.BasePath)
 	}
-	return rm.git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	commit, err := rm.git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return commit, nil
 }
 
 // FileAtCommit returns a tracked file's content at commit (git show).
@@ -400,6 +405,9 @@ func (rm *RepoManager) fetchSource() (source, ref string, err error) {
 	if refErr := ValidateRepoRef(ref); refErr != nil {
 		return "", "", refErr
 	}
+	if IsFullCommitSHA(ref) {
+		ref = strings.ToLower(ref)
+	}
 	// NSE_REPO_URL is authoritative; fall back to the clone's origin remote
 	// (its URL is still subject to GIT_ALLOW_PROTOCOL).
 	source = strings.TrimSpace(rm.RepoURL)
@@ -415,7 +423,7 @@ func (rm *RepoManager) fetchSource() (source, ref string, err error) {
 // Fetch downloads the configured ref from the configured URL without touching
 // the working tree and returns the fetched commit. It is bounded by
 // FetchTimeout and never prompts for credentials. A full commit SHA ref is a
-// pin: it is returned as-is when the object is already present and fetched by
+// pin: the normalized SHA is returned when the object is already present and fetched by
 // id otherwise, so a pinned install never moves.
 func (rm *RepoManager) Fetch(ctx context.Context) (string, error) {
 	if !rm.AutoUpdate {
@@ -469,12 +477,12 @@ func (rm *RepoManager) ResetTo(ctx context.Context, commit string) error {
 	return err
 }
 
-// maxValidatedManifestBytes bounds the manifests read during validation.
+// maxValidatedManifestBytes bounds the NSE manifest read during validation.
 const maxValidatedManifestBytes = 16 << 20
 
 // ValidateRevision checks a fetched commit before it is activated: the root
 // manifest.json must parse with a scripts object, and scribe/manifest.json,
-// when the commit has one, must parse as a JSON object. It reads the commit
+// when present, must use the supported catalog format. It reads the commit
 // from the object store (git show), never the working tree.
 func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) error {
 	data, err := rm.FileAtCommit(ctx, commit, ManifestFile)
@@ -491,7 +499,7 @@ func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) erro
 	if manifest.Scripts == nil {
 		return fmt.Errorf("%s at %s has no scripts object", ManifestFile, ShortCommit(commit))
 	}
-	const scribeManifest = "scribe/manifest.json"
+	const scribeManifest = scribe.ModuleDir + "/" + scribe.ManifestFile
 	exists, err := rm.PathAtCommit(ctx, commit, scribeManifest)
 	if err != nil {
 		return fmt.Errorf("list %s at %s: %w", scribeManifest, ShortCommit(commit), err)
@@ -503,18 +511,8 @@ func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) erro
 	if err != nil {
 		return fmt.Errorf("read %s at %s: %w", scribeManifest, ShortCommit(commit), err)
 	}
-	if len(data) > maxValidatedManifestBytes {
-		return fmt.Errorf("%s at %s is too large", scribeManifest, ShortCommit(commit))
-	}
-	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		return fmt.Errorf("parse %s at %s: expected JSON object", scribeManifest, ShortCommit(commit))
-	}
-	var scribe struct {
-		SchemaVersion int                        `json:"schema_version"`
-		Modules       map[string]json.RawMessage `json:"modules"`
-	}
-	if unmarshalErr := json.Unmarshal(data, &scribe); unmarshalErr != nil {
-		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), unmarshalErr)
+	if err := scribe.ValidateManifestBytes(data); err != nil {
+		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), err)
 	}
 	return nil
 }
@@ -538,9 +536,14 @@ func (rm *RepoManager) Update(ctx context.Context) (UpdateResult, error) {
 	if validateErr := rm.ValidateRevision(ctx, target); validateErr != nil {
 		return result, validateErr
 	}
-	if resetErr := rm.ResetTo(ctx, target); resetErr != nil {
+	reset := func(commit string) error {
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		return rm.ResetTo(resetCtx, commit)
+	}
+	if resetErr := reset(target); resetErr != nil {
 		if result.OldCommit != "" {
-			_ = rm.ResetTo(ctx, result.OldCommit)
+			resetErr = errors.Join(resetErr, reset(result.OldCommit))
 		}
 		return result, resetErr
 	}

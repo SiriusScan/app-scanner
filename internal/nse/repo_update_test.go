@@ -252,6 +252,17 @@ func TestRepoUpdateReplacesUneditedButKeepsUserEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Sync twice on the same revision: the second sync reads a tree
+	// where the first sync already materialized the override.
+	for i := 0; i < 2; i++ {
+		if err := sm.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if record := storedBody(t, kv, "edited"); record.RepoSHA256 != bodyDigest("-- edited v1\n") {
+		t.Fatalf("override became the repository baseline: %+v", record)
+	}
+
 	report := syncAfterUpdate(t, f, sm)
 	if report.Updated != 1 || report.Added != 1 || report.Kept != 1 {
 		t.Fatalf("report %+v", report)
@@ -267,6 +278,18 @@ func TestRepoUpdateReplacesUneditedButKeepsUserEdits(t *testing.T) {
 	}
 	if record := storedBody(t, kv, "alpha"); record.RepoSHA256 != bodyDigest("-- alpha v2\n") || record.RepoCommit != f.newCommit {
 		t.Fatalf("updated body not restamped: %+v", record)
+	}
+
+	writeFixtureFiles(t, f.upstream, map[string]string{"alpha": "-- alpha v2\n", "beta": "-- beta v2\n"})
+	if err := os.Remove(filepath.Join(f.upstream, "scripts", "edited.nse")); err != nil {
+		t.Fatal(err)
+	}
+	runGitT(t, f.upstream, "add", "-A")
+	runGitT(t, f.upstream, "commit", "-qm", "remove edited script")
+	report = syncAfterUpdate(t, f, sm)
+	disk, err := os.ReadFile(filepath.Join(f.clone, "scripts", "edited.nse"))
+	if report.Retained != 1 || storedBody(t, kv, "edited").Content != "-- my edit\n" || err != nil || string(disk) != "-- my edit\n" {
+		t.Fatalf("override lost after upstream removal: %+v body=%q err=%v", report, disk, err)
 	}
 }
 
@@ -332,5 +355,27 @@ func TestRepoUpdateNeverTouchesCustomOwnedEntries(t *testing.T) {
 	syncAfterUpdate(t, f, sm)
 	if got := storedBody(t, kv, "alpha").Content; got != "-- alpha v1\n" {
 		t.Fatalf("custom-owned body replaced: %q", got)
+	}
+}
+
+func TestOfflineRepoDoesNotPruneNewerCatalogEntries(t *testing.T) {
+	ctx := context.Background()
+	f, sm, kv := gitSyncFixture(t)
+	syncAfterUpdate(t, f, sm)
+	key := templates.NseScriptKey("beta")
+	for _, storedCommit := range []string{f.newCommit, strings.Repeat("ab", 20)} {
+		record := storedBody(t, kv, "beta")
+		record.RepoCommit = storedCommit
+		want := mustJSON(t, record)
+		kv.SetValue(ctx, key, want)
+		runGitT(t, f.clone, "reset", "-q", "--hard", f.oldCommit)
+		report, err := sm.SyncWithOptions(ctx, SyncOptions{})
+		if err != nil || report.Removed != 0 || report.Retained != 0 {
+			t.Fatalf("offline report = %+v, %v", report, err)
+		}
+		_, entries, _ := decodeCatalog(t, kv)
+		if entries["beta"] == nil || kv.snapshot()[key] != want {
+			t.Fatal("older working tree pruned a newer script")
+		}
 	}
 }

@@ -327,7 +327,11 @@ func firstCVE(module Module) string {
 func bounded(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > maxEvidenceLen {
-		return s[:maxEvidenceLen]
+		end := maxEvidenceLen
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end]
 	}
 	return s
 }

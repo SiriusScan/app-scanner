@@ -284,7 +284,7 @@ func (sm *ScanManager) submitHostWithSource(host sirius.Host, toolName string, r
 	outcome := inventoryReportLocalError
 	defer func() {
 		reports[outcome]++
-		if sm.subjectID != "" && resultErr != nil {
+		if sm.subjectID != "" && resultErr != nil && toolName != scribe.SourceName {
 			sm.updateScanStatusWithInventory("failed", *reports)
 		}
 	}()
@@ -426,11 +426,7 @@ func (sm *ScanManager) handleScanMessage(scanMsg ScanMessage, lookup templateLoo
 		"scan_types":    scanMsg.Options.ScanTypes,
 	})
 
-	// Plan resolution reads the module tree (script files, defaults.json,
-	// the Scribe catalog); it never overlaps a module-tree rewrite.
-	release := sm.enterModuleAdmission()
-	plan, err := resolveScanPlanWithModules(sm.ctx, scanMsg.Options, lookup, sm.scribeResolver())
-	release()
+	plan, err := resolveScanPlanWithModules(sm.ctx, scanMsg.Options, lookup, sm.scribeResolver(), sm.moduleState().gate)
 	if err != nil {
 		if !sm.cancelAdmissionIfNeeded(err) {
 			sm.logger.LogScanError(scanMsg.ID, "template_resolution", "template_admission_failed", "Failed to admit scan plan", err)
@@ -1049,6 +1045,7 @@ func (sm *ScanManager) IsCancelling() bool {
 // Add a cleanup method to properly shut down the worker pool
 func (sm *ScanManager) Shutdown() {
 	sm.cancel()
+	sm.moduleState().waitForShutdown()
 	sm.workerPool.Stop()
 }
 

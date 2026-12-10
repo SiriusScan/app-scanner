@@ -75,17 +75,12 @@ func (sm *ScanManager) scribeResolver() scribeSelectionResolver {
 }
 
 // resolveScribeSelection resolves a template's Scribe selection against the
-// loaded catalog: explicit ids in template order, then (with
+// snapshot loaded by the module channel: explicit ids in template order, then (with
 // includeDefaults) every enabled_by_default module, deduplicated. Explicit
 // ids the catalog does not hold are dropped with one warning each.
-func (rt *scribeRuntime) resolveScribeSelection(ctx context.Context, explicit []string, includeDefaults bool) (selected, dropped []string) {
+func (rt *scribeRuntime) resolveScribeSelection(explicit []string, includeDefaults bool) (selected, dropped []string) {
 	if len(explicit) == 0 && !includeDefaults {
 		return nil, nil
-	}
-	// Cheap when nothing changed (fingerprint check); picks up a tree that
-	// changed outside the module channel.
-	if err := rt.catalog.Refresh(ctx); err != nil {
-		slog.Warn("Scribe catalog refresh failed; resolving against the loaded catalog", "error", err)
 	}
 	selected, dropped = rt.catalog.ResolveSelection(explicit, includeDefaults)
 	for _, id := range dropped {

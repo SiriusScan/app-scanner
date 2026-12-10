@@ -18,7 +18,7 @@ const (
       A vulnerable version of the fixture service was found.
 `
 	vulnsStateLikely = `
-  LIKELY VULNERABLE:
+  VULNERABLE:
   Fixture information disclosure
     State: LIKELY VULNERABLE
     IDs:  CVE:CVE-2099-0002
@@ -30,6 +30,13 @@ const (
     IDs:  CVE:CVE-2099-0001
     Description:
       Hosts running a vulnerable version of the fixture service are affected.
+`
+	vulnsStateUnknown = `
+  VULNERABLE:
+  Fixture version check
+    State: UNKNOWN (unable to test)
+    IDs:  CVE:CVE-2099-0005
+    Description: Reports may mention a vulnerable version.
 `
 	vulnsStateExploitable = `
   VULNERABLE:
@@ -45,6 +52,7 @@ func TestClassifyVerdict(t *testing.T) {
 		output string
 		want   scriptVerdict
 	}{
+		{"vulns State UNKNOWN", vulnsStateUnknown, verdictNone},
 		{"vulns State VULNERABLE", vulnsStateVulnerable, verdictVulnerable},
 		{"vulns State LIKELY VULNERABLE", vulnsStateLikely, verdictLikely},
 		{"vulns State NOT VULNERABLE with prose", vulnsStateNotVulnerable, verdictNotVulnerable},
@@ -74,6 +82,8 @@ func TestExtractVulnerabilitiesHonoursVerdict(t *testing.T) {
 		wantCount     int
 		wantConfirmed bool
 	}{
+		{"generic unknown records nothing", "fixture-check", vulnsStateUnknown, 0, false},
+		{"smb unknown records nothing", "smb-vuln-fixture", vulnsStateUnknown, 0, false},
 		{"generic confirmed", "fixture-check", vulnsStateVulnerable, 1, true},
 		{"generic exploitable", "fixture-check", vulnsStateExploitable, 1, true},
 		{"generic likely is potential", "fixture-check", vulnsStateLikely, 1, false},
@@ -119,12 +129,31 @@ func TestScriptArgs(t *testing.T) {
 }
 
 func TestNmapScriptRulesKeepOnlySingleScriptNames(t *testing.T) {
+	nmapFixtureScripts(t, "fixture-a", "fixture-b", "fixture+c", "fixture..v2", "safe")
 	got := nmapScriptRules([]string{
 		"fixture-a", "scribe:module-one", " ", "SCRIBE:module-two", "fixture-b.nse", "sirius:defaults",
 		"a,b", "default and safe", "(vuln or auth)", "--script-args=x", "-oN", "../x", "dir/x", "x y",
-		strings.Repeat("a", 129), "fixture+c",
+		strings.Repeat("a", 129), "fixture+c", "fixture..v2", "safe", "fixture-a.nse.nse", "fixture-absent",
 	})
-	if !slices.Equal(got, []string{"fixture-a", "fixture-b", "fixture+c"}) {
+	if !slices.Equal(got, []string{"fixture-a.nse", "fixture-b.nse", "fixture+c.nse", "fixture..v2.nse", "safe.nse"}) {
 		t.Fatalf("nmapScriptRules = %q", got)
+	}
+}
+
+func TestVulnsReportKeepsVerdictsWithinEachEntry(t *testing.T) {
+	negative := strings.ReplaceAll(vulnsStateNotVulnerable, "2099-0001", "2099-0006")
+	// Multiple entries can share one section heading in a vulns.lua report.
+	unknown := strings.Replace(vulnsStateUnknown, "  VULNERABLE:\n", "", 1)
+	likely := strings.Replace(vulnsStateLikely, "  VULNERABLE:\n", "", 1)
+	// Include a CVE in the next entry's title to check the split boundary.
+	unknown = strings.Replace(unknown, "Fixture version check", "Fixture version check (CVE-2099-0007)", 1)
+	for _, id := range []string{"fixture-check", "smb-vuln-fixture"} {
+		t.Run(id, func(t *testing.T) {
+			findings := extractVulnerabilities(ScriptResult{ID: id, Output: vulnsStateVulnerable + likely + unknown + negative})
+			if len(findings) != 2 || findings[0].CVEID != "CVE-2099-0001" || findings[0].Confidence != 0.9 ||
+				findings[1].CVEID != "CVE-2099-0002" || findings[1].Confidence != 0.65 {
+				t.Fatalf("findings = %+v", findings)
+			}
+		})
 	}
 }

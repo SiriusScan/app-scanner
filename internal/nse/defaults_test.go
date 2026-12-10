@@ -223,3 +223,53 @@ func TestResolveScriptEntryRejectsSymlink(t *testing.T) {
 		t.Fatalf("symlinked script accepted: %v", err)
 	}
 }
+
+func TestDefaultScriptSuffixAndInteriorDots(t *testing.T) {
+	base := fixtureRepo(t, "fixture", "fixture.nse", "fixture..v2")
+	writeDefaults(t, base, `{"schema_version":1,"nse":{"default_scripts":["fixture.nse.nse","fixture..v2.nse"]}}`)
+	if got := LoadDefaultNSEScripts(base); !slices.Equal(got, []string{"fixture..v2"}) {
+		t.Fatalf("defaults = %q", got)
+	}
+	if _, err := ResolveScriptEntry(base, "scripts/fixture.nse.nse"); !errors.Is(err, ErrInvalidScriptName) {
+		t.Fatalf("double suffix accepted: %v", err)
+	}
+	if name, err := ResolveScriptEntry(base, "scripts/fixture..v2.nse"); name != "fixture..v2" || err != nil {
+		t.Fatalf("interior dots rejected: %q, %v", name, err)
+	}
+}
+
+func TestDefaultsWarningsCapAndResetPerRepository(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	first, second := t.TempDir(), t.TempDir()
+	writeHead := func(base, commit string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(base, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(base, ".git", "HEAD"), []byte(strings.Repeat(commit, 40)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeHead(first, "a")
+	writeHead(second, "a")
+	warnDefaultsOnce(first, "first warning")
+	warnDefaultsOnce(second, "second warning")
+	for i := 0; i < maxDefaultsWarnings+5; i++ {
+		warnDefaultsOnce(first, "overflow fixture", "index", i)
+	}
+	warnDefaultsOnce(first, "first warning")
+	warnDefaultsOnce(second, "second warning")
+	if got := strings.Count(logs.String(), "\n"); got != maxDefaultsWarnings+1 {
+		t.Fatalf("logged %d warnings, want %d", got, maxDefaultsWarnings+1)
+	}
+	writeHead(first, "b")
+	warnDefaultsOnce(first, "first warning")
+	warnDefaultsOnce(second, "second warning")
+	if strings.Count(logs.String(), "first warning") != 2 || strings.Count(logs.String(), "second warning") != 1 {
+		t.Fatal("changing one repository should reset only its warning cache")
+	}
+}

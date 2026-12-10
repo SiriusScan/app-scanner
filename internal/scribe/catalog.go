@@ -129,6 +129,29 @@ type manifestFile struct {
 	Modules       map[string]json.RawMessage `json:"modules"`
 }
 
+// ValidateManifestBytes checks the manifest format supported by the catalog.
+func ValidateManifestBytes(data []byte) error {
+	_, err := parseManifest(data)
+	return err
+}
+
+func parseManifest(data []byte) (manifestFile, error) {
+	var manifest manifestFile
+	if len(data) > maxManifestBytes {
+		return manifest, fmt.Errorf("manifest exceeds %d bytes", maxManifestBytes)
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		return manifest, errors.New("expected a JSON object")
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return manifest, err
+	}
+	if manifest.SchemaVersion != ManifestSchemaVersion {
+		return manifest, fmt.Errorf("unsupported manifest schema version %d", manifest.SchemaVersion)
+	}
+	return manifest, nil
+}
+
 type catalogSnapshot struct {
 	name, version, commit string
 	modules               map[string]*Module
@@ -363,13 +386,9 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 		slog.Warn("Scribe manifest unreadable; no modules loaded", "error", err)
 		return snap, nil
 	}
-	var manifest manifestFile
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		slog.Warn("Scribe manifest is not valid JSON; no modules loaded", "error", err)
-		return snap, nil
-	}
-	if manifest.SchemaVersion != ManifestSchemaVersion {
-		slog.Warn("Unsupported Scribe manifest schema; no modules loaded", "schema_version", manifest.SchemaVersion)
+	manifest, err := parseManifest(data)
+	if err != nil {
+		slog.Warn("Invalid Scribe manifest; no modules loaded", "error", err)
 		return snap, nil
 	}
 	snap.name, snap.version = manifest.Name, manifest.Version

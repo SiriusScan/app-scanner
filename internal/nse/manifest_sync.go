@@ -28,6 +28,11 @@ type catalogSource struct {
 	Repository string `json:"repository,omitempty"`
 }
 
+type catalogRevision struct {
+	manager *RepoManager
+	commit  string
+}
+
 type catalogScript struct {
 	repository string
 	basePath   string
@@ -179,7 +184,7 @@ func entrySource(raw json.RawMessage) (catalogSource, error) {
 // manifest entries that are invalid (bad ID, unsafe path, symlink, missing
 // file, duplicate ID) are skipped and reported; the rest of the catalog still
 // syncs. Colliding IDs are all skipped: picking one would be arbitrary.
-func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *RepositoryList) (scripts map[string]catalogScript, first *Manifest, skipped map[string]bool, notes []skippedEntry, err error) {
+func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *RepositoryList, revisions map[string]catalogRevision) (scripts map[string]catalogScript, first *Manifest, skipped map[string]bool, notes []skippedEntry, err error) {
 	scripts = make(map[string]catalogScript)
 	skipped = make(map[string]bool)
 	conflicted := make(map[string]bool)
@@ -209,6 +214,7 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 			first = manifest
 		}
 		commit, _ := manager.HeadCommit(ctx)
+		revisions[repo.Name] = catalogRevision{manager: manager, commit: commit}
 		ids := make([]string, 0, len(manifest.Scripts))
 		for id := range manifest.Scripts {
 			ids = append(ids, id)
@@ -253,7 +259,13 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 				skip(fmt.Sprintf("script file %q is missing or not a regular file", script.Path))
 				continue
 			}
-			data, readErr := os.ReadFile(path)
+			var data []byte
+			var readErr error
+			if commit != "" {
+				data, readErr = manager.FileAtCommit(ctx, commit, script.Path)
+			} else {
+				data, readErr = os.ReadFile(path)
+			}
 			if readErr != nil || strings.TrimSpace(string(data)) == "" {
 				skip(fmt.Sprintf("script file %q is unreadable or empty", script.Path))
 				continue
@@ -332,7 +344,8 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 		if err := json.Unmarshal([]byte(*repoRaw), &repositories); err != nil || repositories.Repositories == nil {
 			return report, fmt.Errorf("invalid NSE repository list")
 		}
-		candidates, first, skipped, notes, err := sm.collectCatalog(ctx, &repositories)
+		revisions := make(map[string]catalogRevision, len(repositories.Repositories))
+		candidates, first, skipped, notes, err := sm.collectCatalog(ctx, &repositories, revisions)
 		if err != nil {
 			return report, err
 		}
@@ -368,9 +381,12 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 				}
 				// Removed upstream: drop the entry and its unedited body; keep
 				// (and report) a body the user modified.
-				removal, err := sm.removedUpstream(ctx, id, rawID, entries[rawID], source, opts, expected)
+				removal, err := sm.removedUpstream(ctx, id, rawID, entries[rawID], source, revisions[source.Repository], opts, expected)
 				if err != nil {
 					return report, fmt.Errorf("script %q: %w", id, err)
+				}
+				if removal.skip {
+					continue
 				}
 				if removal.keep {
 					report.Retained++
@@ -543,6 +559,7 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 // upstreamRemoval is the disposition of a repository-owned catalog entry
 // whose script no longer exists upstream.
 type upstreamRemoval struct {
+	skip       bool   // the installed revision may predate this entry
 	keep       bool   // the stored body was modified by the user
 	contentKey string // key holding the stored body ("" when none)
 	body       string // stored body, for keeping a kept script runnable
@@ -554,7 +571,7 @@ type upstreamRemoval struct {
 // unedited when it still hashes to the envelope's repoSha256, or, for legacy
 // envelopes without a hash, when it equals the file at the commit checked out
 // before this update. A body that cannot be classified is kept.
-func (sm *SyncManager) removedUpstream(ctx context.Context, id, rawID string, entry json.RawMessage, source catalogSource, opts SyncOptions, expected map[string]*string) (upstreamRemoval, error) {
+func (sm *SyncManager) removedUpstream(ctx context.Context, id, rawID string, entry json.RawMessage, source catalogSource, revision catalogRevision, opts SyncOptions, expected map[string]*string) (upstreamRemoval, error) {
 	var removal upstreamRemoval
 	content, contentKey, err := sm.readCandidateContent(ctx, id, []string{rawID}, expected)
 	if err != nil {
@@ -564,22 +581,27 @@ func (sm *SyncManager) removedUpstream(ctx context.Context, id, rawID string, en
 		return removal, nil
 	}
 	removal.contentKey = contentKey
+	var meta struct {
+		RepoSHA256 string `json:"repoSha256"`
+		RepoCommit string `json:"repoCommit"`
+	}
+	if strings.HasPrefix(strings.TrimSpace(*content), "{") {
+		_ = json.Unmarshal([]byte(*content), &meta)
+	}
+	repoPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", source.Repository))
+	if revision.manager != nil && repositoryMayBeOlder(ctx, revision.manager, meta.RepoCommit, revision.commit, opts.FreshRepos[repoPath]) {
+		removal.skip = true
+		return removal, nil
+	}
 	body, err := extractScriptContent(*content)
 	if err != nil {
 		removal.keep = true
 		return removal, nil
 	}
-	var meta struct {
-		RepoSHA256 string `json:"repoSha256"`
-	}
-	if strings.HasPrefix(strings.TrimSpace(*content), "{") {
-		_ = json.Unmarshal([]byte(*content), &meta)
-	}
 	var fields struct {
 		Path string `json:"path"`
 	}
 	_ = json.Unmarshal(entry, &fields)
-	repoPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", source.Repository))
 	unedited := false
 	switch {
 	case meta.RepoSHA256 != "":
@@ -663,12 +685,18 @@ func (sm *SyncManager) repositoryPrecedence(ctx context.Context, candidate catal
 	if !unedited {
 		return precedenceKeepStored
 	}
-	if meta.RepoCommit != "" && candidate.commit != "" && meta.RepoCommit != candidate.commit && !opts.FreshRepos[filepath.Clean(candidate.basePath)] {
-		if ok, err := candidate.manager.IsAncestor(ctx, meta.RepoCommit, candidate.commit); err != nil || !ok {
-			return precedenceKeepStored
-		}
+	if repositoryMayBeOlder(ctx, candidate.manager, meta.RepoCommit, candidate.commit, opts.FreshRepos[candidate.basePath]) {
+		return precedenceKeepStored
 	}
 	return precedenceTakeRepository
+}
+
+func repositoryMayBeOlder(ctx context.Context, manager *RepoManager, stored, installed string, fresh bool) bool {
+	if stored == "" || installed == "" || stored == installed || fresh {
+		return false
+	}
+	ok, err := manager.IsAncestor(ctx, stored, installed)
+	return err != nil || !ok
 }
 
 // repositoryEnvelope records the repository body hash (and, when replace is

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/SiriusScan/app-scanner/internal/nse"
 )
 
 // Use a local fake executable: these regressions must never probe the network.
@@ -16,7 +18,7 @@ func TestNmapArgumentsPathAndProfileFailure(t *testing.T) {
 			name = "script_failure_is_not_successful_fallback"
 		}
 		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
+			root := nmapFixtureScripts(t, "banner")
 			oldWD, err := os.Getwd()
 			if err != nil {
 				t.Fatal(err)
@@ -60,8 +62,70 @@ func TestNmapArgumentsPathAndProfileFailure(t *testing.T) {
 			if strings.Count(string(calls), "CALL\n") != 1 {
 				t.Fatalf("expected one execution of requested profile, got %s", calls)
 			}
-			if !strings.Contains(string(calls), "--script-args-file\n"+argsPath+"\n") {
+			if !strings.Contains(string(calls), "--script\nbanner.nse\n--script-args-file\n"+argsPath+"\n") {
 				t.Fatalf("expected absolute arguments path %q, got %s", argsPath, calls)
+			}
+		})
+	}
+}
+
+func nmapFixtureScripts(t *testing.T, scripts ...string) string {
+	t.Helper()
+	base := t.TempDir()
+	oldBase := nse.NSEBasePath
+	nse.NSEBasePath = base
+	t.Cleanup(func() { nse.NSEBasePath = oldBase })
+	dir := nse.ScriptsDir(base)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name+".nse"), []byte("-- fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return base
+}
+
+func TestExecutionRechecksScriptsAcrossSelections(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		scripts, protocols []string
+	}{
+		{"explicit", []string{"banner"}, nil},
+		{"wildcard", []string{"*"}, nil},
+		{"protocol", nil, []string{"fixture-protocol"}},
+		{"protocol_without_candidates", nil, []string{"unmatched"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := nmapFixtureScripts(t, "banner")
+			manifest := `{"scripts":{"banner":{"path":"scripts/banner.nse","protocol":"fixture-protocol"}}}`
+			if err := os.WriteFile(filepath.Join(base, "manifest.json"), []byte(manifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(base, "nmap"), []byte("#!/bin/sh\nprintf '%s\n' \"$@\"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", base+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cfg := ScanConfig{Target: "192.0.2.1", PortRange: "22", ScriptList: tc.scripts, Protocols: tc.protocols, Ctx: context.Background()}
+			if tc.name == "protocol_without_candidates" {
+				// A local fallback file exists, but it wasn't selected.
+				if err := os.WriteFile(filepath.Join(nse.ScriptsDir(base), "vulners.nse"), []byte("-- fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := nse.ResolveScriptEntry(base, "banner"); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := executeNmapWithConfig(cfg); err != nil || !strings.Contains(out, "--script\nbanner.nse\n") {
+					t.Fatalf("available script not selected: %q, %v", out, err)
+				}
+				if err := os.Remove(filepath.Join(nse.ScriptsDir(base), "banner.nse")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if out, err := executeNmapWithConfig(cfg); err != nil || !strings.Contains(out, "-sV\n") || strings.Contains(out, "--script") {
+				t.Fatalf("expected service detection only: %q, %v", out, err)
 			}
 		})
 	}

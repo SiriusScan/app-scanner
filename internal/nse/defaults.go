@@ -51,15 +51,15 @@ func NormalizeScriptEntry(entry string) (string, bool) {
 		if len(parts) < 2 || parts[len(parts)-2] != "scripts" {
 			return "", false
 		}
-		for _, part := range parts {
-			if !scriptNamePattern.MatchString(part) || strings.Contains(part, "..") {
+		for _, part := range parts[:len(parts)-1] {
+			if !scriptNamePattern.MatchString(part) {
 				return "", false
 			}
 		}
 		name = parts[len(parts)-1]
 	}
 	name = strings.TrimSuffix(name, ".nse")
-	if !scriptNamePattern.MatchString(name) || strings.Contains(name, "..") {
+	if !scriptNamePattern.MatchString(name) || strings.HasSuffix(name, ".nse") {
 		return "", false
 	}
 	return name, true
@@ -72,6 +72,10 @@ func ScriptFileExists(basePath, name string) bool {
 	if !ok {
 		return false
 	}
+	return bareScriptFileExists(basePath, bare)
+}
+
+func bareScriptFileExists(basePath, bare string) bool {
 	info, err := os.Lstat(filepath.Join(ScriptsDir(basePath), bare+".nse"))
 	return err == nil && info.Mode().IsRegular()
 }
@@ -79,24 +83,33 @@ func ScriptFileExists(basePath, name string) bool {
 // maxDefaultsWarnings bounds the remembered warning keys.
 const maxDefaultsWarnings = 256
 
+type defaultsWarningSet struct {
+	commit string
+	seen   map[string]struct{}
+}
+
 var defaultsWarnings = struct {
 	sync.Mutex
-	seen map[string]bool
-}{seen: map[string]bool{}}
+	byPath map[string]defaultsWarningSet
+}{byPath: map[string]defaultsWarningSet{}}
 
 // warnDefaultsOnce logs a defaults.json problem once per module repo commit
 // instead of on every scan admission.
 func warnDefaultsOnce(basePath, msg string, args ...any) {
-	key := fmt.Sprintf("%s\x00%s\x00%s\x00%v", basePath, gitref.Head(basePath), msg, args)
+	basePath = filepath.Clean(basePath)
+	commit := gitref.Head(basePath)
+	key := fmt.Sprintf("%s\x00%v", msg, args)
 	defaultsWarnings.Lock()
-	if defaultsWarnings.seen[key] {
+	warnings := defaultsWarnings.byPath[basePath]
+	if warnings.seen == nil || warnings.commit != commit {
+		warnings = defaultsWarningSet{commit: commit, seen: make(map[string]struct{})}
+		defaultsWarnings.byPath[basePath] = warnings
+	}
+	if _, logged := warnings.seen[key]; logged || len(warnings.seen) >= maxDefaultsWarnings {
 		defaultsWarnings.Unlock()
 		return
 	}
-	if len(defaultsWarnings.seen) >= maxDefaultsWarnings {
-		defaultsWarnings.seen = map[string]bool{}
-	}
-	defaultsWarnings.seen[key] = true
+	warnings.seen[key] = struct{}{}
 	defaultsWarnings.Unlock()
 	slog.Warn(msg, args...)
 }
@@ -141,7 +154,7 @@ func LoadDefaultNSEScripts(basePath string) []string {
 		if seen[bare] {
 			continue
 		}
-		if !ScriptFileExists(basePath, bare) {
+		if !bareScriptFileExists(basePath, bare) {
 			warnDefaultsOnce(basePath, "ignoring default NSE script with no script file", "path", path, "script", bare)
 			continue
 		}
@@ -166,7 +179,7 @@ func ResolveScriptEntry(basePath, entry string) (string, error) {
 	if !ok {
 		return "", ErrInvalidScriptName
 	}
-	if !ScriptFileExists(basePath, name) {
+	if !bareScriptFileExists(basePath, name) {
 		return "", fmt.Errorf("%w: %s", ErrUnknownScript, name)
 	}
 	return name, nil

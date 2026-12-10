@@ -2,6 +2,7 @@ package nse
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,5 +181,62 @@ func TestUpdateRejectsInvalidRevision(t *testing.T) {
 	head, _ := rm.HeadCommit(context.Background())
 	if head != f.oldCommit {
 		t.Fatalf("tree moved to %s", head)
+	}
+}
+
+func TestUppercaseCommitPinUsesLocalObject(t *testing.T) {
+	f := newGitFixture(t)
+	rm := f.manager(t)
+	rm.Ref = strings.ToUpper(f.newCommit)
+	rm.RepoURL = filepath.Join(t.TempDir(), "absent-remote")
+	got, err := rm.Fetch(context.Background())
+	if err != nil || got != f.newCommit {
+		t.Fatalf("fetch pin = %q, %v", got, err)
+	}
+}
+
+func TestUpdateRejectsUnsupportedScribeManifest(t *testing.T) {
+	for _, tc := range []struct{ name, content string }{
+		{"schema", `{"schema_version":2,"modules":{}}`},
+		{"name", `{"schema_version":1,"name":17,"modules":{}}`},
+		{"version", `{"schema_version":1,"version":17,"modules":{}}`},
+		{"modules", `{"schema_version":1,"modules":[]}`},
+		{"object", `null`},
+		{"size", `{"schema_version":1,"modules":{}}` + strings.Repeat(" ", 8<<20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGitFixture(t)
+			if err := os.WriteFile(filepath.Join(f.upstream, "scribe", "manifest.json"), []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitT(t, f.upstream, "add", "-A")
+			runGitT(t, f.upstream, "commit", "-qm", "invalid catalog")
+			rm := f.manager(t)
+			result, err := rm.Update(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "scribe/manifest.json") || result.Changed ||
+				runGitT(t, f.clone, "rev-parse", "HEAD") != f.oldCommit {
+				t.Fatalf("invalid Scribe manifest activated: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestRepoUpdateRollsBackAfterCancellation(t *testing.T) {
+	f := newGitFixture(t)
+	rm := f.manager(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resetFailure := errors.New("fixture reset failed after writing HEAD")
+	rm.runGit = func(gitCtx context.Context, dir string, args ...string) ([]byte, error) {
+		out, err := execGit(gitCtx, dir, args...)
+		if err == nil && args[0] == "reset" && args[3] == f.newCommit {
+			cancel()
+			return out, resetFailure
+		}
+		return out, err
+	}
+	result, err := rm.Update(ctx)
+	if !errors.Is(err, resetFailure) || result.Changed || runGitT(t, f.clone, "rev-parse", "HEAD") != f.oldCommit {
+		t.Fatalf("cancelled update did not restore checkout: %+v, %v", result, err)
 	}
 }

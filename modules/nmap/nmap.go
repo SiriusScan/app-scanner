@@ -83,57 +83,23 @@ func ParseScanOutput(ctx context.Context, output string) (sirius.Host, error) {
 }
 
 func executeNmapWithConfig(config ScanConfig) (string, error) {
-	var scriptFlag string
-	var protocols []string
-
-	// Use explicit script list if provided, otherwise use protocol-based selection
+	var candidates []string
 	switch {
 	case config.ServiceDetectionOnly:
 		slog.Debug("service detection only; no NSE scripts")
+	case len(config.ScriptList) == 1 && config.ScriptList[0] == "*":
+		candidates = nse.WildcardScripts(nse.NSEBasePath)
 	case len(config.ScriptList) > 0:
-		// Direct script list provided (from template)
-		if len(config.ScriptList) == 1 && config.ScriptList[0] == "*" {
-			// Special case: wildcard means all scripts
-			// Get script selector to build full script list
-			repoManager := nse.NewRepoManager(nse.NSEBasePath, nse.NSERepoURL)
-			manifest, err := repoManager.GetManifest()
-			if err != nil {
-				return "", fmt.Errorf("failed to get NSE manifest: %w", err)
-			}
-			scriptSelector := nse.NewScriptSelector(manifest)
-			var err2 error
-			scriptFlag, err2 = scriptSelector.BuildNmapScriptFlag("*")
-			if err2 != nil {
-				return "", fmt.Errorf("failed to build script flag: %w", err2)
-			}
-			protocols = []string{"*"}
-		} else {
-			// Use provided script list directly. Scribe modules run in their
-			// own runtime and must never reach nmap.
-			scriptFlag = strings.Join(nmapScriptRules(config.ScriptList), ",")
-			slog.Debug("using template script list", "script_count", len(config.ScriptList))
-			// Infer protocols from script list for port selection
-			protocols = inferProtocolsFromScripts(config.ScriptList)
-		}
+		candidates = config.ScriptList
 	default:
-		// Legacy protocol-based selection
 		repoManager := nse.NewRepoManager(nse.NSEBasePath, nse.NSERepoURL)
 		manifest, err := repoManager.GetManifest()
 		if err != nil {
 			return "", fmt.Errorf("failed to get NSE manifest: %w", err)
 		}
-
-		scriptSelector := nse.NewScriptSelector(manifest)
-
-		// Use protocols as-is - no protocol-specific logic
-		protocols = append([]string{}, config.Protocols...)
-
-		var err2 error
-		scriptFlag, err2 = scriptSelector.BuildNmapScriptFlag(protocols...)
-		if err2 != nil {
-			return "", fmt.Errorf("failed to build script flag: %w", err2)
-		}
+		candidates = nse.NewScriptSelector(manifest).ScriptCandidates(config.Protocols...)
 	}
+	scriptFlag := strings.Join(nmapScriptRules(candidates), ",")
 
 	// Potential script args file locations
 	argsFilePaths := []string{
@@ -233,27 +199,17 @@ func scriptArgs(scriptFlag, argsFilePath string) []string {
 	return args
 }
 
-// nmapScriptName is the only form an explicit --script entry may take: one
-// bare script name. Admission already verified each name against the
-// scripts directory; this is the last guard before nmap's argument list.
-var nmapScriptName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
-
-// nmapScriptRules keeps the bare script names of an explicit list. Blank,
-// scribe: and sirius: entries, categories expressed as lists or boolean
-// expressions, options and paths are dropped, so no entry can become more
-// than one nmap rule.
+// nmapScriptRules verifies each candidate against the current module tree.
+// The .nse suffix makes each name a filename in Nmap's rule parser.
 func nmapScriptRules(list []string) []string {
 	rules := make([]string, 0, len(list))
 	for _, entry := range list {
-		entry = strings.TrimSuffix(strings.TrimSpace(entry), ".nse")
-		if entry == "" {
+		name, err := nse.ResolveScriptEntry(nse.NSEBasePath, entry)
+		if err != nil {
+			slog.Warn("dropping NSE entry at execution", "entry", entry, "error", err)
 			continue
 		}
-		if !nmapScriptName.MatchString(entry) || strings.Contains(entry, "..") {
-			slog.Warn("dropping NSE entry that is not a single script name", "entry", entry)
-			continue
-		}
-		rules = append(rules, entry)
+		rules = append(rules, name+".nse")
 	}
 	return rules
 }
@@ -454,96 +410,56 @@ func parseScriptOutput(script nmap.Script) ScriptResult {
 
 // extractVulnerabilities processes script output to find vulnerabilities
 func extractVulnerabilities(result ScriptResult) []sirius.Vulnerability {
-	var vulns []sirius.Vulnerability
-
-	// Log the script result for debugging
-	slog.Debug("processing script result", "script_id", result.ID)
-
-	// Check if this is an SMB vulnerability script
-	if strings.HasPrefix(result.ID, "smb-vuln") {
-		// For SMB vulnerability scripts, specially handle the output
-		verdict := classifyVerdict(result.Output)
-		if verdict == verdictVulnerable || verdict == verdictLikely {
-			// A hedged verdict ("LIKELY VULNERABLE") is reported as potential.
-			prefix, score, confidence := "Confirmed", 7.5, 0.90
-			if verdict == verdictLikely {
-				prefix, score, confidence = "Potential", 5.0, 0.65
-			}
-			// Extract CVEs from the output
-			cves := extractCVEsFromText(result.Output)
-			if len(cves) > 0 {
-				for _, cve := range cves {
-					ev := evidenceFor(result.Output, cve)
-					vuln := sirius.Vulnerability{
-						VID:         cve,
-						Title:       cve,
-						Description: fmt.Sprintf("%s SMB vulnerability (%s) detected by nmap script %s", prefix, cve, result.ID),
-						CVEID:       cve,
-						CVSSScore:   score,
-						RiskScore:   score,
-						Severity:    severityForScore(score),
-						Confidence:  confidence,
-						Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
-					}
-					vulns = append(vulns, vuln)
-				}
-			} else {
-				// If no CVEs found but still vulnerable, create a generic entry
-				ev := boundedEvidence(result.Output)
-				vuln := sirius.Vulnerability{
-					VID:         fmt.Sprintf("%s-vulnerability", result.ID),
-					Title:       fmt.Sprintf("SMB Vulnerability: %s", result.ID),
-					Description: fmt.Sprintf("%s SMB vulnerability detected by nmap script %s", prefix, result.ID),
-					CVSSScore:   score,
-					RiskScore:   score,
-					Severity:    severityForScore(score),
-					Confidence:  confidence,
-					Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
-				}
-				vulns = append(vulns, vuln)
-			}
-		}
-	} else if result.ID == "vulners" {
-		// Process vulners script output
-		vulns = append(vulns, extractVulnersVulnerabilities(result)...)
-	} else {
-		// For all other scripts
-		// Look for CVE patterns in script output
-		cves := extractCVEsFromText(result.Output)
-		verdict := classifyVerdict(result.Output)
-		if verdict == verdictNotVulnerable {
-			// The script tested the CVE and reported the host not vulnerable.
-			cves = nil
-		}
-		if len(cves) > 0 {
-			confirmed := verdict == verdictVulnerable
-			score := 5.0
-			confidence := 0.65
-			prefix := "Potential vulnerability"
-			if confirmed {
-				score = 7.5
-				confidence = 0.90
-				prefix = "Confirmed vulnerability"
-			}
-			for _, cve := range cves {
-				ev := evidenceFor(result.Output, cve)
-				vuln := sirius.Vulnerability{
-					VID:         cve,
-					Title:       cve,
-					Description: fmt.Sprintf("%s (%s) detected by nmap script %s", prefix, cve, result.ID),
-					CVEID:       cve,
-					CVSSScore:   score,
-					RiskScore:   score,
-					Severity:    severityForScore(score),
-					Confidence:  confidence,
-					Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
-				}
-
-				vulns = append(vulns, vuln)
-			}
-		}
+	if result.ID == "vulners" {
+		return extractVulnersVulnerabilities(result)
 	}
 
+	smb := strings.HasPrefix(result.ID, "smb-vuln")
+	blocks, structured := verdictBlocks(result.Output)
+	var vulns []sirius.Vulnerability
+	for _, block := range blocks {
+		verdict := classifyVerdict(block)
+		if verdict == verdictNotVulnerable || (verdict == verdictNone && (structured || smb)) {
+			continue
+		}
+		prefix, score, confidence := "Potential", 5.0, 0.65
+		if verdict == verdictVulnerable {
+			prefix, score, confidence = "Confirmed", 7.5, 0.90
+		}
+		kind := "vulnerability"
+		if smb {
+			kind = "SMB vulnerability"
+		}
+
+		cves := extractCVEsFromText(block)
+		for _, cve := range cves {
+			ev := evidenceFor(block, cve)
+			vulns = append(vulns, sirius.Vulnerability{
+				VID:         cve,
+				Title:       cve,
+				Description: fmt.Sprintf("%s %s (%s) detected by nmap script %s", prefix, kind, cve, result.ID),
+				CVEID:       cve,
+				CVSSScore:   score,
+				RiskScore:   score,
+				Severity:    severityForScore(score),
+				Confidence:  confidence,
+				Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
+			})
+		}
+		if smb && len(cves) == 0 {
+			ev := boundedEvidence(block)
+			vulns = append(vulns, sirius.Vulnerability{
+				VID:         result.ID + "-vulnerability",
+				Title:       "SMB Vulnerability: " + result.ID,
+				Description: fmt.Sprintf("%s %s detected by nmap script %s", prefix, kind, result.ID),
+				CVSSScore:   score,
+				RiskScore:   score,
+				Severity:    severityForScore(score),
+				Confidence:  confidence,
+				Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
+			})
+		}
+	}
 	slog.Debug("found vulnerabilities from script", "vuln_count", len(vulns), "script_id", result.ID)
 	return vulns
 }
@@ -563,26 +479,68 @@ var vulnerableWord = regexp.MustCompile(`(?i)\bvulnerable\b`)
 // negatedVerdict matches the words that turn a following "vulnerable" into a
 // negative: "not", "isn't", "likely not", "not likely".
 var negatedVerdict = regexp.MustCompile(`(?i)(\bnot|n't|\bnot\s+likely|\bnever)\s*$`)
-var structuredVerdictLine = regexp.MustCompile(`^[\s|_]*(State:\s*)?(NOT |LIKELY )?VULNERABLE\b`)
+var explicitStateLine = regexp.MustCompile(`(?i)^[\s|_]*State:[\t ]*(.*)$`)
+var verdictHeading = regexp.MustCompile(`(?i)^[\s|_]*((?:NOT |LIKELY )?VULNERABLE)(?: Entries)?:\s*$`)
+var bareVerdictLine = regexp.MustCompile(`^[\s|_]*(NOT |LIKELY )?VULNERABLE\b`)
 var hedgedVerdict = regexp.MustCompile(`(?i)\b(likely|possibly|potentially|may\s+be|might\s+be)\s*$`)
 
-// classifyVerdict reads every occurrence of "vulnerable" in NSE output. Any
-// unnegated, unhedged assertion makes the output vulnerable; otherwise a
-// hedged one makes it likely; otherwise only negations mean not vulnerable.
-// This covers nmap's vulns library ("State: VULNERABLE", "LIKELY VULNERABLE",
-// "NOT VULNERABLE", "VULNERABLE (Exploitable)") and free-text scripts.
-func classifyVerdict(output string) scriptVerdict {
+// verdictBlocks splits vulns.lua reports at section headings and at each
+// subsequent entry's title, which appears immediately before its State line.
+func verdictBlocks(output string) (blocks []string, structured bool) {
 	lines := strings.Split(output, "\n")
-	// The vulns library prints a structured state; prose such as a
-	// description ("a vulnerable version of ...") must not override it.
-	var structured []string
-	for _, line := range lines {
-		if structuredVerdictLine.MatchString(line) {
-			structured = append(structured, line)
+	start := 0
+	hasState := false
+	appendBlock := func(end int) {
+		if block := strings.Join(lines[start:end], "\n"); strings.Trim(block, " \t\r\n|_") != "" {
+			blocks = append(blocks, block)
+		}
+		start = end
+	}
+	for i, line := range lines {
+		switch {
+		case verdictHeading.MatchString(line):
+			structured = true
+			appendBlock(i)
+			hasState = false
+		case explicitStateLine.MatchString(line):
+			structured = true
+			if hasState {
+				startOfEntry := i
+				// A title is less indented than its State field. Leave
+				// preceding fields with the entry they describe.
+				prefixLen := func(s string) int { return len(s) - len(strings.TrimLeft(s, " \t|_")) }
+				if title := lines[i-1]; strings.Trim(title, " \t\r|_") != "" && prefixLen(title) < prefixLen(line) {
+					startOfEntry--
+				}
+				appendBlock(startOfEntry)
+			}
+			hasState = true
 		}
 	}
-	if len(structured) > 0 {
-		lines = structured
+	appendBlock(len(lines))
+	return blocks, structured
+}
+
+// classifyVerdict prefers explicit states, then structured headings and
+// bare verdicts, then free text. An unknown state has no positive verdict.
+func classifyVerdict(output string) scriptVerdict {
+	lines := strings.Split(output, "\n")
+	var states []string
+	var headings []string
+	for _, line := range lines {
+		if state := explicitStateLine.FindStringSubmatch(line); state != nil {
+			// An unrecognized explicit state still suppresses the heading.
+			states = append(states, bareVerdictLine.FindString(strings.ToUpper(state[1])))
+		} else if heading := verdictHeading.FindStringSubmatch(line); heading != nil {
+			headings = append(headings, heading[1])
+		} else if bareVerdictLine.MatchString(line) {
+			headings = append(headings, bareVerdictLine.FindString(line))
+		}
+	}
+	if len(states) > 0 {
+		lines = states
+	} else if len(headings) > 0 {
+		lines = headings
 	}
 	verdict := verdictNone
 	for _, line := range lines {
@@ -887,40 +845,4 @@ func containsAny(list []string, target string) bool {
 		}
 	}
 	return false
-}
-
-// inferProtocolsFromScripts infers protocols from a list of script names
-// This helps with port selection based on the scripts being run
-func inferProtocolsFromScripts(scripts []string) []string {
-	protocolSet := make(map[string]bool)
-
-	for _, script := range scripts {
-		scriptLower := strings.ToLower(script)
-
-		// Check for common protocol indicators in script names
-		if strings.Contains(scriptLower, "smb") {
-			protocolSet["smb"] = true
-		}
-		if strings.Contains(scriptLower, "http") {
-			protocolSet["http"] = true
-		}
-		if strings.Contains(scriptLower, "ssh") {
-			protocolSet["ssh"] = true
-		}
-		if strings.Contains(scriptLower, "ftp") {
-			protocolSet["ftp"] = true
-		}
-		if strings.Contains(scriptLower, "rdp") || strings.Contains(scriptLower, "3389") {
-			protocolSet["rdp"] = true
-		}
-	}
-
-	// Convert set to slice
-	protocols := make([]string, 0, len(protocolSet))
-	for protocol := range protocolSet {
-		protocols = append(protocols, protocol)
-	}
-
-	// If no specific protocols found, return empty (will use default port range)
-	return protocols
 }

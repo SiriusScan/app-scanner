@@ -224,7 +224,8 @@ func (sm *ScanManager) finishKeyedRun() {
 	}
 	c := sm.coordinator
 	c.scanMutex.Lock()
-	if c.keyedRuns[sm.currentScanID] == sm {
+	// A per-host snapshot shares the registered run's cancellation context.
+	if registered := c.keyedRuns[sm.currentScanID]; registered != nil && registered.ctx == sm.ctx {
 		delete(c.keyedRuns, sm.currentScanID)
 	}
 	c.scanMutex.Unlock()
@@ -259,6 +260,7 @@ func (sm *ScanManager) forHostPorts(portList string) *ScanManager {
 	}
 	run := sm.executionSnapshot(sm.ctx, sm.currentScanID, options)
 	run.cancel = sm.cancel
+	run.coordinator = sm.coordinator
 	return run
 }
 

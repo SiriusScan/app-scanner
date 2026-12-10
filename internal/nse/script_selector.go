@@ -37,7 +37,19 @@ func (s *ScriptSelector) SelectScripts(protocols ...string) []string {
 // BuildNmapScriptFlag constructs the --script flag value for Nmap command
 // It returns both the flag and any error that occurred during construction
 func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error) {
-	// Directly use script IDs for Nmap rather than full paths
+	scriptIDs := s.ScriptCandidates(protocols...)
+	if len(scriptIDs) == 0 {
+		return "vulners", nil
+	}
+	for i, id := range scriptIDs {
+		scriptIDs[i] = strings.TrimSuffix(id, ".nse")
+	}
+	return strings.Join(scriptIDs, ","), nil
+}
+
+// ScriptCandidates returns the selected script IDs for execution-time
+// verification. An empty selection has no implicit fallback.
+func (s *ScriptSelector) ScriptCandidates(protocols ...string) []string {
 	var scriptIDs []string
 
 	// Check if this is a wildcard scan (all protocols)
@@ -63,7 +75,7 @@ func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error
 
 			// Include scripts that match any of the protocols or have "*" protocol
 			if script.Protocol == "*" || containsProtocol(protocols, script.Protocol) {
-				scriptIDs = append(scriptIDs, scriptID)
+				scriptIDs = append(scriptIDs, id)
 			}
 		}
 	} else {
@@ -95,19 +107,8 @@ func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error
 		slog.Debug("wildcard scan - using minimal high-value CVE detection scripts")
 	}
 
-	if len(scriptIDs) == 0 {
-		// If no scripts selected, include vulners as fallback
-		return "vulners", nil
-	}
-
-	// Use script names only (no paths) to avoid duplicate script IDs
-	// Nmap will search its default paths (/usr/local/share/nmap/scripts/)
-	scriptList := strings.Join(scriptIDs, ",")
-
-	// Log the final script count for debugging
 	slog.Debug("vulnerability scan script selection complete", "script_count", len(scriptIDs))
-
-	return scriptList, nil
+	return scriptIDs
 }
 
 // curatedWildcardScripts is the fixed, high-value script set a "*" selection

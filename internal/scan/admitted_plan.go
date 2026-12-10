@@ -30,7 +30,7 @@ var scribeIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 // scribeSelectionResolver resolves Scribe module ids against the loaded
 // catalog at admission. *scribeRuntime implements it.
 type scribeSelectionResolver interface {
-	resolveScribeSelection(ctx context.Context, explicit []string, includeDefaults bool) (selected, dropped []string)
+	resolveScribeSelection(explicit []string, includeDefaults bool) (selected, dropped []string)
 }
 
 // moduleRepoPath returns the module repository checkout read at admission.
@@ -75,13 +75,13 @@ func (e *templateAdmissionError) Unwrap() error { return e.cause }
 type templateLookup func(context.Context, string) (*Template, error)
 
 func resolveScanPlan(ctx context.Context, options ScanOptions, lookup templateLookup) (admittedScanPlan, error) {
-	return resolveScanPlanWithModules(ctx, options, lookup, nil)
+	return resolveScanPlanWithModules(ctx, options, lookup, nil, nil)
 }
 
 // resolveScanPlanWithModules resolves the template and both module
 // selections once, at admission. With a nil scribe resolver the valid
 // scribe: entries are kept unverified and no default modules are added.
-func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup templateLookup, scribeModules scribeSelectionResolver) (admittedScanPlan, error) {
+func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup templateLookup, scribeModules scribeSelectionResolver, gate *moduleGate) (admittedScanPlan, error) {
 	var plan admittedScanPlan
 	if err := ctx.Err(); err != nil {
 		return plan, err
@@ -108,17 +108,26 @@ func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup
 		}
 		split := splitModuleSelection(template.EnabledScripts)
 		plan.includeDefaultModules = template.Type == SystemTemplate || split.wildcard || split.defaults
-		plan.scriptSelection, plan.droppedNSE = resolveNSESelection(template.ID, split.nse, plan.includeDefaultModules, moduleRepoPath())
 		for _, id := range split.invalidScribe {
 			slog.Warn("Dropping invalid Scribe module id from scan plan", "template_id", template.ID, "module_id", id)
 		}
 		plan.droppedScribe = append(plan.droppedScribe, split.invalidScribe...)
-		if scribeModules != nil {
-			selected, dropped := scribeModules.resolveScribeSelection(ctx, split.scribe, plan.includeDefaultModules)
-			plan.scribeSelection = selected
-			plan.droppedScribe = append(plan.droppedScribe, dropped...)
-		} else {
-			plan.scribeSelection = split.scribe
+		func() {
+			if gate != nil {
+				release := gate.enterAdmission()
+				defer release()
+			}
+			plan.scriptSelection, plan.droppedNSE = resolveNSESelection(template.ID, split.nse, plan.includeDefaultModules, moduleRepoPath())
+			if scribeModules != nil {
+				selected, dropped := scribeModules.resolveScribeSelection(split.scribe, plan.includeDefaultModules)
+				plan.scribeSelection = selected
+				plan.droppedScribe = append(plan.droppedScribe, dropped...)
+			} else {
+				plan.scribeSelection = split.scribe
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return admittedScanPlan{}, err
 		}
 	}
 	plan.currentScanOptions = cloneScanOptions(options)
@@ -161,15 +170,12 @@ func applyTemplateDefaults(options ScanOptions, defaults TemplateOptions) ScanOp
 
 func validateNamedNetworkPlan(scanTypes, selection []string) error {
 	if contains(scanTypes, "vulnerability") {
-		if len(selection) == 0 {
-			return fmt.Errorf("vulnerability phase requires an explicit script selection")
-		}
 		for _, script := range selection {
-			if strings.TrimSpace(script) == "" {
-				return fmt.Errorf("script selection contains a blank entry")
+			if strings.TrimSpace(script) != "" {
+				return nil
 			}
 		}
-		return nil
+		return fmt.Errorf("vulnerability phase requires an explicit script selection")
 	}
 	if contains(scanTypes, "fingerprint") || contains(scanTypes, "enumeration") || contains(scanTypes, "port_scan") {
 		return nil

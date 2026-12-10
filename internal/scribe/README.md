@@ -107,6 +107,6 @@ Risk scores: critical 9.5, high 7.5, medium 5.0, low 2.0, info 0. Confidence is
 
 Each record's metadata uses the nmap keys (`evidence`, `references`, `port`,
 `protocol`, `service`, `service_info`). It also contains `engine: "scribe"`,
-`module_id`, `module_sha256`, `verdict`, `review`, `related_cve` (review
-records only) and `data`, which is the module's data capped at 8 KiB. Tags
+`module_id`, `module_sha256`, `verdict`, `review`, `related_cve`
+and `data`, which is the module's data capped at 8 KiB. Tags
 always include `scribe`, and review records also have `patch-review`.
