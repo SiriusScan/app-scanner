@@ -372,7 +372,15 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 					updates[key] = content
 					updates[contentKey] = nil
 				}
-				decision := sm.repositoryPrecedence(ctx, candidate, *content, body, opts)
+				decision := precedenceKeepStored
+				if body == candidate.body {
+					decision = precedenceUnchanged
+				}
+				// Explicitly custom-owned entries never take repository content.
+				// Unmarked legacy entries do, under the same edit detection.
+				if rawID, exists := ids[id]; !exists || entryOwnedByRepository(entries[rawID]) {
+					decision = sm.repositoryPrecedence(ctx, candidate, *content, body, opts)
+				}
 				switch decision {
 				case precedenceTakeRepository, precedenceStamp:
 					value, err := repositoryEnvelope(*content, candidate, decision == precedenceTakeRepository)
@@ -491,6 +499,11 @@ const (
 	precedenceTakeRepository                   // unedited stored body; take the new repository body
 	precedenceKeepStored                       // user edit (or newer stored body); keep it
 )
+
+func entryOwnedByRepository(raw json.RawMessage) bool {
+	source, err := entrySource(raw)
+	return err == nil && (source.Type == "" || source.Type == "repository")
+}
 
 func bodyDigest(body string) string {
 	sum := sha256.Sum256([]byte(body))

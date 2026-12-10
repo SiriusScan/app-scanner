@@ -323,3 +323,14 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(data)
 }
+
+func TestRepoUpdateNeverTouchesCustomOwnedEntries(t *testing.T) {
+	f, sm, kv := gitSyncFixture(t)
+	kv.SetValue(context.Background(), ValKeyManifestKey, `{"scripts":{"alpha":{"name":"mine","path":"scripts/alpha.nse","protocol":"*","source":{"type":"custom"}}}}`)
+	// Even a body identical to the previous repository file stays put.
+	kv.SetValue(context.Background(), templates.NseScriptKey("alpha"), `{"content":"-- alpha v1\n"}`)
+	syncAfterUpdate(t, f, sm)
+	if got := storedBody(t, kv, "alpha").Content; got != "-- alpha v1\n" {
+		t.Fatalf("custom-owned body replaced: %q", got)
+	}
+}
