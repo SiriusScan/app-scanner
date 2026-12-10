@@ -181,6 +181,43 @@ func TestRunForHostWithoutSelectionOrFactsDoesNothing(t *testing.T) {
 	}
 }
 
+func TestRunnerHTTPTimeoutLeavesBudgetAfterFirstSlowRequest(t *testing.T) {
+	if def := (Options{}).withDefaults().ScriptTimeout; def < 20*time.Second {
+		t.Fatalf("default ScriptTimeout = %s, want >= 20s", def)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			time.Sleep(1500 * time.Millisecond)
+			return
+		}
+		w.Header().Set("X-Fixture-Build", "1")
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	source := `
+return {
+  api_version = 1,
+  action = function(target, args)
+    local ok1 = pcall(sirius.call, "http.get", "/slow")
+    local ok2, r2 = pcall(sirius.call, "http.get", "/fast")
+    if ok2 and r2.headers["x-fixture-build"] ~= nil then
+      return { verdict = "unknown", data = { patch_review_candidate = true, slow_ok = ok1, fast_status = r2.status } }
+    end
+    return { verdict = "unknown" }
+  end
+}`
+	repo := newFixtureRepo(t)
+	repo.add("budget-fixture", source, map[string]any{"title": "Budget fixture", "cve": []string{"CVE-2099-0009"}})
+	runner := newTestRunner(t, repo.catalog(nil), Options{ScriptTimeout: 2 * time.Second})
+	records, summary, err := runner.RunForHost(context.Background(), HostFacts{IP: ip, Ports: []PortFact{{Port: int(port), Service: "http"}}}, Selection{IDs: []string{"budget-fixture"}})
+	if err != nil || summary.Completed != 1 || len(records) != 1 {
+		t.Fatalf("err=%v summary=%+v records=%+v", err, summary, records)
+	}
+	if data, _ := records[0].Metadata["data"].(map[string]any); data["slow_ok"] != false {
+		t.Fatalf("expected slow request to fail cleanly inside pcall, got data=%v", data)
+	}
+}
+
 func TestSourceVersionIncludesModuleCommit(t *testing.T) {
 	repo := newFixtureRepo(t)
 	c := repo.catalog(nil)

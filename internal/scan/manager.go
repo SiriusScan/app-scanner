@@ -612,6 +612,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 	hasFollowupPhases := contains(sm.currentScanOptions.ScanTypes, "enumeration") ||
 		contains(sm.currentScanOptions.ScanTypes, "port_scan") ||
 		contains(sm.currentScanOptions.ScanTypes, "vulnerability")
+	hostAlive := false
 	if contains(sm.currentScanOptions.ScanTypes, "fingerprint") {
 		slog.Debug("Phase 0: Fingerprinting scan", "ip", ip)
 		startTime := time.Now()
@@ -634,6 +635,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 			}
 			slog.Warn("Host did not respond to fingerprint probes; continuing with remaining scan phases", "ip", ip)
 		} else {
+			hostAlive = true
 			slog.Debug("Fingerprint result", "host", ip, "alive", result.IsAlive, "os", result.OSFamily, "ttl", result.TTL)
 
 			// Log tool execution success
@@ -738,9 +740,10 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		case sm.currentScanOptions.PortRange != "":
 			portList = sm.currentScanOptions.PortRange
 			slog.Warn("No ports discovered, falling back to template port_range", "port_list", portList)
-		case enumFailed:
-			portList = "22,80,443,445,3389,8080,8443,8530,8531"
-			slog.Warn("Enumeration failed with no port_range; falling back to common service ports for vulnerability scan", "ip", ip, "port_list", portList)
+		case enumFailed || hostAlive:
+			portList = "22,80,443,445,3389,4443,5985,5986,8080,8172,8443,8530,8531,9443"
+			slog.Warn("Enumeration returned no ports for host with no port_range; falling back to common service ports for vulnerability scan",
+				"ip", ip, "enum_failed", enumFailed, "host_alive", hostAlive, "port_list", portList)
 		default:
 			slog.Warn("No ports discovered and no port_range specified, skipping vulnerability scan", "ip", ip)
 			slog.Debug("Scan completed", "ip", ip)

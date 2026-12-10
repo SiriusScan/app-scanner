@@ -10,6 +10,7 @@ package scribe
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
 	"github.com/SiriusScan/scribe/capability/udpcap"
@@ -39,17 +41,18 @@ const (
 )
 
 const (
-	defaultHTTPTimeout  = 10 * time.Second
+	defaultHTTPTimeout = 10 * time.Second
 	// Stay below Scribe's 1 MiB Lua value conversion limit so body + headers + TLS facts always convert cleanly.
 	defaultMaxBodyBytes = int64(768 << 10)
 	maxEndpointPools    = 64
+	defaultUserAgent    = "Mozilla/5.0 (compatible; Sirius-Scanner/1.0)"
 )
 
 // HTTPOptions bounds each request. Zero fields use finite defaults.
 type HTTPOptions struct {
 	// Timeout bounds the complete request; zero uses ten seconds.
 	Timeout time.Duration
-	// MaxBodyBytes bounds response bytes; zero uses 1 MiB.
+	// MaxBodyBytes bounds response bytes; zero uses 768 KiB.
 	MaxBodyBytes int64
 }
 
@@ -236,6 +239,9 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 			headers.Set(key, value)
 		}
 	}
+	if headers.Get("User-Agent") == "" {
+		headers.Set("User-Agent", defaultUserAgent)
+	}
 	u, err := originPath(path)
 	if err != nil {
 		return nil, err
@@ -251,59 +257,170 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 		connectionHost = target.IP
 	}
 	ctx = context.WithValue(ctx, dialAddressKey{}, net.JoinHostPort(connectionHost, port))
+	attempt, err := c.attemptHTTP(ctx, method, *u, connectionHost, hostOverride, headers, requestBody)
+	if altScheme := fallbackScheme(ctx, u.Scheme, attempt.resp, attempt.body, err); altScheme != "" {
+		slog.Warn("HTTP scheme mismatch detected; retrying once on alternate scheme",
+			"target", target.Host, "port", target.Port, "from", u.Scheme, "to", altScheme)
+		altURL := *u
+		altURL.Scheme = altScheme
+		if altAttempt, altErr := c.attemptHTTP(ctx, method, altURL, connectionHost, hostOverride, headers, requestBody); altErr == nil {
+			attempt, err = altAttempt, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	bodyStr, bodyTruncated := sanitizeAndBoundBody(attempt.body, c.maxBodyBytes)
+	truncated := attempt.truncated || bodyTruncated
+	if truncated {
+		slog.Warn("HTTP response body exceeded limit; returning truncated body",
+			"target", target.Host, "port", target.Port, "path", path, "limit", c.maxBodyBytes)
+	}
+	responseHeaders := make(map[string]any, len(attempt.resp.Header))
+	for name, values := range attempt.resp.Header {
+		copyValues := make([]any, len(values))
+		for i, value := range values {
+			copyValues[i] = strings.ToValidUTF8(value, "\uFFFD")
+		}
+		responseHeaders[strings.ToValidUTF8(strings.ToLower(name), "\uFFFD")] = copyValues
+	}
+	result := map[string]any{
+		"status":  int64(attempt.resp.StatusCode),
+		"headers": responseHeaders,
+		"body":    bodyStr,
+	}
+	if truncated {
+		result["truncated"] = true
+	}
+	if facts := tlsFacts(attempt.resp.TLS); facts != nil {
+		result["tls"] = facts
+	}
+	return result, nil
+}
+
+type httpAttemptResult struct {
+	resp      *http.Response
+	body      []byte
+	truncated bool
+}
+
+func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string) (httpAttemptResult, error) {
 	var bodyReader io.Reader = http.NoBody
 	if requestBody != "" {
 		bodyReader = strings.NewReader(requestBody)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("create HTTP request: %w", err)
+		return httpAttemptResult{}, fmt.Errorf("create HTTP request: %w", err)
 	}
-	req.Header = headers
+	req.Header = headers.Clone()
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
 	client, release, err := c.acquire(u.Scheme + "://" + u.Host + "/" + connectionHost)
 	if err != nil {
-		return nil, err
+		return httpAttemptResult{}, err
 	}
 	defer release()
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("HTTP request: %w", err)
+		return httpAttemptResult{}, fmt.Errorf("HTTP request: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read HTTP response: %w", err)
+		return httpAttemptResult{}, fmt.Errorf("read HTTP response: %w", err)
 	}
-	truncated := false
-	if int64(len(body)) > c.maxBodyBytes {
-		slog.Warn("HTTP response body exceeded limit; returning truncated body",
-			"target", target.Host, "port", target.Port, "path", path, "limit", c.maxBodyBytes)
-		body = body[:c.maxBodyBytes]
-		truncated = true
-	}
-	responseHeaders := make(map[string]any, len(resp.Header))
-	for name, values := range resp.Header {
-		copyValues := make([]any, len(values))
-		for i, value := range values {
-			copyValues[i] = value
-		}
-		responseHeaders[strings.ToLower(name)] = copyValues
-	}
-	result := map[string]any{
-		"status":  int64(resp.StatusCode),
-		"headers": responseHeaders,
-		"body":    string(body),
-	}
+	truncated := int64(len(body)) > c.maxBodyBytes
 	if truncated {
-		result["truncated"] = true
+		body = truncateUTF8Bytes(body, c.maxBodyBytes)
 	}
-	if facts := tlsFacts(resp.TLS); facts != nil {
-		result["tls"] = facts
+	return httpAttemptResult{resp: resp, body: body, truncated: truncated}, nil
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int64) []byte {
+	if int64(len(b)) <= maxBytes {
+		return b
 	}
-	return result, nil
+	end := int(maxBytes)
+	trimmed := end
+	for step := 0; step < utf8.UTFMax-1 && trimmed > 0 && !utf8.RuneStart(b[trimmed]); step++ {
+		trimmed--
+	}
+	if trimmed > 0 && utf8.RuneStart(b[trimmed]) {
+		return b[:trimmed]
+	}
+	return b[:end]
+}
+
+func sanitizeAndBoundBody(body []byte, maxBytes int64) (string, bool) {
+	s := strings.ToValidUTF8(string(body), "\uFFFD")
+	if int64(len(s)) <= maxBytes {
+		return s, false
+	}
+	end := int(maxBytes)
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end], true
+}
+
+func fallbackScheme(ctx context.Context, scheme string, resp *http.Response, body []byte, err error) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	if scheme == "https" {
+		if err != nil && isPlainHTTPOnTLSConn(err) {
+			return "http"
+		}
+		return ""
+	}
+	if err != nil && shouldRetryAsHTTPS(err) {
+		return "https"
+	}
+	if err == nil && resp != nil && isPlainHTTPOnHTTPSResponse(resp.StatusCode, body) {
+		return "https"
+	}
+	return ""
+}
+
+func isPlainHTTPOnTLSConn(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "first record does not look like a tls handshake") ||
+		strings.Contains(lower, "server gave http response to https client")
+}
+
+func shouldRetryAsHTTPS(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "malformed http response") || strings.Contains(lower, "connection reset by peer")
+}
+
+func isPlainHTTPOnHTTPSResponse(status int, body []byte) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "plain http request was sent to https port") ||
+		strings.Contains(lower, "speaking plain http to an ssl-enabled server") ||
+		strings.Contains(lower, "sent an http request to an https server") ||
+		strings.Contains(lower, "combination of host and port requires tls")
 }
 
 // tlsFacts mirrors tcp.exchange's "tls" table and adds verified=false so a

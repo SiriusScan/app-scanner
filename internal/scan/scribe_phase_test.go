@@ -44,9 +44,52 @@ func TestScribeHostFactsFromNmapAndFallback(t *testing.T) {
 		t.Fatalf("first port = %+v", facts.Ports[0])
 	}
 
-	fallback := scribeHostFacts("192.0.2.9", sirius.Host{}, nil, []int{22, 8080})
-	if len(fallback.Ports) != 2 || fallback.Ports[1].Port != 8080 || fallback.Ports[1].Service != "" || fallback.Ports[1].State != "open" {
+	fallback := scribeHostFacts("192.0.2.9", sirius.Host{Hostname: "ptr.invalid"}, nil, []int{22, 443, 8080, 8443, 8531, 9443})
+	if len(fallback.Ports) != 6 || fallback.Ports[1].TLS != true || fallback.Ports[2].TLS != false || fallback.Ports[3].TLS != true || fallback.Ports[4].TLS != true || fallback.Ports[5].TLS != true {
 		t.Fatalf("fallback = %+v", fallback.Ports)
+	}
+}
+
+func TestScribeResolverNilWithoutRunnerAndPrefersTargetHostname(t *testing.T) {
+	sm := &ScanManager{scribe: &scribeRuntime{catalog: scribe.NewCatalog(t.TempDir(), nil)}}
+	if sm.scribeResolver() != nil {
+		t.Fatal("expected nil resolver when runner is nil")
+	}
+
+	var seenHost string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		w.Header().Set("X-Fixture-Build", "1")
+	}))
+	defer server.Close()
+	ip, portText, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(portText)
+	catalog := scribe.NewCatalog(writeScribeFixtureRepo(t, "scan-fixture", scanFixtureModule), nil)
+	if err = catalog.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := scribe.NewRunner(catalog, scribe.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Close()
+	kv := &fakeKVStore{data: map[string]string{"scan:a": encodeTestScan(t, activeTestScan("a", 1))}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sm = &ScanManager{
+		ctx: ctx, cancel: cancel, currentScanID: "a", kvStore: kv, scanUpdater: &ScanUpdater{kvStore: kv, keyed: true},
+		logger: &memoryScanLogger{}, scribe: &scribeRuntime{catalog: catalog, runner: runner},
+		targetHostnames: map[string]string{ip: "vhost.example.test"},
+	}
+	sm.scribeSelection = []string{"scan-fixture"}
+	host := sirius.Host{IP: ip, Hostname: "ptr.internal", Ports: []sirius.Port{{Number: port, Protocol: "tcp", State: "open", ServiceName: "http"}}}
+	reports := inventoryReportTally{}
+	sm.forHostPorts("").runScribePhase(ctx, ip, host, nil, nil, &reports)
+	if !strings.HasPrefix(seenHost, "vhost.example.test:") {
+		t.Fatalf("expected target hostname to override PTR, got Host=%q", seenHost)
 	}
 }
 

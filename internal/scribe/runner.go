@@ -32,7 +32,7 @@ type Options struct {
 	CPU uint64
 	// Memory bounds Lua VM allocation per script (default 32 MiB).
 	Memory uint64
-	// ScriptTimeout bounds one script invocation (default 10 s).
+	// ScriptTimeout bounds one script invocation (default 25 s).
 	ScriptTimeout time.Duration
 	// Concurrency is the number of concurrent scripts per host run (default 4).
 	Concurrency int
@@ -61,7 +61,7 @@ func (o Options) withDefaults() Options {
 		o.Memory = 32 << 20
 	}
 	if o.ScriptTimeout <= 0 {
-		o.ScriptTimeout = 10 * time.Second
+		o.ScriptTimeout = 25 * time.Second
 	}
 	if o.Concurrency <= 0 {
 		o.Concurrency = 4
@@ -134,7 +134,11 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 		return nil, errors.New("scribe catalog is required")
 	}
 	options = options.withDefaults()
-	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: options.ScriptTimeout})
+	httpTimeout := min(8*time.Second, options.ScriptTimeout/2)
+	if httpTimeout <= 0 {
+		httpTimeout = options.ScriptTimeout
+	}
+	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: httpTimeout})
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +341,8 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 			summary.Completed++
 		case sdk.Skipped:
 			summary.Skipped++
+			slog.Debug("Scribe task skipped", "module_id", result.ScriptID, "ip", result.Target.IP,
+				"port", result.Target.Port, "service", result.Target.Service, "reason", result.Output.SkipReason)
 		case sdk.Cancelled:
 			summary.Cancelled++
 		default:

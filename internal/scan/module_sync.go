@@ -36,6 +36,8 @@ const (
 	moduleHookTimeout = 2 * time.Minute
 )
 
+type manualSyncContextKey struct{}
+
 type cycleTrigger string
 
 const (
@@ -415,7 +417,7 @@ func (mc *moduleChannel) apply(ctx context.Context, trigger cycleTrigger, outcom
 		slog.Info("Module repository cycle complete", "trigger", string(trigger),
 			"commit", nse.ShortCommit(oldCommit), "changed", false,
 			"duration", time.Since(started).Round(time.Millisecond).String())
-		mc.runHooks(ctx)
+		mc.runHooks(ctx, trigger)
 		return errors.Join(fetchErr, validateErr)
 	}
 
@@ -485,7 +487,7 @@ func (mc *moduleChannel) apply(ctx context.Context, trigger cycleTrigger, outcom
 			}
 		}
 		mc.setCommit(newCommit)
-		mc.runHooks(ctx)
+		mc.runHooks(ctx, trigger)
 		slog.Info("Module repository cycle complete",
 			"trigger", string(trigger),
 			"old_commit", nse.ShortCommit(oldCommit),
@@ -507,13 +509,17 @@ func (mc *moduleChannel) setCommit(commit string) {
 	mc.commitMu.Unlock()
 }
 
-func (mc *moduleChannel) runHooks(ctx context.Context) {
+func (mc *moduleChannel) runHooks(ctx context.Context, trigger cycleTrigger) {
+	hookParentCtx := ctx
+	if trigger == cycleManual {
+		hookParentCtx = context.WithValue(ctx, manualSyncContextKey{}, true)
+	}
 	mc.hooksMu.Lock()
 	hooks := append([]func(context.Context){}, mc.hooks...)
 	mc.hooksMu.Unlock()
 	for i, hook := range hooks {
 		func() {
-			hookCtx, cancel := context.WithTimeout(ctx, moduleHookTimeout)
+			hookCtx, cancel := context.WithTimeout(hookParentCtx, moduleHookTimeout)
 			defer cancel()
 			defer func() {
 				if r := recover(); r != nil {

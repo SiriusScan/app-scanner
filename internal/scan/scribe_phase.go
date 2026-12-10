@@ -55,20 +55,26 @@ func (sm *ScanManager) wireScribeModuleSync() {
 }
 
 // RefreshScribeModules reloads the Scribe module catalog if the module repo
-// changed and republishes it to ValKey. It matches the module sync hook
-// signature func(context.Context) and is registered by NewScanManager.
+// changed and republishes it to ValKey. On manual sync triggers it always
+// republishes scribe:manifest so synced_at advances even when at HEAD.
 func (sm *ScanManager) RefreshScribeModules(ctx context.Context) {
 	if sm.scribe == nil || sm.scribe.catalog == nil {
 		return
 	}
-	if err := sm.scribe.catalog.Refresh(ctx); err != nil {
+	var err error
+	if ctx.Value(manualSyncContextKey{}) != nil {
+		err = sm.scribe.catalog.ForceRefresh(ctx)
+	} else {
+		err = sm.scribe.catalog.Refresh(ctx)
+	}
+	if err != nil {
 		slog.Warn("Scribe catalog refresh failed", "error", err)
 	}
 }
 
-// scribeResolver returns the admission resolver, or nil without a runtime.
+// scribeResolver returns the admission resolver, or nil without a usable runner.
 func (sm *ScanManager) scribeResolver() scribeSelectionResolver {
-	if sm.scribe == nil || sm.scribe.catalog == nil {
+	if sm.scribe == nil || sm.scribe.catalog == nil || sm.scribe.runner == nil {
 		return nil
 	}
 	return sm.scribe
@@ -119,7 +125,8 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	}
 	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...)}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
-	if facts.Hostname == "" && sm.targetHostnames != nil {
+	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.
+	if sm.targetHostnames != nil && sm.targetHostnames[ip] != "" {
 		facts.Hostname = sm.targetHostnames[ip]
 	}
 	start := time.Now()
@@ -200,7 +207,18 @@ func scribeHostFacts(ip string, nmapHost sirius.Host, details []nmap.PortDetail,
 		if i >= maxScribeFallbackPorts {
 			break
 		}
-		facts.Ports = append(facts.Ports, scribe.PortFact{Port: port, Protocol: "tcp", State: "open"})
+		facts.Ports = append(facts.Ports, scribe.PortFact{
+			Port: port, Protocol: "tcp", State: "open", TLS: isLikelyTLSPort(port),
+		})
 	}
 	return facts
+}
+
+func isLikelyTLSPort(port int) bool {
+	switch port {
+	case 443, 4443, 5986, 8443, 8531, 9443:
+		return true
+	default:
+		return false
+	}
 }

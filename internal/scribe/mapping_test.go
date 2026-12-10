@@ -38,7 +38,7 @@ func TestMapResultCases(t *testing.T) {
 			t.Fatalf("records = %d", len(records))
 		}
 		first, second := records[0], records[1]
-		if first.VID != "CVE-2099-1234" || first.CVEID != "CVE-2099-1234" || first.RiskScore != 9.5 || first.Severity != "critical" || first.Confidence != 0.9 {
+		if first.VID != "CVE-2099-1234" || first.CVEID != "CVE-2099-1234" || first.RiskScore != 9.5 || first.CVSSScore != 9.5 || first.Severity != "critical" || first.Confidence != 0.9 {
 			t.Fatalf("first = %+v", first)
 		}
 		if second.VID != "SCRIBE-FIXTURE.MOD-WEAK-CONFIG" || second.CVEID != "" || second.RiskScore != 2.0 || second.Title != "Weak config" {
@@ -69,7 +69,7 @@ func TestMapResultCases(t *testing.T) {
 	t.Run("b: vulnerable without findings uses the manifest", func(t *testing.T) {
 		records := MapResult(module, completed(sdk.Vulnerable, map[string]any{"evidence": "banner matched"}))
 		if len(records) != 1 || records[0].VID != "CVE-2099-0001" || records[0].CVEID != "CVE-2099-0001" ||
-			records[0].Title != "Fixture check" || records[0].RiskScore != 7.5 || records[0].Confidence != 0.9 ||
+			records[0].Title != "Fixture check" || records[0].RiskScore != 7.5 || records[0].CVSSScore != 7.5 || records[0].Confidence != 0.9 ||
 			records[0].Metadata["evidence"] != "banner matched" {
 			t.Fatalf("records = %+v", records)
 		}

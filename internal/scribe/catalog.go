@@ -212,6 +212,16 @@ func (c *Catalog) repoCommit() string {
 // The returned error reports only publication or unexpected I/O failures; the
 // previously loaded module set stays usable in that case.
 func (c *Catalog) Refresh(ctx context.Context) error {
+	return c.refresh(ctx, false)
+}
+
+// ForceRefresh behaves like Refresh except that it republishes the catalog to
+// ValKey with a fresh synced_at timestamp even when nothing on disk changed.
+func (c *Catalog) ForceRefresh(ctx context.Context) error {
+	return c.refresh(ctx, true)
+}
+
+func (c *Catalog) refresh(ctx context.Context, forcePublish bool) error {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -219,6 +229,15 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 	}
 	fingerprint := c.computeFingerprint()
 	if fingerprint == c.fingerprint && c.published {
+		if !forcePublish || c.kv == nil {
+			return nil
+		}
+		c.mu.RLock()
+		snap := catalogSnapshot{name: c.snap.name, version: c.snap.version, commit: c.repoCommit(), modules: c.snap.modules, ids: c.snap.ids}
+		c.mu.RUnlock()
+		if err := c.publish(ctx, snap); err != nil {
+			return fmt.Errorf("publish scribe catalog: %w", err)
+		}
 		return nil
 	}
 	snap, loadErr := c.load()

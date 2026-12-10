@@ -25,10 +25,10 @@ type Template struct {
 // AgentScanConfig defines agent-based scan settings within a template
 type AgentScanConfig struct {
 	Enabled        bool     `json:"enabled"`
-	Mode           string   `json:"mode"`            // "comprehensive", "templates-only", "scripts-only"
-	AgentIDs       []string `json:"agent_ids"`        // empty = all connected agents
-	Timeout        int      `json:"timeout"`          // seconds, default 300
-	Concurrency    int      `json:"concurrency"`      // parallel templates, default 5
+	Mode           string   `json:"mode"`                      // "comprehensive", "templates-only", "scripts-only"
+	AgentIDs       []string `json:"agent_ids"`                 // empty = all connected agents
+	Timeout        int      `json:"timeout"`                   // seconds, default 300
+	Concurrency    int      `json:"concurrency"`               // parallel templates, default 5
 	TemplateFilter []string `json:"template_filter,omitempty"` // specific templates, empty = all
 }
 
@@ -54,6 +54,3 @@ const (
 	TemplateListKey        = "scan:template:list"
 	SystemTemplatesListKey = "scan:system-templates"
 )
-
-
-

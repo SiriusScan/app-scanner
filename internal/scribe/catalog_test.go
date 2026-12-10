@@ -176,10 +176,13 @@ func TestCatalogPublishesAndPrunesValKeyKeys(t *testing.T) {
 		t.Fatal("stale module key was not removed")
 	}
 
-	// Unchanged repo: Refresh is a no-op.
+	// Unchanged repo: Refresh is a no-op, ForceRefresh republishes synced_at.
 	sets := kv.sets
 	if err := c.Refresh(context.Background()); err != nil || kv.sets != sets {
 		t.Fatalf("unchanged refresh wrote again: err=%v sets %d -> %d", err, sets, kv.sets)
+	}
+	if err := c.ForceRefresh(context.Background()); err != nil || kv.sets == sets {
+		t.Fatalf("force refresh did not republish: err=%v sets %d -> %d", err, sets, kv.sets)
 	}
 
 	// Removing a module republishes and prunes its key.

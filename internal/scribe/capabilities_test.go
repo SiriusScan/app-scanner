@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
 )
@@ -278,6 +279,79 @@ func TestRegistryAndGrants(t *testing.T) {
 		if !slices.Equal(got, wantAll) {
 			t.Errorf("grant(%v) = %#v, want %v", requested, got, wantAll)
 		}
+	}
+}
+
+func TestHTTPUTF8SanitizationAndMidRuneTruncation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["X-Legacy"] = []string{"ok\xffvalue"}
+		if r.URL.Path == "/midrune" {
+			// Place a 4-byte rune across boundary 64.
+			_, _ = w.Write([]byte(strings.Repeat("a", 62) + "𐐀tail"))
+			return
+		}
+		_, _ = w.Write([]byte("head\xff\xfe" + "tail"))
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	client, err := NewHTTPClient(HTTPOptions{MaxBodyBytes: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "tcp", State: "open"}
+
+	resp := responseMap(t)(client.Get(context.Background(), target, []any{"/"}))
+	body, _ := resp["body"].(string)
+	if !utf8.ValidString(body) || !strings.Contains(body, "head") || !strings.Contains(body, "tail") {
+		t.Fatalf("body = %q", body)
+	}
+	hdrs := resp["headers"].(map[string]any)
+	val := hdrs["x-legacy"].([]any)[0].(string)
+	if !utf8.ValidString(val) {
+		t.Fatalf("header value is invalid UTF-8: %q", val)
+	}
+
+	mid := responseMap(t)(client.Get(context.Background(), target, []any{"/midrune"}))
+	midBody, _ := mid["body"].(string)
+	if mid["truncated"] != true || !utf8.ValidString(midBody) || len(midBody) != 62 {
+		t.Fatalf("midrune body=%q len=%d truncated=%v", midBody, len(midBody), mid["truncated"])
+	}
+}
+
+func TestHTTPDefaultUserAgentAndSchemeFallback(t *testing.T) {
+	var seenUA string
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.UserAgent()
+		_, _ = w.Write([]byte("tls-ok"))
+	}))
+	defer tlsServer.Close()
+	tlsIP, tlsPort := endpoint(t, tlsServer)
+
+	plainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("plain-ok"))
+	}))
+	defer plainServer.Close()
+	plainIP, plainPort := endpoint(t, plainServer)
+
+	client := newTestClient(t)
+
+	// target.TLS=false hitting HTTPS server falls back to https.
+	resp := responseMap(t)(client.Get(context.Background(), sdk.Target{Host: tlsIP, IP: tlsIP, Port: tlsPort, Protocol: "tcp", State: "open", TLS: false}, []any{"/"}))
+	if resp["body"] != "tls-ok" || seenUA != defaultUserAgent {
+		t.Fatalf("plain->tls fallback = %v, ua=%q", resp, seenUA)
+	}
+
+	// Custom User-Agent is preserved.
+	responseMap(t)(client.Get(context.Background(), sdk.Target{Host: tlsIP, IP: tlsIP, Port: tlsPort, Protocol: "tcp", State: "open", TLS: true}, []any{"/", map[string]any{"User-Agent": "CustomUA/2"}}))
+	if seenUA != "CustomUA/2" {
+		t.Fatalf("custom UA = %q", seenUA)
+	}
+
+	// target.TLS=true hitting plain HTTP server falls back to http.
+	resp = responseMap(t)(client.Get(context.Background(), sdk.Target{Host: plainIP, IP: plainIP, Port: plainPort, Protocol: "tcp", State: "open", TLS: true}, []any{"/"}))
+	if resp["body"] != "plain-ok" {
+		t.Fatalf("tls->plain fallback = %v", resp)
 	}
 }
 
