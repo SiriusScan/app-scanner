@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,8 +17,9 @@ import (
 )
 
 const (
-	defaultTCPTimeout = 10 * time.Second
-	maxTCPExchangeLen = 65536
+	defaultTCPTimeout     = 10 * time.Second
+	maxTCPExchangeLen     = 65536
+	maxMySQLPacketPayload = 1024
 )
 
 // allCipherSuites returns every modern and legacy TLS cipher suite supported by
@@ -53,6 +55,9 @@ func scannerTLSConfig(serverName string) *tls.Config {
 // TCPExchange implements the "tcp.exchange" capability using scannerTLSConfig,
 // bypassing stock tcpcap.Function's verified TLS 1.2+ handshake so invalid
 // certificates or legacy TLS versions never block raw TCP probes.
+// An empty payload and a {frame = "mysql_packet"} read selector read a
+// complete MySQL packet (four-byte header and up to 1024 payload bytes).
+// The response carries packet_hex so binary bytes survive the UTF-8 Lua bridge.
 func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context required")
@@ -126,13 +131,23 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 		stream = secure
 	}
 
-	buffered := struct {
+	var reader io.Reader = stream
+	// A standalone framed step can read exactly its packet without read-ahead.
+	// Keep buffering the existing modes and multi-step exchanges.
+	standaloneFrame := false
+	if len(args) == 2 {
+		_, standaloneFrame = args[1].(map[string]any)
+	}
+	if !standaloneFrame {
+		reader = bufio.NewReaderSize(stream, 4096)
+	}
+	exchangeStream := struct {
 		io.Reader
 		io.Writer
-	}{bufio.NewReaderSize(stream, 4096), stream}
+	}{reader, stream}
 	replies := make([]any, 0, len(steps))
 	for _, step := range steps {
-		reply, stepErr := tcpStep(buffered, step)
+		reply, stepErr := tcpStep(exchangeStream, step)
 		if stepErr != nil {
 			return nil, stepErr
 		}
@@ -158,8 +173,9 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 	readBytes := 0
 	writeOnly := false
 	delimiter := ""
+	mysqlPacket := false
 	if len(args) > 2 {
-		return nil, fmt.Errorf("tcp.exchange accepts a payload and optional byte count")
+		return nil, fmt.Errorf("tcp.exchange accepts a payload and optional read selector")
 	}
 	if len(args) >= 1 {
 		var ok bool
@@ -176,6 +192,12 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 			}
 			readBytes = int(v)
 			writeOnly = v == 0
+		case map[string]any:
+			frame, _ := v["frame"].(string)
+			if len(v) != 1 || frame != "mysql_packet" || payload != "" {
+				return nil, fmt.Errorf("invalid TCP frame selector or nonempty payload")
+			}
+			mysqlPacket = true
 		case string:
 			if v == "" || len(v) > 256 {
 				return nil, fmt.Errorf("read delimiter must contain 1 to 256 bytes")
@@ -200,6 +222,9 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 			return nil, io.ErrShortWrite
 		}
 		payload = payload[n:]
+	}
+	if mysqlPacket {
+		return readMySQLPacket(stream)
 	}
 	if writeOnly {
 		return map[string]any{"data": "", "eof": false}, nil
@@ -251,4 +276,21 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 		"data": string(buffer[:n]),
 		"eof":  err == io.EOF,
 	}, nil
+}
+
+func readMySQLPacket(stream io.Reader) (any, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(stream, header[:]); err != nil {
+		return nil, err
+	}
+	length := int(header[0]) | int(header[1])<<8 | int(header[2])<<16
+	if length == 0 || length > maxMySQLPacketPayload {
+		return nil, fmt.Errorf("MySQL packet payload length outside 1..%d", maxMySQLPacketPayload)
+	}
+	packet := make([]byte, len(header)+length)
+	copy(packet, header[:])
+	if _, err := io.ReadFull(stream, packet[len(header):]); err != nil {
+		return nil, err
+	}
+	return map[string]any{"packet_hex": hex.EncodeToString(packet)}, nil
 }
