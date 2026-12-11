@@ -265,7 +265,7 @@ func TestRegistryAndGrants(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	wantAll := []string{"dns.query", "http.get", "http.head", "http.patch", "http.post", "http.put", "ldap.rootdse", "tcp.exchange", "udp.exchange"}
+	wantAll := []string{"dns.query", "http.get", "http.head", "http.patch", "http.post", "http.put", "ldap.rootdse", "mail.capabilities", "tcp.exchange", "udp.exchange"}
 	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}
