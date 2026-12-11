@@ -27,6 +27,10 @@ type ScanConfig struct {
 	PortRange         string          // Explicit port range (e.g., "1-1000", "80,443,3389")
 	SkipHostDiscovery bool            // When true, use -Pn flag (skip host discovery, assume online)
 	Ctx               context.Context // Context for cancellation support
+
+	// ServiceDetectionOnly runs -sV without --script. ScriptList and
+	// Protocols are ignored, so an empty selection never means "all scripts".
+	ServiceDetectionOnly bool
 }
 
 // Scan is a function variable that can be overridden for testing.
@@ -64,70 +68,48 @@ func ScanWithConfig(config ScanConfig) (sirius.Host, error) {
 	}
 
 	// Process the XML data
-	host, err = processNmapOutput(string(output))
+	return ParseScanOutput(config.Ctx, string(output))
+}
+
+// ParseScanOutput converts nmap XML output into a host and delivers the
+// per-port details to the PortDetailSink carried by ctx, if any.
+func ParseScanOutput(ctx context.Context, output string) (sirius.Host, error) {
+	host, details, err := parseNmapOutput(output)
 	if err != nil {
 		return host, err
 	}
-
+	deliverPortDetails(ctx, details)
 	return host, nil
 }
 
 func executeNmapWithConfig(config ScanConfig) (string, error) {
-	var scriptFlag string
-	var protocols []string
-
-	// Use explicit script list if provided, otherwise use protocol-based selection
-	if len(config.ScriptList) > 0 {
-		// Direct script list provided (from template)
-		if len(config.ScriptList) == 1 && config.ScriptList[0] == "*" {
-			// Special case: wildcard means all scripts
-			// Get script selector to build full script list
-			repoManager := nse.NewRepoManager(nse.NSEBasePath, nse.NSERepoURL)
-			manifest, err := repoManager.GetManifest()
-			if err != nil {
-				return "", fmt.Errorf("failed to get NSE manifest: %w", err)
-			}
-			scriptSelector := nse.NewScriptSelector(manifest)
-			var err2 error
-			scriptFlag, err2 = scriptSelector.BuildNmapScriptFlag("*")
-			if err2 != nil {
-				return "", fmt.Errorf("failed to build script flag: %w", err2)
-			}
-			protocols = []string{"*"}
-		} else {
-			// Use provided script list directly
-			scriptFlag = strings.Join(config.ScriptList, ",")
-			slog.Debug("using template script list", "script_count", len(config.ScriptList))
-			// Infer protocols from script list for port selection
-			protocols = inferProtocolsFromScripts(config.ScriptList)
-		}
-	} else {
-		// Legacy protocol-based selection
+	var candidates []string
+	switch {
+	case config.ServiceDetectionOnly:
+		slog.Debug("service detection only; no NSE scripts")
+	case len(config.ScriptList) == 1 && config.ScriptList[0] == "*":
+		candidates = nse.WildcardScripts(nse.NSEBasePath)
+	case len(config.ScriptList) > 0:
+		candidates = config.ScriptList
+	default:
 		repoManager := nse.NewRepoManager(nse.NSEBasePath, nse.NSERepoURL)
 		manifest, err := repoManager.GetManifest()
 		if err != nil {
-			return "", fmt.Errorf("failed to get NSE manifest: %w", err)
-		}
-
-		scriptSelector := nse.NewScriptSelector(manifest)
-
-		// Use protocols as-is - no protocol-specific logic
-		protocols = append([]string{}, config.Protocols...)
-
-		var err2 error
-		scriptFlag, err2 = scriptSelector.BuildNmapScriptFlag(protocols...)
-		if err2 != nil {
-			return "", fmt.Errorf("failed to build script flag: %w", err2)
+			slog.Warn("failed to load NSE manifest; continuing with service detection only", "error", err)
+		} else {
+			candidates = nse.NewScriptSelector(manifest).ScriptCandidates(config.Protocols...)
 		}
 	}
+	scriptFlag := strings.Join(nmapScriptRules(candidates), ",")
 
 	// Potential script args file locations
 	argsFilePaths := []string{
-		filepath.Join(nse.NSEBasePath, "nse", "args.txt"),
-		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"), // Legacy custom catalog
-		"/app-scanner/modules/nmap/args/args.txt",             // Docker app-scanner path (production)
-		"/app-scanner-src/modules/nmap/args/args.txt",         // Docker app-scanner-src path (development)
-		"modules/nmap/args/args.txt",                          // Local path (relative to working directory)
+		filepath.Join(nse.ScriptsDir(nse.NSEBasePath), "args.txt"), // sirius-scripts (nse/) or legacy (scripts/) layout
+		filepath.Join(nse.NSEBasePath, "nse", "args.txt"),          // explicit sirius-scripts layout
+		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"),      // legacy layout
+		"/app-scanner/modules/nmap/args/args.txt",                  // Docker app-scanner path (production)
+		"/app-scanner-src/modules/nmap/args/args.txt",              // Docker app-scanner-src path (development)
+		"modules/nmap/args/args.txt",                               // Local path (relative to working directory)
 	}
 
 	// Find the first args file that exists
@@ -138,42 +120,29 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 			// not necessarily the scanner's working directory.
 			argsFilePath, err = filepath.Abs(path)
 			if err != nil {
-				return "", fmt.Errorf("resolve script arguments path: %w", err)
+				slog.Warn("could not resolve script arguments path; continuing without args file", "path", path, "error", err)
+				argsFilePath = ""
 			}
 			break
 		}
 	}
 
 	// Build Nmap command with dynamic script selection
-	args := []string{
+	baseArgs := []string{
 		"-T4", // Timing template (higher is faster)
 		"-sV", // Version detection
+		"-Pn", // Skip host discovery - never miss firewalled targets
 	}
 
-	// Port specification MUST be provided (from discovered ports or template)
-	if config.PortRange == "" {
-		return "", fmt.Errorf("no port range specified - vulnerability scanning requires explicit ports from enumeration phase or template")
+	if config.PortRange != "" {
+		slog.Debug("using port range", "port_range", config.PortRange)
+		baseArgs = append(baseArgs, "-p", config.PortRange)
+	} else {
+		slog.Warn("no port range specified for nmap; falling back to top 100 ports", "target", config.Target)
+		baseArgs = append(baseArgs, "--top-ports", "100")
 	}
 
-	// Only skip host discovery (-Pn) when explicitly requested OR when ports are from enumeration
-	// This allows Nmap to be faster when we already know the host is up and which ports are open
-	if config.SkipHostDiscovery || config.PortRange != "" {
-		args = append(args, "-Pn") // Skip host discovery - we know host is up from enumeration
-	}
-
-	slog.Debug("using port range", "port_range", config.PortRange)
-	args = append(args, "-p", config.PortRange)
-
-	if scriptFlag != "" {
-		args = append(args, "--script", scriptFlag)
-	}
-
-	// Add script args file if found
-	if argsFilePath != "" {
-		args = append(args, "--script-args-file", argsFilePath)
-	}
-
-	// Add target and output format
+	args := append(append([]string(nil), baseArgs...), scriptArgs(scriptFlag, argsFilePath)...)
 	args = append(args, config.Target, "-oX", "-", "-v")
 
 	// Log the full Nmap command for debugging
@@ -188,74 +157,87 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 		slog.Debug("nmap starting with cancellable context")
 	}
 
-	// Use CommandContext for cancellation support
-	cmd := exec.CommandContext(config.Ctx, "nmap", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	runNmap := func(cmdArgs []string) (string, string, error) {
+		cmd := exec.CommandContext(config.Ctx, "nmap", cmdArgs...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
 
 	slog.Info("running nmap scan (this may take several minutes)")
-	if err := cmd.Run(); err != nil {
+	stdoutStr, stderrStr, err := runNmap(args)
+	if err != nil {
 		// Check if context was cancelled
 		if config.Ctx.Err() != nil {
 			slog.Info("nmap scan cancelled")
 			return "", fmt.Errorf("scan cancelled: %w", config.Ctx.Err())
 		}
 
-		stderrStr := stderr.String()
+		// Fail open: if nmap exited non-zero while running NSE scripts, warn
+		// and retry with service detection (-sV) only so port/service discovery
+		// and downstream Scribe modules still run.
+		if strings.TrimSpace(scriptFlag) != "" {
+			slog.Warn("nmap script scan exited with error; retrying with service detection (-sV) only",
+				"target", config.Target, "error", err, "stderr", strings.TrimSpace(stderrStr))
+			fallbackArgs := append(append([]string(nil), baseArgs...), config.Target, "-oX", "-", "-v")
+			fbOut, fbErrStr, fbErr := runNmap(fallbackArgs)
+			if fbErr == nil {
+				slog.Info("nmap service-detection fallback scan completed")
+				return fbOut, nil
+			}
+			if config.Ctx.Err() != nil {
+				return "", fmt.Errorf("scan cancelled: %w", config.Ctx.Err())
+			}
+			slog.Warn("nmap service-detection fallback also exited with error",
+				"target", config.Target, "error", fbErr, "stderr", strings.TrimSpace(fbErrStr))
+			if strings.Contains(fbOut, "<nmaprun") {
+				return fbOut, nil
+			}
+		}
 
-		// A different script set is not equivalent to the requested profile.
-		// Surface execution errors rather than silently reporting a fallback as success.
+		// If nmap produced partial XML despite exiting non-zero, parse it rather
+		// than discarding discovered ports and services.
+		if strings.Contains(stdoutStr, "<nmaprun") {
+			slog.Warn("nmap exited non-zero with partial XML output; continuing with partial results",
+				"target", config.Target, "error", err, "stderr", strings.TrimSpace(stderrStr))
+			return stdoutStr, nil
+		}
+
 		return "", fmt.Errorf("error executing Nmap: %w\nStderr: %s", err, stderrStr)
 	}
 
 	slog.Info("nmap scan completed successfully")
-	return stdout.String(), nil
+	return stdoutStr, nil
 }
 
-// executeFallbackScan runs service detection alone
-// This is used when the full script scan fails due to script errors
-func executeFallbackScan(config ScanConfig) (string, error) {
-	slog.Info("running fallback scan with minimal safe scripts")
-
-	// Port range is required - use the same ports from the original scan config
-	if config.PortRange == "" {
-		return "", fmt.Errorf("fallback scan failed: no port range specified - cannot run without explicit ports")
+// scriptArgs returns the NSE arguments for nmap. An empty rule list adds no
+// --script flag at all (service detection only); it never means every script.
+func scriptArgs(scriptFlag, argsFilePath string) []string {
+	if strings.TrimSpace(scriptFlag) == "" {
+		return nil
 	}
-
-	// Build minimal safe command - just version detection and basic info
-	args := []string{
-		"-T4",                  // Timing template
-		"-sV",                  // Version detection
-		"-Pn",                  // Treat all hosts as online (fallback assumes we know host is up)
-		"-p", config.PortRange, // Use the same ports from original config
+	args := []string{"--script", scriptFlag}
+	if argsFilePath != "" {
+		args = append(args, "--script-args-file", argsFilePath)
 	}
+	return args
+}
 
-	// Add target and output format
-	args = append(args, config.Target, "-oX", "-", "-v")
-
-	// Use CommandContext for cancellation support (use background if no context provided)
-	ctx := config.Ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	cmd := exec.CommandContext(ctx, "nmap", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		// Check if context was cancelled
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("fallback scan cancelled: %w", ctx.Err())
+// nmapScriptRules verifies each candidate against the current module tree.
+// The .nse suffix makes each name a filename in Nmap's rule parser.
+func nmapScriptRules(list []string) []string {
+	rules := make([]string, 0, len(list))
+	for _, entry := range list {
+		name, err := nse.ResolveScriptEntry(nse.NSEBasePath, entry)
+		if err != nil {
+			slog.Warn("dropping NSE entry at execution", "entry", entry, "error", err)
+			continue
 		}
-		// If even the fallback scan fails, return a basic error
-		return "", fmt.Errorf("fallback scan also failed: %w\nStderr: %s", err, stderr.String())
+		rules = append(rules, name+".nse")
 	}
-
-	slog.Info("fallback scan completed successfully")
-	return stdout.String(), nil
+	return rules
 }
 
 // ScriptResult represents the parsed output of an NSE script
@@ -266,15 +248,23 @@ type ScriptResult struct {
 }
 
 func processNmapOutput(output string) (sirius.Host, error) {
+	host, _, err := parseNmapOutput(output)
+	return host, err
+}
+
+// parseNmapOutput converts nmap XML into a host plus the per-port details
+// (TLS tunnel, CPEs) that sirius.Port cannot carry.
+func parseNmapOutput(output string) (sirius.Host, []PortDetail, error) {
 	host := sirius.Host{}
 
 	var nmapRun nmap.NmapRun
 	if err := xml.Unmarshal([]byte(output), &nmapRun); err != nil {
-		return host, fmt.Errorf("error unmarshalling XML: %w", err)
+		return host, nil, fmt.Errorf("error unmarshalling XML: %w", err)
 	}
 
 	if len(nmapRun.Hosts) == 0 {
-		return host, fmt.Errorf("No hosts found in Nmap XML data")
+		slog.Warn("No hosts found in Nmap XML output; continuing with empty host")
+		return host, nil, nil
 	}
 
 	nmapHost := nmapRun.Hosts[0]
@@ -303,7 +293,9 @@ func processNmapOutput(output string) (sirius.Host, error) {
 	// Process ports and services
 	var ports []sirius.Port
 	var services []sirius.Service
+	details := make([]PortDetail, 0, len(nmapHost.Ports))
 	for _, port := range nmapHost.Ports {
+		details = append(details, portDetailFor(port))
 		serviceName := strings.TrimSpace(port.Service.Name)
 		serviceProduct := strings.TrimSpace(port.Service.Product)
 		serviceVersion := strings.TrimSpace(port.Service.Version)
@@ -362,7 +354,7 @@ func processNmapOutput(output string) (sirius.Host, error) {
 	// Deduplicate vulnerabilities
 	host.Vulnerabilities = deduplicateVulnerabilities(host.Vulnerabilities)
 
-	return host, nil
+	return host, details, nil
 }
 
 // parseScriptOutput processes the output of an NSE script and returns a structured result
@@ -390,9 +382,10 @@ func parseScriptOutput(script nmap.Script) ScriptResult {
 
 // extractVulnerabilities processes script output to find vulnerabilities
 func extractVulnerabilities(result ScriptResult) []sirius.Vulnerability {
-	var vulns []sirius.Vulnerability
+	if result.ID == "vulners" {
+		return extractVulnersVulnerabilities(result)
+	}
 
-	// Log the script result for debugging
 	slog.Debug("processing script result", "script_id", result.ID)
 
 	// These negotiation checks report positive configuration evidence without CVE IDs.
@@ -422,80 +415,153 @@ func extractVulnerabilities(result ScriptResult) []sirius.Vulnerability {
 		return nil
 	}
 
-	if strings.HasPrefix(result.ID, "smb-vuln") {
-		// For SMB vulnerability scripts, specially handle the output
-		if strings.Contains(result.Output, "VULNERABLE") || strings.Contains(result.Output, "vulnerable") {
-			// Extract CVEs from the output
-			cves := extractCVEsFromText(result.Output)
-			if len(cves) > 0 {
-				for _, cve := range cves {
-					ev := evidenceFor(result.Output, cve)
-					vuln := sirius.Vulnerability{
-						VID:         cve,
-						Title:       cve,
-						Description: fmt.Sprintf("Confirmed SMB vulnerability (%s) detected by nmap script %s", cve, result.ID),
-						CVEID:       cve,
-						CVSSScore:   7.5,
-						RiskScore:   7.5,
-						Severity:    severityForScore(7.5),
-						Confidence:  0.90,
-						Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
-					}
-					vulns = append(vulns, vuln)
-				}
-			} else {
-				// If no CVEs found but still vulnerable, create a generic entry
-				ev := boundedEvidence(result.Output)
-				vuln := sirius.Vulnerability{
-					VID:         fmt.Sprintf("%s-vulnerability", result.ID),
-					Title:       fmt.Sprintf("SMB Vulnerability: %s", result.ID),
-					Description: fmt.Sprintf("Confirmed SMB vulnerability detected by nmap script %s", result.ID),
-					CVSSScore:   7.5,
-					RiskScore:   7.5,
-					Severity:    severityForScore(7.5),
-					Confidence:  0.90,
-					Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
-				}
-				vulns = append(vulns, vuln)
-			}
+	smb := strings.HasPrefix(result.ID, "smb-vuln")
+	blocks, structured := verdictBlocks(result.Output)
+	var vulns []sirius.Vulnerability
+	for _, block := range blocks {
+		verdict := classifyVerdict(block)
+		if verdict == verdictNotVulnerable || (verdict == verdictNone && (structured || smb)) {
+			continue
 		}
-	} else if result.ID == "vulners" {
-		// Process vulners script output
-		vulns = append(vulns, extractVulnersVulnerabilities(result)...)
-	} else {
-		// For all other scripts
-		// Look for CVE patterns in script output
-		if cves := extractCVEsFromText(result.Output); len(cves) > 0 {
-			confirmed := strings.Contains(result.Output, "VULNERABLE") || strings.Contains(result.Output, "vulnerable")
-			score := 5.0
-			confidence := 0.65
-			prefix := "Potential vulnerability"
-			if confirmed {
-				score = 7.5
-				confidence = 0.90
-				prefix = "Confirmed vulnerability"
-			}
-			for _, cve := range cves {
-				ev := evidenceFor(result.Output, cve)
-				vuln := sirius.Vulnerability{
-					VID:         cve,
-					Title:       cve,
-					Description: fmt.Sprintf("%s (%s) detected by nmap script %s", prefix, cve, result.ID),
-					CVEID:       cve,
-					CVSSScore:   score,
-					RiskScore:   score,
-					Severity:    severityForScore(score),
-					Confidence:  confidence,
-					Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
-				}
+		prefix, score, confidence := "Potential", 5.0, 0.65
+		if verdict == verdictVulnerable {
+			prefix, score, confidence = "Confirmed", 7.5, 0.90
+		}
+		kind := "vulnerability"
+		if smb {
+			kind = "SMB vulnerability"
+		}
 
-				vulns = append(vulns, vuln)
+		cves := extractCVEsFromText(block)
+		for _, cve := range cves {
+			ev := evidenceFor(block, cve)
+			vulns = append(vulns, sirius.Vulnerability{
+				VID:         cve,
+				Title:       cve,
+				Description: fmt.Sprintf("%s %s (%s) detected by nmap script %s", prefix, kind, cve, result.ID),
+				CVEID:       cve,
+				CVSSScore:   score,
+				RiskScore:   score,
+				Severity:    severityForScore(score),
+				Confidence:  confidence,
+				Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
+			})
+		}
+		if smb && len(cves) == 0 {
+			ev := boundedEvidence(block)
+			vulns = append(vulns, sirius.Vulnerability{
+				VID:         result.ID + "-vulnerability",
+				Title:       "SMB Vulnerability: " + result.ID,
+				Description: fmt.Sprintf("%s %s detected by nmap script %s", prefix, kind, result.ID),
+				CVSSScore:   score,
+				RiskScore:   score,
+				Severity:    severityForScore(score),
+				Confidence:  confidence,
+				Metadata:    buildFindingMetadata(ev, "", result.ID, extractURLsFromLine(ev)),
+			})
+		}
+	}
+	slog.Debug("found vulnerabilities from script", "vuln_count", len(vulns), "script_id", result.ID)
+	return vulns
+}
+
+// scriptVerdict is what an NSE script's output asserts about vulnerability.
+type scriptVerdict int
+
+const (
+	verdictNone          scriptVerdict = iota // no vulnerability verdict
+	verdictNotVulnerable                      // only negated verdicts ("State: NOT VULNERABLE")
+	verdictLikely                             // a hedged verdict ("State: LIKELY VULNERABLE")
+	verdictVulnerable                         // an asserted verdict ("State: VULNERABLE", "VULNERABLE (Exploitable)")
+)
+
+var vulnerableWord = regexp.MustCompile(`(?i)\bvulnerable\b`)
+
+// negatedVerdict matches the words that turn a following "vulnerable" into a
+// negative: "not", "isn't", "likely not", "not likely".
+var negatedVerdict = regexp.MustCompile(`(?i)(\bnot|n't|\bnot\s+likely|\bnever)\s*$`)
+var explicitStateLine = regexp.MustCompile(`(?i)^[\s|_]*State:[\t ]*(.*)$`)
+var verdictHeading = regexp.MustCompile(`(?i)^[\s|_]*((?:NOT |LIKELY )?VULNERABLE)(?: Entries)?:\s*$`)
+var bareVerdictLine = regexp.MustCompile(`^[\s|_]*(NOT |LIKELY )?VULNERABLE\b`)
+var hedgedVerdict = regexp.MustCompile(`(?i)\b(likely|possibly|potentially|may\s+be|might\s+be)\s*$`)
+
+// verdictBlocks splits vulns.lua reports at section headings and at each
+// subsequent entry's title, which appears immediately before its State line.
+func verdictBlocks(output string) (blocks []string, structured bool) {
+	lines := strings.Split(output, "\n")
+	start := 0
+	hasState := false
+	appendBlock := func(end int) {
+		if block := strings.Join(lines[start:end], "\n"); strings.Trim(block, " \t\r\n|_") != "" {
+			blocks = append(blocks, block)
+		}
+		start = end
+	}
+	for i, line := range lines {
+		switch {
+		case verdictHeading.MatchString(line):
+			structured = true
+			appendBlock(i)
+			hasState = false
+		case explicitStateLine.MatchString(line):
+			structured = true
+			if hasState {
+				startOfEntry := i
+				// A title is less indented than its State field. Leave
+				// preceding fields with the entry they describe.
+				prefixLen := func(s string) int { return len(s) - len(strings.TrimLeft(s, " \t|_")) }
+				if title := lines[i-1]; strings.Trim(title, " \t\r|_") != "" && prefixLen(title) < prefixLen(line) {
+					startOfEntry--
+				}
+				appendBlock(startOfEntry)
+			}
+			hasState = true
+		}
+	}
+	appendBlock(len(lines))
+	return blocks, structured
+}
+
+// classifyVerdict prefers explicit states, then structured headings and
+// bare verdicts, then free text. An unknown state has no positive verdict.
+func classifyVerdict(output string) scriptVerdict {
+	lines := strings.Split(output, "\n")
+	var states []string
+	var headings []string
+	for _, line := range lines {
+		if state := explicitStateLine.FindStringSubmatch(line); state != nil {
+			// An unrecognized explicit state still suppresses the heading.
+			states = append(states, bareVerdictLine.FindString(strings.ToUpper(state[1])))
+		} else if heading := verdictHeading.FindStringSubmatch(line); heading != nil {
+			headings = append(headings, heading[1])
+		} else if bareVerdictLine.MatchString(line) {
+			headings = append(headings, bareVerdictLine.FindString(line))
+		}
+	}
+	if len(states) > 0 {
+		lines = states
+	} else if len(headings) > 0 {
+		lines = headings
+	}
+	verdict := verdictNone
+	for _, line := range lines {
+		for _, loc := range vulnerableWord.FindAllStringIndex(line, -1) {
+			before := line[:loc[0]]
+			switch {
+			case negatedVerdict.MatchString(before):
+				if verdict == verdictNone {
+					verdict = verdictNotVulnerable
+				}
+			case hedgedVerdict.MatchString(before):
+				if verdict < verdictLikely {
+					verdict = verdictLikely
+				}
+			default:
+				return verdictVulnerable
 			}
 		}
 	}
-
-	slog.Debug("found vulnerabilities from script", "vuln_count", len(vulns), "script_id", result.ID)
-	return vulns
+	return verdict
 }
 
 // maxEvidenceLen bounds the scanner evidence stored per finding. Findings
@@ -780,40 +846,4 @@ func containsAny(list []string, target string) bool {
 		}
 	}
 	return false
-}
-
-// inferProtocolsFromScripts infers protocols from a list of script names
-// This helps with port selection based on the scripts being run
-func inferProtocolsFromScripts(scripts []string) []string {
-	protocolSet := make(map[string]bool)
-
-	for _, script := range scripts {
-		scriptLower := strings.ToLower(script)
-
-		// Check for common protocol indicators in script names
-		if strings.Contains(scriptLower, "smb") {
-			protocolSet["smb"] = true
-		}
-		if strings.Contains(scriptLower, "http") {
-			protocolSet["http"] = true
-		}
-		if strings.Contains(scriptLower, "ssh") {
-			protocolSet["ssh"] = true
-		}
-		if strings.Contains(scriptLower, "ftp") {
-			protocolSet["ftp"] = true
-		}
-		if strings.Contains(scriptLower, "rdp") || strings.Contains(scriptLower, "3389") {
-			protocolSet["rdp"] = true
-		}
-	}
-
-	// Convert set to slice
-	protocols := make([]string, 0, len(protocolSet))
-	for protocol := range protocolSet {
-		protocols = append(protocols, protocol)
-	}
-
-	// If no specific protocols found, return empty (will use default port range)
-	return protocols
 }

@@ -2,9 +2,12 @@ package nse
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,12 +28,55 @@ type catalogSource struct {
 	Repository string `json:"repository,omitempty"`
 }
 
+type catalogRevision struct {
+	manager *RepoManager
+	commit  string
+}
+
 type catalogScript struct {
 	repository string
 	basePath   string
 	rawID      string
 	script     Script
+	body       string       // repository body at the checked-out commit
+	commit     string       // repository HEAD, "" when unknown
+	manager    *RepoManager // repository that provided the entry
 }
+
+// SyncOptions carries update context into a catalog sync.
+type SyncOptions struct {
+	// PreviousCommits maps a repository directory (filepath.Clean of the path
+	// the catalog uses, BasePath/../<name>) to the commit that was checked out
+	// before the latest update. It lets sync recognise unedited legacy bodies
+	// stored before repoSha256 existed.
+	PreviousCommits map[string]string
+	// FreshRepos marks repository directories that were just fetched from
+	// upstream. Their tree is the newest known content, so the downgrade guard
+	// (which protects newer ValKey bodies from an older baked tree) is skipped.
+	FreshRepos map[string]bool
+}
+
+// SyncReport summarises one catalog sync.
+type SyncReport struct {
+	Added     int      // scripts seeded into ValKey from the repository
+	Updated   int      // unedited scripts replaced by a newer repository body
+	Kept      int      // user-edited (or newer) ValKey bodies kept over the repository
+	Unchanged int      // scripts already equal to the repository body
+	Skipped   int      // invalid manifest entries skipped
+	Failed    int      // scripts whose stored content could not be used
+	SkipNotes []string // one human-readable reason per skipped entry
+	// Removed counts repository scripts removed upstream whose unedited
+	// entry and stored body were deleted from the catalog.
+	Removed int
+	// Retained counts repository scripts removed upstream that were kept
+	// because the user modified their stored body.
+	Retained int
+	// KeptNotes names every script whose user-modified body was kept (over a
+	// newer repository body or after removal upstream).
+	KeptNotes []string
+}
+
+type skippedEntry struct{ repository, id, reason string }
 
 type scriptFile struct{ path, content string }
 
@@ -133,50 +179,121 @@ func entrySource(raw json.RawMessage) (catalogSource, error) {
 }
 
 // collectCatalog validates every repository before publishing any script data.
-// Global script IDs are unique: collisions fail rather than select a random map
-// entry or silently let the last configured repository win.
-func (sm *SyncManager) collectCatalog(repositories *RepositoryList) (map[string]catalogScript, *Manifest, error) {
-	scripts := make(map[string]catalogScript)
+// Repository-level problems (bad name, unreadable manifest) fail the whole
+// sync so a broken checkout never prunes its published entries. Individual
+// manifest entries that are invalid (bad ID, unsafe path, symlink, missing
+// file, duplicate ID) are skipped and reported; the rest of the catalog still
+// syncs. Colliding IDs are all skipped: picking one would be arbitrary.
+func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *RepositoryList, revisions map[string]catalogRevision) (scripts map[string]catalogScript, first *Manifest, skipped map[string]bool, notes []skippedEntry, err error) {
+	scripts = make(map[string]catalogScript)
+	skipped = make(map[string]bool)
+	conflicted := make(map[string]bool)
 	seen := make(map[string]bool)
-	var first *Manifest
 	for _, repo := range repositories.Repositories {
 		if repo.Name == "" || repo.Name == "." || repo.Name == ".." || filepath.Base(repo.Name) != repo.Name || strings.Contains(repo.Name, `\`) {
-			return nil, nil, fmt.Errorf("invalid repository name %q", repo.Name)
+			return nil, nil, nil, nil, fmt.Errorf("invalid repository name %q", repo.Name)
 		}
 		if seen[repo.Name] {
-			return nil, nil, fmt.Errorf("duplicate repository name %q", repo.Name)
+			return nil, nil, nil, nil, fmt.Errorf("duplicate repository name %q", repo.Name)
 		}
 		seen[repo.Name] = true
-		repoPath := filepath.Join(sm.repoManager.BasePath, "..", repo.Name)
+		repoPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", repo.Name))
 		manager := NewRepoManager(repoPath, repo.URL)
+		manager.runGit = sm.repoManager.runGit
 		if !manager.isGitRepo() {
-			return nil, nil, fmt.Errorf("repository %q is not a git repository at %q", repo.Name, repoPath)
+			return nil, nil, nil, nil, fmt.Errorf("repository %q is not a git repository at %q", repo.Name, repoPath)
 		}
-		manifest, err := manager.GetManifest()
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get manifest from repository %q: %w", repo.Name, err)
+		manifest, manifestErr := manager.GetManifest()
+		if manifestErr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to get manifest from repository %q: %w", repo.Name, manifestErr)
 		}
 		if manifest.Scripts == nil {
-			return nil, nil, fmt.Errorf("repository %q has no scripts object", repo.Name)
+			return nil, nil, nil, nil, fmt.Errorf("repository %q has no scripts object", repo.Name)
 		}
 		if first == nil {
 			first = manifest
 		}
-		for id, script := range manifest.Scripts {
+		commit, _ := manager.HeadCommit(ctx)
+		revisions[repo.Name] = catalogRevision{manager: manager, commit: commit}
+		ids := make([]string, 0, len(manifest.Scripts))
+		for id := range manifest.Scripts {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			script := manifest.Scripts[id]
 			canonical := templates.CanonicalScriptID(id)
-			if !catalogIDPattern.MatchString(canonical) || templates.CanonicalScriptID(canonical) != canonical {
-				return nil, nil, fmt.Errorf("repository %q has empty script ID", repo.Name)
+			validID := catalogIDPattern.MatchString(canonical) && templates.CanonicalScriptID(canonical) == canonical
+			skip := func(reason string) {
+				if validID {
+					skipped[canonical] = true
+				}
+				notes = append(notes, skippedEntry{repository: repo.Name, id: id, reason: reason})
+			}
+			if !validID {
+				skip("invalid script ID")
+				continue
+			}
+			if conflicted[canonical] {
+				skip("duplicate canonical script ID")
+				continue
 			}
 			if other, exists := scripts[canonical]; exists {
-				return nil, nil, fmt.Errorf("duplicate canonical script ID %q in repositories %q and %q", canonical, other.repository, repo.Name)
+				delete(scripts, canonical)
+				conflicted[canonical] = true
+				notes = append(notes, skippedEntry{repository: other.repository, id: other.rawID, reason: fmt.Sprintf("duplicate canonical script ID %q (also %q in %q)", canonical, id, repo.Name)})
+				skip(fmt.Sprintf("duplicate canonical script ID %q (also %q in %q)", canonical, other.rawID, other.repository))
+				continue
 			}
-			if _, err := safeScriptPath(repoPath, script.Path); err != nil {
-				return nil, nil, fmt.Errorf("repository %q script %q: %w", repo.Name, id, err)
+			if pathErr := catalogScriptPath(script.Path); pathErr != nil {
+				skip(pathErr.Error())
+				continue
 			}
-			scripts[canonical] = catalogScript{repository: repo.Name, basePath: repoPath, rawID: id, script: script}
+			path, pathErr := safeScriptPath(repoPath, script.Path)
+			if pathErr != nil {
+				skip(pathErr.Error())
+				continue
+			}
+			info, statErr := os.Lstat(path)
+			if statErr != nil || !info.Mode().IsRegular() {
+				skip(fmt.Sprintf("script file %q is missing or not a regular file", script.Path))
+				continue
+			}
+			var data []byte
+			var readErr error
+			if commit != "" {
+				data, readErr = manager.FileAtCommit(ctx, commit, script.Path)
+			} else {
+				data, readErr = os.ReadFile(path)
+			}
+			if readErr != nil || strings.TrimSpace(string(data)) == "" {
+				skip(fmt.Sprintf("script file %q is unreadable or empty", script.Path))
+				continue
+			}
+			scripts[canonical] = catalogScript{repository: repo.Name, basePath: repoPath, rawID: id, script: script, body: string(data), commit: commit, manager: manager}
 		}
 	}
-	return scripts, first, nil
+	return scripts, first, skipped, notes, nil
+}
+
+// catalogScriptPath limits catalog sync to NSE files under nse/ (the
+// sirius-scripts layout) or the legacy scripts/ layout: the cleaned path
+// must be nse/<...>.nse or scripts/<...>.nse with no .git component, so the
+// sync can never read or write repository metadata or arbitrary files.
+func catalogScriptPath(path string) error {
+	clean := filepath.ToSlash(filepath.Clean(path))
+	for _, prefix := range []string{"nse/", "scripts/"} {
+		if !strings.HasPrefix(clean, prefix) || !strings.HasSuffix(clean, ".nse") || len(clean) <= len(prefix+".nse") {
+			continue
+		}
+		for _, component := range strings.Split(clean, "/") {
+			if strings.EqualFold(component, ".git") {
+				return fmt.Errorf("script path %q enters .git", path)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("script path %q must be nse/<name>.nse or scripts/<name>.nse", path)
 }
 
 func safeScriptPath(base, path string) (string, error) {
@@ -207,47 +324,56 @@ func safeScriptPath(base, path string) (string, error) {
 	return filepath.Join(base, clean), nil
 }
 
-func (sm *SyncManager) syncCatalog(ctx context.Context) error {
+func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncReport, error) {
 	updater, err := atomicUpdater(sm.kvStore)
 	if err != nil {
-		return err
+		return SyncReport{}, err
 	}
 	for attempt := 0; attempt < catalogAttempts; attempt++ {
+		var report SyncReport
 		if err := ctx.Err(); err != nil {
-			return err
+			return report, err
 		}
 		if _, err := sm.loadRepositories(ctx); err != nil {
-			return err
+			return report, err
 		}
 		repoRaw, err := readCatalogValue(ctx, sm.kvStore, ValKeyRepoManifestKey)
 		if err != nil {
-			return err
+			return report, err
 		}
 		if repoRaw == nil {
 			continue
 		}
 		var repositories RepositoryList
 		if err := json.Unmarshal([]byte(*repoRaw), &repositories); err != nil || repositories.Repositories == nil {
-			return fmt.Errorf("invalid NSE repository list")
+			return report, fmt.Errorf("invalid NSE repository list")
 		}
 		migratingDefault := false
 		for i, repo := range repositories.Repositories {
 			if repo.Name == legacyNSERepoName && strings.TrimSuffix(repo.URL, ".git") == strings.TrimSuffix(legacyNSERepoURL, ".git") {
+				// Only migrate when the replacement checkout is installed;
+				// otherwise keep serving the legacy checkout instead of
+				// pointing the catalog at a missing repository.
+				replacementPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", defaultNSERepoName))
+				if !NewRepoManager(replacementPath, DefaultNSERepoURL).isGitRepo() {
+					continue
+				}
 				repositories.Repositories[i] = Repository{Name: defaultNSERepoName, URL: DefaultNSERepoURL}
 				migratingDefault = true
 			}
 		}
-		candidates, first, err := sm.collectCatalog(&repositories)
+		revisions := make(map[string]catalogRevision, len(repositories.Repositories))
+		candidates, first, skipped, notes, err := sm.collectCatalog(ctx, &repositories, revisions)
 		if err != nil {
-			return err
+			return report, err
 		}
 		manifestRaw, err := readCatalogValue(ctx, sm.kvStore, ValKeyManifestKey)
 		if err != nil {
-			return fmt.Errorf("read NSE manifest: %w", err)
+			return report, fmt.Errorf("read NSE manifest: %w", err)
 		}
 		root, entries, ids, deleted, err := readCatalog(manifestRaw)
 		if err != nil {
-			return err
+			return report, err
 		}
 		expected := map[string]*string{ValKeyRepoManifestKey: repoRaw, ValKeyManifestKey: manifestRaw}
 		updates := make(map[string]*string)
@@ -257,26 +383,61 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 		// Prune only entries explicitly owned by the scanner. Legacy/custom entries
 		// and all content envelopes survive removal from a repository; retained
 		// content may be a user override, so repository sync never deletes it.
+		// Entries skipped as invalid this cycle are left exactly as published.
 		for id, rawID := range ids {
+			if skipped[id] {
+				continue
+			}
 			source, err := entrySource(entries[rawID])
 			if err != nil {
-				return fmt.Errorf("script %q: %w", id, err)
+				return report, fmt.Errorf("script %q: %w", id, err)
 			}
 			candidate, found := candidates[id]
 			if source.Type == "repository" && (!found || candidate.repository != source.Repository) {
-				// Ownership transfer is allowed when a repository is replaced
-				// in nse:repo-manifest: the add/update loop below re-homes the
-				// entry under the new repository while readCandidateContent
-				// still sees the legacy ids[id] body. Simultaneous duplicate
-				// IDs across two configured repositories are already rejected
-				// by collectCatalog before this loop runs, and readCatalog
-				// rejects any ID present in both scripts and deletedScripts,
-				// so continuing here cannot resurrect a deleted entry.
 				if found {
+					// Ownership transfer is allowed when a repository is replaced
+					// in nse:repo-manifest: the add/update loop below re-homes the
+					// entry under the new repository while readCandidateContent
+					// still sees the previous owner's body. Simultaneous duplicate
+					// IDs across configured repositories are skipped by
+					// collectCatalog, and readCatalog rejects any ID present in
+					// both scripts and deletedScripts, so continuing here cannot
+					// resurrect a deleted entry.
+					continue
+				}
+				if _, configured := revisions[source.Repository]; !configured && len(repositories.Repositories) > 0 {
+					// The owning repository was replaced or removed while other
+					// repositories remain configured: prune the entry but preserve
+					// its stored body, which may be a user override.
+					delete(entries, rawID)
+					delete(ids, id)
+					report.Removed++
+					continue
+				}
+				// Removed upstream within a still-configured repository (or no
+				// repository remains configured): drop the entry and its
+				// unedited body; keep (and report) a body the user modified.
+				removal, err := sm.removedUpstream(ctx, id, rawID, entries[rawID], source, revisions[source.Repository], opts, expected)
+				if err != nil {
+					return report, fmt.Errorf("script %q: %w", id, err)
+				}
+				if removal.skip {
+					continue
+				}
+				if removal.keep {
+					report.Retained++
+					report.KeptNotes = append(report.KeptNotes, id)
+					if removal.path != "" && removal.body != "" {
+						files = append(files, scriptFile{path: removal.path, content: removal.body})
+					}
 					continue
 				}
 				delete(entries, rawID)
 				delete(ids, id)
+				if removal.contentKey != "" {
+					updates[removal.contentKey] = nil
+				}
+				report.Removed++
 			}
 		}
 		sorted := make([]string, 0, len(candidates))
@@ -292,54 +453,72 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 			key := templates.NseScriptKey(id)
 			content, contentKey, err := sm.readCandidateContent(ctx, id, []string{candidate.rawID, ids[id]}, expected)
 			if err != nil {
-				return fmt.Errorf("read script %q: %w", id, err)
+				return report, fmt.Errorf("read script %q: %w", id, err)
 			}
 			var body string
 			if content != nil {
 				body, err = extractScriptContent(*content)
+				if err != nil {
+					report.Failed++
+					failures = append(failures, fmt.Errorf("repository %q script %q: %w", candidate.repository, id, err))
+					continue
+				}
+				// Migrate a legacy body only after validation and in the same CAS
+				// as its canonical destination and the catalog publication.
+				if contentKey != key {
+					updates[key] = content
+					updates[contentKey] = nil
+				}
+				decision := precedenceKeepStored
+				if body == candidate.body {
+					decision = precedenceUnchanged
+				}
+				// Explicitly custom-owned entries never take repository content.
+				// Unmarked legacy entries do, under the same edit detection.
+				if rawID, exists := ids[id]; !exists || entryOwnedByRepository(entries[rawID]) {
+					decision = sm.repositoryPrecedence(ctx, candidate, *content, body, opts)
+				}
+				switch decision {
+				case precedenceTakeRepository, precedenceStamp:
+					refreshed, envelopeErr := repositoryEnvelope(*content, candidate, decision == precedenceTakeRepository)
+					if envelopeErr != nil {
+						return report, envelopeErr
+					}
+					updates[key] = &refreshed
+					if decision == precedenceTakeRepository {
+						body = candidate.body
+						report.Updated++
+					} else {
+						report.Unchanged++
+					}
+				case precedenceKeepStored:
+					report.Kept++
+					report.KeptNotes = append(report.KeptNotes, id)
+				default:
+					report.Unchanged++
+				}
 			} else {
 				// A missing custom/legacy body is not permission to replace it
 				// with an unrelated repository script sharing the same ID.
 				if rawID, exists := ids[id]; exists {
 					source, sourceErr := entrySource(entries[rawID])
 					if sourceErr != nil {
-						return sourceErr
+						return report, sourceErr
 					}
 					if source.Type != "repository" {
+						report.Failed++
 						failures = append(failures, fmt.Errorf("repository %q script %q: custom or unclassified content is missing", candidate.repository, id))
 						continue
 					}
 				}
-				path, pathErr := safeScriptPath(candidate.basePath, candidate.script.Path)
-				if pathErr != nil {
-					return pathErr
+				body = candidate.body
+				record, marshalErr := json.Marshal(ScriptContent{Content: body, Metadata: Metadata{Author: "System", Tags: []string{candidate.script.Protocol}, Description: fmt.Sprintf("NSE script for %s protocol", candidate.script.Protocol)}, UpdatedAt: time.Now().Unix(), RepoSHA256: bodyDigest(body), RepoCommit: candidate.commit})
+				if marshalErr != nil {
+					return report, marshalErr
 				}
-				var data []byte
-				data, err = os.ReadFile(path)
-				if err == nil {
-					body = string(data)
-					if strings.TrimSpace(body) == "" {
-						err = fmt.Errorf("local script is empty")
-					}
-				}
-				if err == nil {
-					record, marshalErr := json.Marshal(ScriptContent{Content: body, Metadata: Metadata{Author: "System", Tags: []string{candidate.script.Protocol}, Description: fmt.Sprintf("NSE script for %s protocol", candidate.script.Protocol)}, UpdatedAt: time.Now().Unix()})
-					if marshalErr != nil {
-						return marshalErr
-					}
-					value := string(record)
-					updates[key] = &value
-				}
-			}
-			if err != nil {
-				failures = append(failures, fmt.Errorf("repository %q script %q: %w", candidate.repository, id, err))
-				continue
-			}
-			// Migrate a legacy body only after validation and in the same CAS
-			// as its canonical destination and the catalog publication.
-			if content != nil && contentKey != key {
-				updates[key] = content
-				updates[contentKey] = nil
+				value := string(record)
+				updates[key] = &value
+				report.Added++
 			}
 			rawID, exists := ids[id]
 			entry := make(map[string]json.RawMessage)
@@ -348,7 +527,7 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 				entry, _ = catalogObject(entries[rawID], "script")
 				source, err = entrySource(entries[rawID])
 				if err != nil {
-					return err
+					return report, err
 				}
 			}
 			// Never reinterpret protocol or content flags as ownership. An unmarked
@@ -360,7 +539,7 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 				}
 				raw, err := json.Marshal(entry)
 				if err != nil {
-					return err
+					return report, err
 				}
 				if exists {
 					delete(entries, rawID)
@@ -369,17 +548,17 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 			}
 			path, err := safeScriptPath(candidate.basePath, candidate.script.Path)
 			if err != nil {
-				return err
+				return report, err
 			}
 			files = append(files, scriptFile{path: path, content: body})
 		}
 		if migratingDefault {
 			if err := errors.Join(failures...); err != nil {
-				return fmt.Errorf("validate replacement NSE catalog: %w", err)
+				return report, fmt.Errorf("validate replacement NSE catalog: %w", err)
 			}
 			repositoryJSON, err := json.Marshal(repositories)
 			if err != nil {
-				return err
+				return report, err
 			}
 			value := string(repositoryJSON)
 			updates[ValKeyRepoManifestKey] = &value
@@ -391,29 +570,208 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 		}
 		root["scripts"], err = json.Marshal(entries)
 		if err != nil {
-			return err
+			return report, err
 		}
 		data, err := json.Marshal(root)
 		if err != nil {
-			return err
+			return report, err
 		}
 		value := string(data)
 		updates[ValKeyManifestKey] = &value
 		committed, err := updater.CompareAndSwapValues(ctx, expected, updates)
 		if err != nil {
-			return fmt.Errorf("publish NSE catalog: %w", err)
+			return report, fmt.Errorf("publish NSE catalog: %w", err)
 		}
 		if !committed {
 			continue
 		} // A UI edit/delete or repository change won. Reread.
+		for _, note := range notes {
+			slog.Warn("Skipping invalid NSE manifest entry", "repository", note.repository, "script_id", note.id, "reason", note.reason)
+			report.SkipNotes = append(report.SkipNotes, fmt.Sprintf("%s/%s: %s", note.repository, note.id, note.reason))
+		}
+		report.Skipped = len(notes)
+		sort.Strings(report.KeptNotes)
 		for _, file := range files {
 			if err := writeScriptFile(file.path, file.content); err != nil {
 				failures = append(failures, err)
 			}
 		}
-		return errors.Join(failures...)
+		return report, errors.Join(failures...)
 	}
-	return fmt.Errorf("NSE catalog changed during synchronization; retry later")
+	return SyncReport{}, fmt.Errorf("NSE catalog changed during synchronization; retry later")
+}
+
+// upstreamRemoval is the disposition of a repository-owned catalog entry
+// whose script no longer exists upstream.
+type upstreamRemoval struct {
+	skip       bool   // the installed revision may predate this entry
+	keep       bool   // the stored body was modified by the user
+	contentKey string // key holding the stored body ("" when none)
+	body       string // stored body, for keeping a kept script runnable
+	path       string // safe on-disk path for a kept body ("" when unsafe)
+}
+
+// removedUpstream decides whether a repository-owned entry removed upstream
+// is unedited (removed with its body) or user-modified (kept). A body is
+// unedited when it still hashes to the envelope's repoSha256, or, for legacy
+// envelopes without a hash, when it equals the file at the commit checked out
+// before this update. A body that cannot be classified is kept.
+func (sm *SyncManager) removedUpstream(ctx context.Context, id, rawID string, entry json.RawMessage, source catalogSource, revision catalogRevision, opts SyncOptions, expected map[string]*string) (upstreamRemoval, error) {
+	var removal upstreamRemoval
+	content, contentKey, err := sm.readCandidateContent(ctx, id, []string{rawID}, expected)
+	if err != nil {
+		return removal, err
+	}
+	if content == nil {
+		return removal, nil
+	}
+	removal.contentKey = contentKey
+	var meta struct {
+		RepoSHA256 string `json:"repoSha256"`
+		RepoCommit string `json:"repoCommit"`
+	}
+	if strings.HasPrefix(strings.TrimSpace(*content), "{") {
+		_ = json.Unmarshal([]byte(*content), &meta)
+	}
+	repoPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", source.Repository))
+	if revision.manager != nil && repositoryMayBeOlder(ctx, revision.manager, meta.RepoCommit, revision.commit, opts.FreshRepos[repoPath]) {
+		removal.skip = true
+		return removal, nil
+	}
+	body, err := extractScriptContent(*content)
+	if err != nil {
+		removal.keep = true
+		return removal, nil
+	}
+	var fields struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(entry, &fields)
+	unedited := false
+	switch {
+	case meta.RepoSHA256 != "":
+		unedited = bodyDigest(body) == meta.RepoSHA256
+	case opts.PreviousCommits[repoPath] != "" && catalogScriptPath(fields.Path) == nil:
+		manager := NewRepoManager(repoPath, "")
+		manager.runGit = sm.repoManager.runGit
+		old, readErr := manager.FileAtCommit(ctx, opts.PreviousCommits[repoPath], fields.Path)
+		unedited = readErr == nil && string(old) == body
+	}
+	if unedited {
+		return removal, nil
+	}
+	removal.keep, removal.body = true, body
+	if catalogScriptPath(fields.Path) == nil && filepath.Base(repoPath) == source.Repository {
+		if path, pathErr := safeScriptPath(repoPath, fields.Path); pathErr == nil {
+			removal.path = path
+		}
+	}
+	return removal, nil
+}
+
+type precedence int
+
+const (
+	precedenceUnchanged      precedence = iota // stored body equals the repository body
+	precedenceStamp                            // equal body; record the repository hash
+	precedenceTakeRepository                   // unedited stored body; take the new repository body
+	precedenceKeepStored                       // user edit (or newer stored body); keep it
+)
+
+func entryOwnedByRepository(raw json.RawMessage) bool {
+	source, err := entrySource(raw)
+	return err == nil && (source.Type == "" || source.Type == "repository")
+}
+
+func bodyDigest(body string) string {
+	sum := sha256.Sum256([]byte(body))
+	return hex.EncodeToString(sum[:])
+}
+
+// repositoryPrecedence decides whether a stored script body or the checked-out
+// repository body wins. The rule (documented in README.md):
+//
+//  1. Equal bodies: nothing to do (the envelope is stamped with the repository
+//     hash so later updates can recognise it as unedited).
+//  2. The envelope carries repoSha256 and the stored body still hashes to it:
+//     the user never edited it, so the repository body wins.
+//  3. Legacy envelope without repoSha256: the stored body is unedited only if
+//     it equals the file at the commit checked out before this update
+//     (git show <old>:<path>); then the repository body wins.
+//  4. Anything else is a user edit and is kept, exactly as before.
+//
+// Downgrade guard: when the stored body came from a repository commit that is
+// not an ancestor of the checked-out tree (for example a recreated container
+// that could not fetch and still has the older baked tree), the stored body is
+// kept unless the tree was just fetched from upstream.
+func (sm *SyncManager) repositoryPrecedence(ctx context.Context, candidate catalogScript, raw, stored string, opts SyncOptions) precedence {
+	var meta struct {
+		RepoSHA256 string `json:"repoSha256"`
+		RepoCommit string `json:"repoCommit"`
+	}
+	isEnvelope := strings.HasPrefix(strings.TrimSpace(raw), "{")
+	if isEnvelope {
+		_ = json.Unmarshal([]byte(raw), &meta)
+	}
+	repoDigest := bodyDigest(candidate.body)
+	if stored == candidate.body {
+		if isEnvelope && meta.RepoSHA256 != repoDigest {
+			return precedenceStamp
+		}
+		return precedenceUnchanged
+	}
+	unedited := false
+	if meta.RepoSHA256 != "" {
+		unedited = bodyDigest(stored) == meta.RepoSHA256
+	} else if previous := opts.PreviousCommits[filepath.Clean(candidate.basePath)]; previous != "" && candidate.manager != nil {
+		old, err := candidate.manager.FileAtCommit(ctx, previous, candidate.script.Path)
+		unedited = err == nil && string(old) == stored
+	}
+	if !unedited {
+		return precedenceKeepStored
+	}
+	if repositoryMayBeOlder(ctx, candidate.manager, meta.RepoCommit, candidate.commit, opts.FreshRepos[candidate.basePath]) {
+		return precedenceKeepStored
+	}
+	return precedenceTakeRepository
+}
+
+func repositoryMayBeOlder(ctx context.Context, manager *RepoManager, stored, installed string, fresh bool) bool {
+	if stored == "" || installed == "" || stored == installed || fresh {
+		return false
+	}
+	ok, err := manager.IsAncestor(ctx, stored, installed)
+	return err != nil || !ok
+}
+
+// repositoryEnvelope records the repository body hash (and, when replace is
+// set, the new body) while preserving every other stored field.
+func repositoryEnvelope(raw string, candidate catalogScript, replace bool) (string, error) {
+	now := time.Now().Unix()
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		record, err := catalogObject([]byte(trimmed), "script content")
+		if err != nil {
+			return "", err
+		}
+		record["repoSha256"], _ = json.Marshal(bodyDigest(candidate.body))
+		if candidate.commit != "" {
+			record["repoCommit"], _ = json.Marshal(candidate.commit)
+		} else {
+			delete(record, "repoCommit")
+		}
+		if replace {
+			record["content"], _ = json.Marshal(candidate.body)
+			record["updatedAt"], _ = json.Marshal(now)
+			if _, ok := record["updated_at"]; ok {
+				record["updated_at"] = record["updatedAt"]
+			}
+		}
+		data, err := json.Marshal(record)
+		return string(data), err
+	}
+	data, err := json.Marshal(ScriptContent{Content: candidate.body, Metadata: Metadata{Author: "System", Tags: []string{candidate.script.Protocol}, Description: fmt.Sprintf("NSE script for %s protocol", candidate.script.Protocol)}, UpdatedAt: now, RepoSHA256: bodyDigest(candidate.body), RepoCommit: candidate.commit})
+	return string(data), err
 }
 
 // Readers see either the old or complete new file, never a truncated script.

@@ -14,9 +14,9 @@ func TestHostSerialization(t *testing.T) {
 
 	// Create a test host with ports and vulnerabilities
 	host := sirius.Host{
-		IP:       "192.168.1.1",
-		Hostname: "test-host",
-		OS:       "Linux",
+		IP:        "192.168.1.1",
+		Hostname:  "test-host",
+		OS:        "Linux",
 		OSVersion: "Ubuntu 22.04",
 		Ports: []sirius.Port{
 			{Number: 22, Protocol: "tcp", State: "open"},
@@ -171,12 +171,12 @@ func TestComplexHostSerialization(t *testing.T) {
 
 	// Create a host with lots of data
 	host := sirius.Host{
-		IP:        "10.0.0.1",
-		Hostname:  "complex-test-host.local",
-		OS:        "Linux",
-		OSVersion: "Ubuntu 22.04 LTS",
-		HID:       "host-12345",
-		Ports:     make([]sirius.Port, 0, 100),
+		IP:              "10.0.0.1",
+		Hostname:        "complex-test-host.local",
+		OS:              "Linux",
+		OSVersion:       "Ubuntu 22.04 LTS",
+		HID:             "host-12345",
+		Ports:           make([]sirius.Port, 0, 100),
 		Vulnerabilities: make([]sirius.Vulnerability, 0, 50),
 	}
 
@@ -227,8 +227,3 @@ func TestComplexHostSerialization(t *testing.T) {
 	}
 	t.Logf("✅ Vulnerabilities in JSON: %d", len(vulnsArray))
 }
-
-
-
-
-

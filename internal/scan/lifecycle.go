@@ -44,9 +44,11 @@ func (sm *ScanManager) executionSnapshot(ctx context.Context, scanID string, opt
 		ctx: ctx, currentScanID: scanID, admittedScanPlan: plan,
 		toolFactory: factory, workerPool: sm.workerPool,
 		scanUpdater: sm.scanUpdater,
-		kvStore: sm.kvStore, apiBaseURL: sm.apiBaseURL,
+		kvStore:     sm.kvStore, apiBaseURL: sm.apiBaseURL,
 		scopedIngestURL: sm.scopedIngestURL, subjectID: sm.subjectID,
 		apiHTTPClient: sm.apiHTTPClient, logger: sm.logger,
+		scribe: sm.scribe, modules: sm.moduleState(),
+		targetHostnames: sm.targetHostnames,
 	}
 }
 
@@ -223,7 +225,8 @@ func (sm *ScanManager) finishKeyedRun() {
 	}
 	c := sm.coordinator
 	c.scanMutex.Lock()
-	if c.keyedRuns[sm.currentScanID] == sm {
+	// A per-host snapshot shares the registered run's cancellation context.
+	if registered := c.keyedRuns[sm.currentScanID]; registered != nil && registered.ctx == sm.ctx {
 		delete(c.keyedRuns, sm.currentScanID)
 	}
 	c.scanMutex.Unlock()
@@ -258,6 +261,7 @@ func (sm *ScanManager) forHostPorts(portList string) *ScanManager {
 	}
 	run := sm.executionSnapshot(sm.ctx, sm.currentScanID, options)
 	run.cancel = sm.cancel
+	run.coordinator = sm.coordinator
 	return run
 }
 

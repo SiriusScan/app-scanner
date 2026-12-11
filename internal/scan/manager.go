@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
+	"github.com/SiriusScan/app-scanner/internal/scribe"
+	"github.com/SiriusScan/app-scanner/modules/nmap"
 	"github.com/SiriusScan/go-api/sirius"
 	"github.com/SiriusScan/go-api/sirius/infraauth"
 	"github.com/SiriusScan/go-api/sirius/postgres/models"
@@ -105,6 +107,17 @@ type ScanManager struct {
 	isCancelling     bool               // Flag to indicate cancellation in progress
 	keyedRuns        map[string]*ScanManager
 	coordinator      *ScanManager
+
+	// Runtime module-repository updates (module_sync.go).
+	modules     *moduleChannel
+	modulesOnce sync.Once
+
+	// Scribe module catalog and engine, shared by run snapshots; nil disables Scribe.
+	scribe *scribeRuntime
+
+	// targetHostnames maps resolved IPs back to their original DNS target names
+	// so Scribe sends proper HTTP Host headers and TLS SNI.
+	targetHostnames map[string]string
 }
 
 // SourcedHostRequest represents the request structure for source-aware API submissions
@@ -151,7 +164,10 @@ func NewScanManager(kvStore store.KVStore, toolFactory *ScanToolFactory, updater
 		scanStrategies: map[string]ScanStrategy{
 			"nmap": &NmapStrategy{},
 		},
+		scribe: newScribeRuntime(kvStore),
 	}
+
+	sm.wireScribeModuleSync()
 
 	// Create and start the worker pool with 10 workers
 	sm.workerPool = NewWorkerPool(DEFAULT_WORKERS, sm)
@@ -191,6 +207,11 @@ func (sm *ScanManager) detectScannerVersion(toolName string) string {
 	case "ping++":
 		slog.Debug("ping++ is a library; no CLI version to detect")
 		return "embedded"
+	case scribe.SourceName:
+		if sm.scribe != nil && sm.scribe.runner != nil {
+			return sm.scribe.runner.SourceVersion()
+		}
+		return scribe.EngineVersion()
 	default:
 		slog.Debug("No version detection available for tool", "tool_name", toolName)
 		return "unknown"
@@ -267,7 +288,7 @@ func (sm *ScanManager) submitHostWithSource(host sirius.Host, toolName string, r
 	outcome := inventoryReportLocalError
 	defer func() {
 		reports[outcome]++
-		if sm.subjectID != "" && resultErr != nil {
+		if sm.subjectID != "" && resultErr != nil && toolName != scribe.SourceName {
 			sm.updateScanStatusWithInventory("failed", *reports)
 		}
 	}()
@@ -353,15 +374,12 @@ func (sm *ScanManager) submitFingerprintResult(ip string, result FingerprintResu
 // unavailable at startup or drops the connection later, the listener will
 // automatically reconnect with exponential backoff instead of crashing.
 func (sm *ScanManager) ListenForScans() {
-	// Sync NSE scripts before starting to listen for scans
-	if err := sm.nseSync.Sync(sm.ctx); err != nil {
-		slog.Warn("Failed to sync NSE scripts", "error", err)
-	}
-
-	// Initialize system templates
-	if err := sm.templateManager.InitializeSystemTemplates(sm.ctx); err != nil {
-		slog.Warn("Failed to initialize system templates", "error", err)
-	}
+	// Update the module repository (waiting at most moduleStartupWait for the
+	// first fetch, never fatal), sync NSE scripts, initialize system
+	// templates and run module hooks; then keep checking on NSE_SYNC_INTERVAL
+	// and sync_modules. A slow first fetch finishes in the background while
+	// scans run on the installed revision.
+	sm.startModuleChannel(sm.ctx)
 
 	queue.ListenWithRetry(sm.ctx, "scan", sm.handleMessage)
 }
@@ -412,7 +430,7 @@ func (sm *ScanManager) handleScanMessage(scanMsg ScanMessage, lookup templateLoo
 		"scan_types":    scanMsg.Options.ScanTypes,
 	})
 
-	plan, err := resolveScanPlan(sm.ctx, scanMsg.Options, lookup)
+	plan, err := resolveScanPlanWithModules(sm.ctx, scanMsg.Options, lookup, sm.scribeResolver(), sm.moduleState().gate)
 	if err != nil {
 		if !sm.cancelAdmissionIfNeeded(err) {
 			sm.logger.LogScanError(scanMsg.ID, "template_resolution", "template_admission_failed", "Failed to admit scan plan", err)
@@ -423,9 +441,15 @@ func (sm *ScanManager) handleScanMessage(scanMsg ScanMessage, lookup templateLoo
 	sm.admittedScanPlan = plan
 
 	sm.logger.LogScanEvent(scanMsg.ID, "scan_plan_admitted", "Scan plan resolved", map[string]interface{}{
-		"template_id": plan.currentScanOptions.TemplateID,
-		"plan_digest": plan.digest,
+		"template_id":     plan.currentScanOptions.TemplateID,
+		"plan_digest":     plan.digest,
+		"nse_scripts":     len(plan.scriptSelection),
+		"scribe_modules":  append([]string(nil), plan.scribeSelection...),
+		"dropped_nse":     append([]string(nil), plan.droppedNSE...),
+		"dropped_scribe":  append([]string(nil), plan.droppedScribe...),
+		"default_modules": plan.includeDefaultModules,
 	})
+	logModuleSelection(scanMsg.ID, plan)
 	if plan.agentOnly {
 		sm.cancel()
 		sm.finishKeyedRun()
@@ -478,19 +502,31 @@ func (sm *ScanManager) validateScanMessage(msg *ScanMessage) error {
 	return nil
 }
 
-// prepareScanTargets validates the complete request before any work is queued.
+// prepareScanTargets resolves every target before work is queued. Individual
+// target resolution failures are logged as warnings so valid targets still scan;
+// an error is returned only when zero target IPs could be resolved.
 func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 	seen := make(map[string]bool)
+	hostnames := make(map[string]string)
 	var ips []string
+	var lastErr error
 	for _, target := range targets {
 		if err := sm.ctx.Err(); err != nil {
 			return nil, err
 		}
 		expanded, err := sm.prepareTarget(target)
 		if err != nil {
-			return nil, fmt.Errorf("target %q: %w", target.Value, err)
+			slog.Warn("Skipping target that could not be resolved; continuing with remaining targets",
+				"target", target.Value, "type", target.Type, "error", err)
+			lastErr = fmt.Errorf("target %q: %w", target.Value, err)
+			continue
 		}
 		for _, ip := range expanded {
+			if target.Type == DNSName {
+				if _, exists := hostnames[ip]; !exists {
+					hostnames[ip] = strings.TrimSpace(target.Value)
+				}
+			}
 			if !seen[ip] {
 				seen[ip] = true
 				ips = append(ips, ip)
@@ -498,7 +534,13 @@ func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 		}
 	}
 	if len(ips) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
 		return nil, fmt.Errorf("no target IPs resolved")
+	}
+	if len(hostnames) > 0 {
+		sm.targetHostnames = hostnames
 	}
 	return ips, nil
 }
@@ -565,7 +607,12 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 
 	// PHASE 0: Fingerprinting (ping++ - host liveness and OS detection)
 	// Uses ping++ for ICMP/TCP probing and TTL-based OS detection.
-	// Discovered hosts are immediately submitted to the API for real-time visibility.
+	// Failures or non-responsive ICMP probes are logged as warnings and never
+	// abort port enumeration, nmap, or Scribe phases on this or other hosts.
+	hasFollowupPhases := contains(sm.currentScanOptions.ScanTypes, "enumeration") ||
+		contains(sm.currentScanOptions.ScanTypes, "port_scan") ||
+		contains(sm.currentScanOptions.ScanTypes, "vulnerability")
+	hostAlive := false
 	if contains(sm.currentScanOptions.ScanTypes, "fingerprint") {
 		slog.Debug("Phase 0: Fingerprinting scan", "ip", ip)
 		startTime := time.Now()
@@ -574,21 +621,21 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		duration := time.Since(startTime)
 
 		if err != nil {
-			slog.Error("Fingerprinting failed", "ip", ip, "error", err)
-			if ctx.Err() == nil {
-				sm.updateScanStatusWithInventory("failed", reports)
-			}
+			slog.Warn("Fingerprinting failed; continuing scan pipeline", "ip", ip, "error", err)
 			sm.logger.LogToolExecution(sm.currentScanID, ip, "ping++", duration, false, map[string]interface{}{
 				"error": err.Error(),
 			})
 		} else if !result.IsAlive {
-			slog.Warn("Host appears to be down, skipping further scans", "ip", ip)
 			sm.logger.LogToolExecution(sm.currentScanID, ip, "ping++", duration, true, map[string]interface{}{
 				"is_alive": false,
 			})
-			slog.Debug("Scan completed for host down", "ip", ip)
-			return
+			if !hasFollowupPhases {
+				slog.Warn("Host did not respond to fingerprint probes", "ip", ip)
+				return
+			}
+			slog.Warn("Host did not respond to fingerprint probes; continuing with remaining scan phases", "ip", ip)
 		} else {
+			hostAlive = true
 			slog.Debug("Fingerprint result", "host", ip, "alive", result.IsAlive, "os", result.OSFamily, "ttl", result.TTL)
 
 			// Log tool execution success
@@ -655,17 +702,17 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 	}
 
 	var discoveredPorts []int
+	enumFailed := false
 
 	// PHASE 1: Port Enumeration (Naabu - fast, accurate port discovery)
-	// Supports both "enumeration" and "port_scan" scan types for backward compatibility
+	// Supports both "enumeration" and "port_scan" scan types for backward compatibility.
+	// Failures are logged as warnings and never cancel the scan or skip Phase 2.
 	if contains(sm.currentScanOptions.ScanTypes, "enumeration") || contains(sm.currentScanOptions.ScanTypes, "port_scan") {
 		slog.Debug("Phase 1: Port enumeration scan", "ip", ip)
 		ports, err := sm.runEnumeration(ctx, ip, &reports)
 		if err != nil {
-			slog.Error("Enumeration failed", "ip", ip, "error", err)
-			if ctx.Err() == nil {
-				sm.updateScanStatusWithInventory("failed", reports)
-			}
+			enumFailed = true
+			slog.Warn("Enumeration failed; continuing scan pipeline", "ip", ip, "error", err)
 		} else if len(ports) > 0 {
 			discoveredPorts = ports
 			slog.Debug("Enumeration found ports", "ip", ip, "count", len(ports), "ports", ports)
@@ -680,33 +727,33 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		return
 	}
 
-	// PHASE 2: Vulnerability Scanning (Nmap - uses discovered ports ONLY)
+	// PHASE 2: Vulnerability Scanning (Nmap + Scribe)
 	if contains(sm.currentScanOptions.ScanTypes, "vulnerability") {
 		slog.Debug("Phase 2: Vulnerability scan", "ip", ip)
 
 		// Determine which ports to scan
 		var portList string
-		if len(discoveredPorts) > 0 {
-			// Use discovered ports from discovery/enumeration
+		switch {
+		case len(discoveredPorts) > 0:
 			portList = portsToString(discoveredPorts)
 			slog.Debug("Using discovered ports", "ip", ip, "count", len(discoveredPorts), "port_list", portList)
-		} else if sm.currentScanOptions.PortRange != "" {
-			// Fallback to template port range if no ports discovered
+		case sm.currentScanOptions.PortRange != "":
 			portList = sm.currentScanOptions.PortRange
 			slog.Warn("No ports discovered, falling back to template port_range", "port_list", portList)
-		} else {
-			// No ports discovered and no template range - skip
+		case enumFailed || hostAlive:
+			portList = "22,80,443,445,3389,4443,5985,5986,8080,8172,8443,8530,8531,9443"
+			slog.Warn("Enumeration returned no ports for host with no port_range; falling back to common service ports for vulnerability scan",
+				"ip", ip, "enum_failed", enumFailed, "host_alive", hostAlive, "port_list", portList)
+		default:
 			slog.Warn("No ports discovered and no port_range specified, skipping vulnerability scan", "ip", ip)
 			slog.Debug("Scan completed", "ip", ip)
 			return
 		}
 
-		// Run vulnerability scan with specific ports
-		if err := sm.runVulnerabilityWithPorts(ctx, ip, portList, &reports); err != nil {
-			slog.Error("Vulnerability scan failed", "ip", ip, "error", err)
-			if ctx.Err() == nil {
-				sm.updateScanStatusWithInventory("failed", reports)
-			}
+		// Run vulnerability scan with specific ports; log warnings on failure
+		// without cancelling other hosts or marking the entire scan failed.
+		if err := sm.runVulnerabilityPhase(ctx, ip, portList, discoveredPorts, &reports); err != nil {
+			slog.Warn("Vulnerability scan reported an error; continuing scan", "ip", ip, "error", err)
 		} else {
 			slog.Debug("Vulnerability scan completed", "ip", ip)
 		}
@@ -857,9 +904,7 @@ func portsToString(ports []int) string {
 func (sm *ScanManager) vulnerabilityStrategy() ScanStrategy {
 	strategy := sm.toolFactory.CreateTool("vulnerability")
 	if nmapStrategy, ok := strategy.(*NmapStrategy); ok {
-		if len(sm.scriptSelection) > 0 {
-			nmapStrategy.ScriptList = append([]string(nil), sm.scriptSelection...)
-		}
+		sm.admittedScanPlan.configureNmap(nmapStrategy)
 		nmapStrategy.PortRange = sm.currentScanOptions.PortRange
 	}
 	return strategy
@@ -872,20 +917,31 @@ func (sm *ScanManager) runVulnerability(ctx context.Context, ip string) error {
 
 // runVulnerabilityWithPorts performs vulnerability scan with optional port override
 func (sm *ScanManager) runVulnerabilityWithPorts(ctx context.Context, ip string, portList string, reports *inventoryReportTally) error {
+	return sm.runVulnerabilityPhase(ctx, ip, portList, nil, reports)
+}
+
+// runVulnerabilityPhase runs nmap and then the selected Scribe modules. The
+// enumerated ports are Scribe's fallback facts when nmap supplies none.
+func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList string, enumerated []int, reports *inventoryReportTally) error {
 	startTime := time.Now()
 
 	// Port overrides are host-local. Mutating the shared options races with
 	// other workers and can attribute one host's port list to another host.
 	sm = sm.forHostPorts(portList)
 
+	// The port details (TLS tunnel, CPEs) of this one nmap call reach the
+	// Scribe phase through a sink scoped to the call, never a shared table.
+	nmapCtx, detailSink := nmap.WithPortDetailSink(ctx)
 	vulnStrategy := sm.vulnerabilityStrategy()
-	vulnResults, err := vulnStrategy.ExecuteWithContext(ctx, ip)
+	vulnResults, err := vulnStrategy.ExecuteWithContext(nmapCtx, ip)
 	duration := time.Since(startTime)
+	portDetails := detailSink.Details()
 
 	if err != nil {
 		sm.logger.LogToolExecution(sm.currentScanID, ip, "nmap", duration, false, map[string]interface{}{
 			"error": err.Error(),
 		})
+		sm.runScribePhase(ctx, ip, sirius.Host{}, nil, enumerated, reports)
 		return fmt.Errorf("vulnerability scan failed for %s: %w", ip, err)
 	}
 
@@ -908,7 +964,9 @@ func (sm *ScanManager) runVulnerabilityWithPorts(ctx context.Context, ip string,
 	}
 	sm.logger.LogVulnerabilityScan(sm.currentScanID, ip, vulnerabilities, "nmap")
 
-	return sm.recordVulnerabilityResults(ip, vulnResults, "nmap", reports)
+	recordErr := sm.recordVulnerabilityResults(ip, vulnResults, "nmap", reports)
+	sm.runScribePhase(ctx, ip, vulnResults, portDetails, enumerated, reports)
+	return recordErr
 }
 
 func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.Host, toolName string, reports *inventoryReportTally) error {
@@ -1014,6 +1072,7 @@ func (sm *ScanManager) IsCancelling() bool {
 // Add a cleanup method to properly shut down the worker pool
 func (sm *ScanManager) Shutdown() {
 	sm.cancel()
+	sm.moduleState().waitForShutdown()
 	sm.workerPool.Stop()
 }
 
@@ -1043,10 +1102,14 @@ func (m *ScanManager) SetScanOptions(options *ScanOptions) {
 	}
 }
 
+// ControlActionSyncModules asks the scanner to fetch the module repository
+// now and re-sync its catalogs. It carries no scan_id.
+const ControlActionSyncModules = "sync_modules"
+
 // ControlMessage represents a control command for the scanner
 type ControlMessage struct {
-	Action    string `json:"action"`    // Action to perform (e.g., "cancel")
-	ScanID    string `json:"scan_id"`   // Required: exact scan to cancel
+	Action    string `json:"action"`    // "cancel", "force_cancel" or "sync_modules"
+	ScanID    string `json:"scan_id"`   // Required for cancel actions: exact scan to cancel
 	Timestamp string `json:"timestamp"` // When the command was issued
 	StateMode string `json:"state_mode,omitempty"`
 	SubjectID string `json:"-"`
@@ -1068,6 +1131,11 @@ func (sm *ScanManager) handleControlMessage(msg string) {
 		return
 	}
 	if cmd.SubjectID != "" && sm.scopedIngestURL == "" {
+		return
+	}
+	if cmd.Action == ControlActionSyncModules && cmd.StateMode == "" && cmd.SubjectID == "" {
+		slog.Info("Module sync requested", "timestamp", cmd.Timestamp)
+		sm.TriggerModuleSync()
 		return
 	}
 

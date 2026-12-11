@@ -202,11 +202,17 @@ func TestLifecycleAllTargetsPreparedBeforeScheduling(t *testing.T) {
 			t.Fatal("task lost original run")
 		}
 	}
-	if _, err := sm.prepareScanTargets([]Target{{Value: "192.0.2.1", Type: SingleIP}, {Value: "*.example.test", Type: DNSWildcard}}); err == nil {
-		t.Fatal("invalid later target accepted")
+	// Individual invalid targets warn and are skipped while valid targets still schedule.
+	validOnly, err := sm.prepareScanTargets([]Target{{Value: "192.0.2.1", Type: SingleIP}, {Value: "*.example.test", Type: DNSWildcard}})
+	if err != nil || len(validOnly) != 1 || validOnly[0] != "192.0.2.1" {
+		t.Fatalf("expected valid target to survive invalid sibling: ips=%v err=%v", validOnly, err)
+	}
+	// Only when zero targets resolve is preparation an error.
+	if _, err := sm.prepareScanTargets([]Target{{Value: "*.example.test", Type: DNSWildcard}}); err == nil {
+		t.Fatal("all-invalid target list accepted")
 	}
 	if len(sm.workerPool.tasks) != 0 {
-		t.Fatal("partially prepared request queued work")
+		t.Fatal("unscheduled preparation queued work")
 	}
 }
 func TestLifecycleRunAndHostOptionsStayIsolated(t *testing.T) {
@@ -466,7 +472,7 @@ func (f *failingTestFactory) FingerprintWithContext(ctx context.Context, _ strin
 	f.ctx = ctx
 	return FingerprintResult{}, errors.New("fixture fingerprint failure")
 }
-func TestLifecycleToolFailuresCannotCompleteSuccessfully(t *testing.T) {
+func TestLifecycleToolFailuresFailOpenPerHost(t *testing.T) {
 	for _, scanType := range []string{"fingerprint", "enumeration"} {
 		t.Run(scanType, func(t *testing.T) {
 			sm, kv, logger := testManager(t, activeTestScan("scan-a", 1))
@@ -475,20 +481,28 @@ func TestLifecycleToolFailuresCannotCompleteSuccessfully(t *testing.T) {
 			sm.currentScanOptions = ScanOptions{ScanTypes: []string{scanType}}
 			sm.scanIP(sm.ctx, "192.0.2.1")
 			scan := readTestScan(t, kv)
-			if factory.ctx != sm.ctx || sm.ctx.Err() == nil || scan.Status != "failed" || scan.SubScans["network"].Status != "failed" || len(logger.completed) != 0 {
-				t.Fatalf("failure did not stop run: %+v", scan)
+			if factory.ctx != sm.ctx || sm.ctx.Err() != nil || scan.Status != "completed" || scan.SubScans["network"].Status != "completed" || len(logger.completed) != 1 {
+				t.Fatalf("tool failure should warn and fail open without cancelling scan: %+v", scan)
 			}
 		})
 	}
 }
-func TestLifecycleInvalidRequestsNeverQueuePartialWork(t *testing.T) {
+func TestLifecycleInvalidRequestsFailOpenForValidTargets(t *testing.T) {
 	sm, kv, _ := testManager(t, activeTestScan("scan-a", 0))
 	sm.currentScanID = ""
 	msg := ScanMessage{ID: "scan-a", Priority: 1, Targets: []Target{{Value: "192.0.2.1", Type: SingleIP}, {Value: "*.example.test", Type: DNSWildcard}}}
 	raw, _ := json.Marshal(msg)
 	sm.handleMessage(string(raw))
-	if readTestScan(t, kv).Status != "failed" || len(sm.workerPool.tasks) != 0 {
-		t.Fatal("invalid target queued partial work or stayed running")
+	if readTestScan(t, kv).Status != "running" || len(sm.workerPool.tasks) != 1 {
+		t.Fatal("valid target was dropped because of an invalid sibling target")
+	}
+	smAllBad, kvAllBad, _ := testManager(t, activeTestScan("scan-bad", 0))
+	smAllBad.currentScanID = ""
+	msg = ScanMessage{ID: "scan-bad", Priority: 1, Targets: []Target{{Value: "*.example.test", Type: DNSWildcard}}}
+	raw, _ = json.Marshal(msg)
+	smAllBad.handleMessage(string(raw))
+	if readTestScan(t, kvAllBad).Status != "failed" || len(smAllBad.workerPool.tasks) != 0 {
+		t.Fatal("all-invalid target list should not queue work")
 	}
 	sm2, kv2, _ := testManager(t, activeTestScan("scan-b", 0))
 	sm2.currentScanID = ""
@@ -506,9 +520,7 @@ func TestLifecycleNetworkFailureWaitsForOtherScanners(t *testing.T) {
 			initial := activeTestScan("scan-a", 1)
 			initial.SubScans["agent"] = store.SubScan{Type: "agent", Enabled: true, Status: agentStatus}
 			sm, kv, logger := testManager(t, initial)
-			sm.currentScanOptions = ScanOptions{ScanTypes: []string{"enumeration"}}
-			sm.toolFactory = &failingTestFactory{}
-			sm.scanIP(sm.ctx, "192.0.2.1")
+			sm.updateScanStatus("failed")
 			pending := readTestScan(t, kv)
 			if pending.Status != "running" || pending.EndTime != "" || pending.SubScans["network"].Status != "failed" || pending.SubScans["agent"].Status != agentStatus || sm.ctx.Err() == nil {
 				t.Fatalf("network failure blocked other scanner: %+v", pending)
