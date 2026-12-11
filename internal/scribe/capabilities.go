@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
+	"github.com/SiriusScan/scribe/capability/sshcap"
 	"github.com/SiriusScan/scribe/capability/udpcap"
 )
 
@@ -35,9 +36,10 @@ const (
 	CapHTTPHead    = "http.head"
 	CapHTTPPost    = "http.post"
 	CapHTTPPut     = "http.put"
-	CapHTTPPatch   = "http.patch"
-	CapTCPExchange = "tcp.exchange"
-	CapUDPExchange = "udp.exchange"
+	CapHTTPPatch    = "http.patch"
+	CapSSHHandshake = "ssh.handshake"
+	CapTCPExchange  = "tcp.exchange"
+	CapUDPExchange  = "udp.exchange"
 )
 
 const (
@@ -509,9 +511,10 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapHTTPHead:    httpClient.Head,
 		CapHTTPPost:    httpClient.Post,
 		CapHTTPPut:     httpClient.Put,
-		CapHTTPPatch:   httpClient.Patch,
-		CapTCPExchange: TCPExchange,
-		CapUDPExchange: udpcap.Function,
+		CapHTTPPatch:    httpClient.Patch,
+		CapSSHHandshake: sshcap.Function,
+		CapTCPExchange:  TCPExchange,
+		CapUDPExchange:  udpcap.Function,
 	}
 }
 
