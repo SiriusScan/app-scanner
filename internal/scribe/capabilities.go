@@ -26,20 +26,22 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
+	"github.com/SiriusScan/scribe/capability/tlscap"
 	"github.com/SiriusScan/scribe/capability/udpcap"
 )
 
 // Registered capability names exposed to Scribe modules.
 const (
-	CapHTTPGet     = "http.get"
-	CapHTTPHead    = "http.head"
-	CapHTTPPost    = "http.post"
-	CapHTTPPut     = "http.put"
-	CapHTTPPatch   = "http.patch"
-	CapLDAPRootDSE = "ldap.rootdse"
-	CapTCPExchange = "tcp.exchange"
-	CapUDPExchange = "udp.exchange"
-	CapDNSQuery    = "dns.query"
+	CapHTTPGet             = "http.get"
+	CapHTTPHead            = "http.head"
+	CapHTTPPost            = "http.post"
+	CapHTTPPut             = "http.put"
+	CapHTTPPatch           = "http.patch"
+	CapLDAPRootDSE         = "ldap.rootdse"
+	CapTCPExchange         = "tcp.exchange"
+	CapTLSCertificateChain = tlscap.Name
+	CapUDPExchange         = "udp.exchange"
+	CapDNSQuery            = "dns.query"
 )
 
 const (
@@ -504,18 +506,31 @@ func (c *HTTPClient) acquire(key string) (*http.Client, func(), error) {
 	}, nil
 }
 
-// Functions returns the full capability registry handed to the Lua runtime.
+// Functions returns the full capability registry handed to the Lua runtime,
+// using default bounded options for tls.certificate_chain.
 func Functions(httpClient *HTTPClient) map[string]sdk.Function {
+	return FunctionsWithTLS(httpClient, nil)
+}
+
+// FunctionsWithTLS returns the capability registry using an injected tlscap.Client
+// (for host-configured trust roots, clock, and timeout budget). A nil tlsClient
+// falls back to tlscap.Function's finite defaults.
+func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[string]sdk.Function {
+	tlsFn := tlscap.Function
+	if tlsClient != nil {
+		tlsFn = tlsClient.Function
+	}
 	return map[string]sdk.Function{
-		CapHTTPGet:     httpClient.Get,
-		CapHTTPHead:    httpClient.Head,
-		CapHTTPPost:    httpClient.Post,
-		CapHTTPPut:     httpClient.Put,
-		CapHTTPPatch:   httpClient.Patch,
-		CapLDAPRootDSE: ldapRootDSE,
-		CapTCPExchange: TCPExchange,
-		CapUDPExchange: udpcap.Function,
-		CapDNSQuery:    DNSQuery,
+		CapHTTPGet:             httpClient.Get,
+		CapHTTPHead:            httpClient.Head,
+		CapHTTPPost:            httpClient.Post,
+		CapHTTPPut:             httpClient.Put,
+		CapHTTPPatch:           httpClient.Patch,
+		CapLDAPRootDSE:         ldapRootDSE,
+		CapTCPExchange:         TCPExchange,
+		CapTLSCertificateChain: tlsFn,
+		CapUDPExchange:         udpcap.Function,
+		CapDNSQuery:            DNSQuery,
 	}
 }
 
