@@ -18,13 +18,15 @@ import (
 )
 
 const (
-	defaultDNSTimeout    = 5 * time.Second
-	maxUDPDNSReplyBytes  = 4096
-	maxTCPDNSReplyBytes  = 16384
-	maxDNSAnswerRecords  = 64
-	maxDNSAnswerEntries  = 1024
-	maxDNSTXTRecordBytes = 4096
-	dnsTypeRRSIG         = dnsmessage.Type(46)
+	defaultDNSTimeout      = 5 * time.Second
+	maxUDPDNSReplyBytes    = 4096
+	maxTCPDNSReplyBytes    = 16384
+	maxDNSAnswerRecords    = 64
+	maxDNSAnswerEntries    = 1024
+	maxDNSAuthorityEntries = 1024
+	maxDNSTXTRecordBytes   = 4096
+	dnsTypeDNAME           = dnsmessage.Type(39)
+	dnsTypeRRSIG           = dnsmessage.Type(46)
 )
 
 // DNSQuery implements the bounded, non-recursive "dns.query" capability.
@@ -256,6 +258,7 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 	records := make([]any, 0)
 	rrsetTruncated := false
 	hasCNAME := false
+	hasDNAME := false
 	otherAnswerCount := 0
 
 	for entries := 0; ; entries++ {
@@ -280,6 +283,14 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 			otherAnswerCount++
 			if err := p.SkipAnswer(); err != nil {
 				return nil, fmt.Errorf("malformed DNS CNAME answer: %w", err)
+			}
+			continue
+		}
+		if h.Type == dnsTypeDNAME {
+			hasDNAME = true
+			otherAnswerCount++
+			if err := p.SkipAnswer(); err != nil {
+				return nil, fmt.Errorf("malformed DNS DNAME answer: %w", err)
 			}
 			continue
 		}
@@ -328,11 +339,12 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 				text = string(raw)
 			}
 			records = append(records, map[string]any{
-				"text":       text,
-				"valid_utf8": validUTF8,
-				"ascii":      isPrintableASCII(raw),
-				"spf_prefix": hasSPF1Prefix(raw),
-				"chunks":     int64(len(res.TXT)),
+				"text":         text,
+				"valid_utf8":   validUTF8,
+				"ascii":        isPrintableASCII(raw),
+				"spf_prefix":   hasSPF1Prefix(raw),
+				"dmarc_prefix": hasDMARC1Prefix(raw),
+				"chunks":       int64(len(res.TXT)),
 			})
 		case dnsmessage.TypeMX:
 			res, err := p.MXResource()
@@ -358,28 +370,73 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 		}
 	}
 
-	if err := p.SkipAllAuthorities(); err != nil {
-		return nil, fmt.Errorf("malformed DNS authority section: %w", err)
+	authoritySOACount := 0
+	authoritySOACoversQName := false
+	authorityNSCount := 0
+	authorityNSCoversQName := false
+	for entries := 0; ; entries++ {
+		h, err := p.AuthorityHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("malformed DNS authority header: %w", err)
+		}
+		if entries >= maxDNSAuthorityEntries {
+			rrsetTruncated = true
+			if err := p.SkipAuthority(); err != nil {
+				return nil, fmt.Errorf("malformed DNS authority section: %w", err)
+			}
+			continue
+		}
+		owner := h.Name.String()
+		switch {
+		case h.Class == dnsmessage.ClassINET && h.Type == dnsmessage.TypeSOA:
+			authoritySOACount++
+			if dnsNameCovers(owner, wireFQDN) {
+				authoritySOACoversQName = true
+			}
+			if _, err := p.SOAResource(); err != nil {
+				return nil, fmt.Errorf("malformed DNS SOA resource: %w", err)
+			}
+		case h.Class == dnsmessage.ClassINET && h.Type == dnsmessage.TypeNS:
+			authorityNSCount++
+			if dnsNameCovers(owner, wireFQDN) {
+				authorityNSCoversQName = true
+			}
+			if _, err := p.NSResource(); err != nil {
+				return nil, fmt.Errorf("malformed DNS NS resource: %w", err)
+			}
+		default:
+			if err := p.SkipAuthority(); err != nil {
+				return nil, fmt.Errorf("malformed DNS authority section: %w", err)
+			}
+		}
 	}
 	if err := p.SkipAllAdditionals(); err != nil {
 		return nil, fmt.Errorf("malformed DNS additional section: %w", err)
 	}
 
 	return map[string]any{
-		"qname":               canonicalName,
-		"qtype":               qtype,
-		"transport":           proto,
-		"rcode":               dnsRCodeName(header.RCode),
-		"authoritative":       header.Authoritative,
-		"truncated":           header.Truncated,
-		"recursion_desired":   header.RecursionDesired,
-		"recursion_available": header.RecursionAvailable,
-		"rrset_truncated":     rrsetTruncated,
-		"has_cname":           hasCNAME,
-		"other_answer_count":  int64(otherAnswerCount),
-		"record_count":        int64(len(records)),
-		"wire_bytes":          int64(len(reply)),
-		"records":             records,
+		"qname":                      canonicalName,
+		"qtype":                      qtype,
+		"transport":                  proto,
+		"rcode":                      dnsRCodeName(header.RCode),
+		"authoritative":              header.Authoritative,
+		"truncated":                  header.Truncated,
+		"recursion_desired":          header.RecursionDesired,
+		"recursion_available":        header.RecursionAvailable,
+		"rrset_truncated":            rrsetTruncated,
+		"has_cname":                  hasCNAME,
+		"has_dname":                  hasDNAME,
+		"other_answer_count":         int64(otherAnswerCount),
+		"authority_soa_count":        int64(authoritySOACount),
+		"authority_soa_covers_qname": authoritySOACoversQName,
+		"authority_ns_count":         int64(authorityNSCount),
+		"authority_ns_covers_qname":  authorityNSCoversQName,
+		"record_count":               int64(len(records)),
+		"wire_bytes":                 int64(len(reply)),
+		"records":                    records,
 	}, nil
 }
 
@@ -409,6 +466,42 @@ func hasSPF1Prefix(b []byte) bool {
 		return false
 	}
 	return len(b) == 6 || b[6] == ' '
+}
+
+func hasDMARC1Prefix(b []byte) bool {
+	i := 0
+	if i >= len(b) || (b[i] != 'v' && b[i] != 'V') {
+		return false
+	}
+	i++
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	if i >= len(b) || b[i] != '=' {
+		return false
+	}
+	i++
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	const token = "DMARC1"
+	if len(b)-i < len(token) || string(b[i:i+len(token)]) != token {
+		return false
+	}
+	i += len(token)
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	return i == len(b) || b[i] == ';'
+}
+
+func dnsNameCovers(zoneOwner, targetFQDN string) bool {
+	zone := strings.ToLower(zoneOwner)
+	target := strings.ToLower(targetFQDN)
+	if zone == "" || zone == "." || !strings.HasSuffix(zone, ".") || !strings.HasSuffix(target, ".") {
+		return false
+	}
+	return target == zone || strings.HasSuffix(target, "."+zone)
 }
 
 func dnsRCodeName(code dnsmessage.RCode) string {

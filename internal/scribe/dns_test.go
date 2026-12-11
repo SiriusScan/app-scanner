@@ -362,4 +362,102 @@ func TestDNSQueryFlagsCNAMETruncationAndAttributionErrors(t *testing.T) {
 			t.Fatalf("expected rrset_truncated=true at %d records, got %#v", maxDNSAnswerRecords, res)
 		}
 	})
+
+	t.Run("authority SOA NODATA, NXDOMAIN, non-covering SOA, and referral NS are distinguished", func(t *testing.T) {
+		soa := func(owner string) dnsmessage.Resource {
+			return dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{Name: mustDNSName(t, owner), Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET, TTL: 300},
+				Body: &dnsmessage.SOAResource{
+					NS: mustDNSName(t, "ns1.example.test."), MBox: mustDNSName(t, "hostmaster.example.test."),
+					Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, MinTTL: 300,
+				},
+			}
+		}
+		ns := func(owner string) dnsmessage.Resource {
+			return dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{Name: mustDNSName(t, owner), Type: dnsmessage.TypeNS, Class: dnsmessage.ClassINET, TTL: 300},
+				Body:   &dnsmessage.NSResource{NS: mustDNSName(t, "ns1.child.test.")},
+			}
+		}
+
+		ip, port, _ := startLoopbackUDPDNS(t, func(req dnsmessage.Message, _ []byte) []byte {
+			var rcode dnsmessage.RCode
+			var auth []dnsmessage.Resource
+			switch strings.ToLower(req.Questions[0].Name.String()) {
+			case "nodata.example.test.":
+				rcode = dnsmessage.RCodeSuccess
+				auth = []dnsmessage.Resource{soa("example.test.")}
+			case "missing.example.test.":
+				rcode = dnsmessage.RCodeNameError
+				auth = []dnsmessage.Resource{soa("example.test.")}
+			case "wrongsoa.example.test.":
+				rcode = dnsmessage.RCodeSuccess
+				auth = []dnsmessage.Resource{soa("other.test.")}
+			case "referral.example.test.":
+				rcode = dnsmessage.RCodeSuccess
+				auth = []dnsmessage.Resource{ns("referral.example.test.")}
+			}
+			resp := dnsmessage.Message{
+				Header:      dnsmessage.Header{ID: req.Header.ID, Response: true, Authoritative: true, RCode: rcode},
+				Questions:   req.Questions,
+				Authorities: auth,
+			}
+			wire, _ := resp.Pack()
+			return wire
+		})
+		target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "udp", State: "open"}
+
+		nodata := responseMap(t)(DNSQuery(context.Background(), target, []any{"nodata.example.test", "TXT"}))
+		if nodata["rcode"] != "NOERROR" || nodata["authority_soa_count"] != int64(1) ||
+			nodata["authority_soa_covers_qname"] != true || nodata["authority_ns_count"] != int64(0) {
+			t.Fatalf("unexpected NODATA authority fields: %#v", nodata)
+		}
+
+		nxd := responseMap(t)(DNSQuery(context.Background(), target, []any{"missing.example.test", "TXT"}))
+		if nxd["rcode"] != "NXDOMAIN" || nxd["authority_soa_count"] != int64(1) || nxd["authority_soa_covers_qname"] != true {
+			t.Fatalf("unexpected NXDOMAIN authority fields: %#v", nxd)
+		}
+
+		wrongSOA := responseMap(t)(DNSQuery(context.Background(), target, []any{"wrongsoa.example.test", "TXT"}))
+		if wrongSOA["authority_soa_count"] != int64(1) || wrongSOA["authority_soa_covers_qname"] != false {
+			t.Fatalf("unexpected wrong SOA authority fields: %#v", wrongSOA)
+		}
+
+		ref := responseMap(t)(DNSQuery(context.Background(), target, []any{"referral.example.test", "TXT"}))
+		if ref["authority_soa_count"] != int64(0) || ref["authority_ns_count"] != int64(1) || ref["authority_ns_covers_qname"] != true {
+			t.Fatalf("unexpected referral authority fields: %#v", ref)
+		}
+	})
+
+	t.Run("DMARC underscore qname and dmarc_prefix detection", func(t *testing.T) {
+		ip, port, _ := startLoopbackUDPDNS(t, func(req dnsmessage.Message, _ []byte) []byte {
+			resp := dnsmessage.Message{
+				Header:    dnsmessage.Header{ID: req.Header.ID, Response: true, Authoritative: true},
+				Questions: req.Questions,
+				Answers: []dnsmessage.Resource{
+					{
+						Header: dnsmessage.ResourceHeader{Name: req.Questions[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+						Body:   &dnsmessage.TXTResource{TXT: []string{"v=DMARC1; ", "p=none"}},
+					},
+					{
+						Header: dnsmessage.ResourceHeader{Name: req.Questions[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+						Body:   &dnsmessage.TXTResource{TXT: []string{"v=DMARC1; \xffbad"}},
+					},
+				},
+			}
+			wire, _ := resp.Pack()
+			return wire
+		})
+		target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "udp", State: "open"}
+		res := responseMap(t)(DNSQuery(context.Background(), target, []any{"_dmarc.example.test", "TXT"}))
+		records := res["records"].([]any)
+		first := records[0].(map[string]any)
+		second := records[1].(map[string]any)
+		if res["qname"] != "_dmarc.example.test" || first["text"] != "v=DMARC1; p=none" || first["dmarc_prefix"] != true {
+			t.Fatalf("unexpected first DMARC record: %#v", first)
+		}
+		if second["valid_utf8"] != false || second["dmarc_prefix"] != true {
+			t.Fatalf("unexpected non-UTF8 DMARC record: %#v", second)
+		}
+	})
 }
