@@ -12,8 +12,8 @@ github.com/SiriusScan/go-api v0.0.36 h1:wRk2IUyXPsXi55KR+76l3Vdl+N42XYXzAYeJr9qr
 github.com/SiriusScan/go-api v0.0.36/go.mod h1:PsWy9dXy6m+bgJMG+b7u9N+4OS0EsJS4pqnTdzHbV+Q=
 github.com/SiriusScan/pingpp v0.0.0-20261125012228-a6e4289ccaf4 h1:llYBnZvdXtQ+uoesr0GMeDCAxiUQlvg9uqSfZGEJS8c=
 github.com/SiriusScan/pingpp v0.0.0-20261125012228-a6e4289ccaf4/go.mod h1:NA0V/VAj1PVerQ6HigAHPcd5r2TLKhHAwNBMlx8re/4=
-github.com/SiriusScan/scribe v1.140.0 h1:lZhVPRM40RAGfcv13EzbPPaZ8TfkdcgvGEOwQeaxv2E=
-github.com/SiriusScan/scribe v1.140.0/go.mod h1:EfI7xb5cgkmsnZIOtodIOSer5yLzPb6nxKESrMjbP8M=
+github.com/SiriusScan/scribe v1.140.1-0.20261211154906-248d06b64c62 h1:+2j0TRv0uD98TM00S6HFgQPGzNYUincBxHygoHU3UiU=
+github.com/SiriusScan/scribe v1.140.1-0.20261211154906-248d06b64c62/go.mod h1:EfI7xb5cgkmsnZIOtodIOSer5yLzPb6nxKESrMjbP8M=
 github.com/VividCortex/ewma v1.2.0 h1:f58SaIzcDXrSy3kWaHNvuJgJ3Nmz59Zji6XoJR/q1ow=
 github.com/VividCortex/ewma v1.2.0/go.mod h1:nz4BbCtbLyFDeC9SUHbtcT5644juEuWfUAUnGx7j5l4=
 github.com/akrylysov/pogreb v0.10.1 h1:FqlR8VR7uCbJdfUob916tPM+idpKgeESDXOA1K0DK4w=
