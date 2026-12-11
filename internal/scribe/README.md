@@ -1,7 +1,7 @@
 # Scribe modules
 
 This package embeds the [Scribe](https://github.com/SiriusScan/scribe) runtime
-(pinned in `go.mod`, currently v1.140.0) so network scans can run Lua
+(pinned in `go.mod`, currently v1.141.0) so network scans can run Lua
 "sirius"-dialect modules next to the nmap/NSE path. Modules check a service
 using facts the scan already collected; they never discover hosts or ports.
 
@@ -266,7 +266,8 @@ The registered capabilities are:
 | Name | Behaviour |
 | --- | --- |
 | `http.get`, `http.head` | Same contract as Scribe's `httpcap`: origin-form path plus optional string headers; returns `{status, headers, body}` with lowercase header names and array values. Requests go only to the target's IP and port. No proxy is used and redirects are not followed. Limits: 1 MiB body (a larger body is an error), 64 KiB response headers, 10 s timeout. Host, framing and proxy headers are reserved. **Certificates are not verified**, because scanned services are often self-signed. SNI is sent when `target.host` is a hostname. TLS responses also include `tls = {version, cipher_suite, subject, issuer, not_before, not_after, verified=false}`. |
-| `tcp.exchange` | Scribe's stock `tcpcap` (bounded single-connection exchange). Its TLS mode verifies certificates. |
+| `tcp.exchange` | Bounded single-connection TCP exchange (`TCPExchange`) supporting permissive legacy TLS (`target.tls = true`) and opt-in trailing `{encoding = "hex"}` for binary wire protocols returning lowercase `data_hex` (448 KiB decoded budget per direction, atomic failure on error). |
+| `udp.exchange` | Scribe's `udpcap` single-datagram (or 1..16-step sequence) UDP exchange, also supporting opt-in `{encoding = "hex"}` with lowercase `data_hex` and 448 KiB per-direction budget. |
 
 POST/PUT/PATCH and UDP are not registered.
 
