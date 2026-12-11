@@ -265,7 +265,28 @@ func TestRegistryAndGrants(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	wantAll := []string{"dns.query", "http.get", "http.head", "http.patch", "http.post", "http.put", "ldap.rootdse", "tcp.exchange", "udp.exchange"}
+	wantAll := []string{
+		"dns.axfr_summary",
+		"dns.dane_smtp_check",
+		"dns.ds_check",
+		"dns.query",
+		"dns.zonemd_verify",
+		"dtls.wire_probe",
+		"http.get",
+		"http.head",
+		"http.patch",
+		"http.post",
+		"http.put",
+		"ipsec.ike_probe",
+		"ldap.anon_search",
+		"ldap.rootdse",
+		"net.legacy_probe",
+		"rdp.negotiate",
+		"smb.negotiate_v1",
+		"tcp.exchange",
+		"tls.wire_probe",
+		"udp.exchange",
+	}
 	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}

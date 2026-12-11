@@ -507,15 +507,26 @@ func (c *HTTPClient) acquire(key string) (*http.Client, func(), error) {
 // Functions returns the full capability registry handed to the Lua runtime.
 func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 	return map[string]sdk.Function{
-		CapHTTPGet:     httpClient.Get,
-		CapHTTPHead:    httpClient.Head,
-		CapHTTPPost:    httpClient.Post,
-		CapHTTPPut:     httpClient.Put,
-		CapHTTPPatch:   httpClient.Patch,
-		CapLDAPRootDSE: ldapRootDSE,
-		CapTCPExchange: TCPExchange,
-		CapUDPExchange: udpcap.Function,
-		CapDNSQuery:    DNSQuery,
+		CapHTTPGet:          httpClient.Get,
+		CapHTTPHead:         httpClient.Head,
+		CapHTTPPost:         httpClient.Post,
+		CapHTTPPut:          httpClient.Put,
+		CapHTTPPatch:        httpClient.Patch,
+		CapLDAPRootDSE:      ldapRootDSE,
+		CapLDAPAnonSearch:   LDAPAnonSearch,
+		CapTCPExchange:      TCPExchange,
+		CapUDPExchange:      udpcap.Function,
+		CapDNSQuery:         DNSQuery,
+		CapDNSAXFRSummary:   DNSAXFRSummary,
+		CapDNSDSCheck:       DNSDSCheck,
+		CapDNSZONEMDVerify:  DNSZONEMDVerify,
+		CapDNSDANESMTPCheck: DNSDANESMTPCheck,
+		CapTLSWireProbe:     TLSWireProbe,
+		CapSMBNegotiateV1:   SMBNegotiateV1,
+		CapRDPNegotiate:     RDPNegotiate,
+		CapDTLSWireProbe:    DTLSWireProbe,
+		CapIPsecIKEProbe:    IPsecIKEProbe,
+		CapNetLegacyProbe:   NetLegacyProbe,
 	}
 }
 
