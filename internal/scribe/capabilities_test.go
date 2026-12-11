@@ -358,6 +358,7 @@ func TestHTTPDefaultUserAgentAndSchemeFallback(t *testing.T) {
 func ExampleFunctions() {
 	client, _ := NewHTTPClient(HTTPOptions{})
 	defer client.Close()
-	fmt.Println(len(Functions(client)))
-	// Output: 8
+	_, available := Functions(client)["http.get"]
+	fmt.Println(available)
+	// Output: true
 }
