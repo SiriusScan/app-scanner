@@ -46,7 +46,7 @@ func passwordFormActionState(attempt httpAttemptResult) string {
 	}
 
 	document := resp.Request.URL
-	if originHostClass(document.Hostname()) == "unknown" {
+	if !validBrowserAuthority(document) {
 		return "unknown"
 	}
 	root, err := html.Parse(bytes.NewReader(attempt.body))
@@ -238,13 +238,22 @@ func resolveFormHTTPURL(base *url.URL, value string) *url.URL {
 	} else {
 		ref = base.ResolveReference(ref)
 	}
-	if ref.Scheme != "http" && ref.Scheme != "https" || originHostClass(ref.Hostname()) == "unknown" {
+	if (ref.Scheme != "http" && ref.Scheme != "https") || !validBrowserAuthority(ref) {
 		return nil
 	}
-	if port := ref.Port(); len(port) > 0 {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return nil
-		}
-	}
 	return ref
+}
+
+func validBrowserAuthority(u *url.URL) bool {
+	host := u.Hostname()
+	class := originHostClass(host)
+	if class == "unknown" || strings.Contains(host, "%") ||
+		(strings.HasPrefix(u.Host, "[") && class != "ip") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		_, err := strconv.ParseUint(port, 10, 16)
+		return err == nil
+	}
+	return true
 }

@@ -28,6 +28,8 @@ func TestHTTPSelectedOriginPasswordForm(t *testing.T) {
 		{"invalid-base", `<base href="file:///test"><form action="/x">` + input + "</form>", "unknown", false},
 		{"ambiguous-url", `<form action="http:relative">` + input + "</form>", "unknown", true},
 		{"invalid-authority", `<form action="http://example.test:65536/">` + input + "</form>", "unknown", true},
+		{"invalid-bracketed-authority", `<form action="http://[example.test]/">` + input + "</form>", "unknown", true},
+		{"invalid-zone-authority", `<form action="http://[fe80::1%25zone]/">` + input + "</form>", "unknown", true},
 		{"submit-override", "<form>" + input + `<button formaction="https://example.test"></button></form>`, "unknown", false},
 		{"dialog", `<form method="dialog">` + input + "</form>", "absent", false},
 		{"disabled-fieldset", "<form><fieldset disabled>" + input + "</fieldset></form>", "absent", false},
