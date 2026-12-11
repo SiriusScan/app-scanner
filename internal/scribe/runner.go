@@ -91,8 +91,8 @@ type HostFacts struct {
 	IP       string
 	Hostname string
 	Ports    []PortFact
-	// PortStates describes named memberships measured by Nmap on this host.
-	PortStates map[string]any
+	// HostInputs contains the measurements available for this host task.
+	HostInputs map[string]any
 }
 
 // Selection names the modules to run for a scan.
@@ -327,8 +327,8 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		byID[module.ID] = module
 		if module.TargetScope == "host" {
 			args := map[string]any{}
-			if facts.PortStates != nil {
-				args["port_states"] = facts.PortStates
+			if input, ok := facts.HostInputs[module.HostInput]; ok {
+				args[module.HostInput] = input
 			}
 			tasks = append(tasks, sdk.Task{
 				Script:       sdk.Script{ID: module.ID, Dialect: sdk.Sirius, Source: module.Source, Args: args},

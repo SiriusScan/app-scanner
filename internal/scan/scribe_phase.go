@@ -125,7 +125,7 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	}
 	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...)}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
-	facts.PortStates = nmap.MeasuredPortStates(ctx)
+	facts.HostInputs = nmap.MeasuredHostInputs(ctx)
 	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.
 	if sm.targetHostnames != nil && sm.targetHostnames[ip] != "" {
 		facts.Hostname = sm.targetHostnames[ip]

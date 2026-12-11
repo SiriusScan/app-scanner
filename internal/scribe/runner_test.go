@@ -237,8 +237,10 @@ func TestHostObservationsHaveNoCapabilityGrants(t *testing.T) {
 	repo.add("offline", script, map[string]any{"target_scope": "host", "capabilities": []string{}})
 	repo.add("misconfigured", script, map[string]any{"target_scope": "host", "capabilities": []string{"http.head"}})
 	repo.add("typo", script, map[string]any{"target_scope": "hsot"})
+	repo.add("bad-input", script, map[string]any{"target_scope": "host", "host_input": "unknown"})
+	repo.add("endpoint-input", script, map[string]any{"host_input": "clock_samples"})
 	cat := repo.catalog(nil)
-	for _, id := range []string{"misconfigured", "typo"} {
+	for _, id := range []string{"misconfigured", "typo", "bad-input", "endpoint-input"} {
 		if _, ok := cat.Lookup(id); ok {
 			t.Fatalf("admitted %s", id)
 		}

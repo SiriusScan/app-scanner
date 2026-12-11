@@ -74,12 +74,11 @@ func ScanWithConfig(config ScanConfig) (sirius.Host, error) {
 // ParseScanOutput converts nmap XML output into a host and delivers the
 // per-port details to the PortDetailSink carried by ctx, if any.
 func ParseScanOutput(ctx context.Context, output string) (sirius.Host, error) {
-	host, details, err := parseNmapOutput(output)
+	host, details, err := parseNmapOutput(ctx, output)
 	if err != nil {
 		return host, err
 	}
 	deliverPortDetails(ctx, details)
-	capturePortStates(ctx, output)
 	return host, nil
 }
 
@@ -249,13 +248,12 @@ type ScriptResult struct {
 }
 
 func processNmapOutput(output string) (sirius.Host, error) {
-	host, _, err := parseNmapOutput(output)
-	return host, err
+	return ParseScanOutput(nil, output)
 }
 
 // parseNmapOutput converts nmap XML into a host plus the per-port details
 // (TLS tunnel, CPEs) that sirius.Port cannot carry.
-func parseNmapOutput(output string) (sirius.Host, []PortDetail, error) {
+func parseNmapOutput(ctx context.Context, output string) (sirius.Host, []PortDetail, error) {
 	host := sirius.Host{}
 
 	var nmapRun nmap.NmapRun
@@ -269,6 +267,7 @@ func parseNmapOutput(output string) (sirius.Host, []PortDetail, error) {
 	}
 
 	nmapHost := nmapRun.Hosts[0]
+	captureHostInputs(ctx, output, nmapHost)
 
 	// Process basic host information
 	if len(nmapHost.Addresses) > 0 {

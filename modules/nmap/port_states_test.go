@@ -27,11 +27,11 @@ func TestMeasuredPortMembership(t *testing.T) {
 		{"range out of bounds", `<extraports count="1" state="closed"><extrareasons count="1" proto="tcp" ports="65536"/></extraports>`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := WithPortStateCapture(context.Background())
+			ctx := WithHostInputCapture(context.Background(), []string{"port_states"})
 			if _, err := ParseScanOutput(ctx, `<nmaprun><host><ports>`+tc.xml+`</ports></host></nmaprun>`); err != nil {
 				t.Fatal(err)
 			}
-			got := MeasuredPortStates(ctx)
+			got := MeasuredHostInputs(ctx)["port_states"]
 			if tc.want == nil {
 				if got != nil {
 					t.Fatalf("unexpected membership: %v", got)

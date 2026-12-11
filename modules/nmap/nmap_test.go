@@ -499,7 +499,7 @@ func TestParseNmapOutputReturnsTLSTunnelAndCPE(t *testing.T) {
 <port protocol="tcp" portid="443"><state state="open"/><service name="http" product="FixtureServer" version="1.0" tunnel="ssl"><cpe>cpe:/a:fixture:server:1.0</cpe></service></port>
 <port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port>
 </ports></host></nmaprun>`
-	_, details, err := parseNmapOutput(xmlOutput)
+	_, details, err := parseNmapOutput(nil, xmlOutput)
 	if err != nil {
 		t.Fatal(err)
 	}

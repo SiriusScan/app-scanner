@@ -1,53 +1,11 @@
 package nmap
 
 import (
-	"context"
 	"encoding/xml"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 )
-
-// Port-state capture is opt-in. Only host observations need a second view of
-// Nmap's XML: go-nmap drops proto and ports from compressed extrareasons.
-type portStateCaptureKey struct{}
-
-type portStateCapture struct {
-	mu   sync.Mutex
-	args map[string]any
-}
-
-// WithPortStateCapture enables measured membership collection for this Nmap call.
-func WithPortStateCapture(ctx context.Context) context.Context {
-	return context.WithValue(ctx, portStateCaptureKey{}, &portStateCapture{})
-}
-
-// MeasuredPortStates returns the immutable arguments for the measured host.
-// A nil result means no Nmap port membership was available on this scan.
-func MeasuredPortStates(ctx context.Context) map[string]any {
-	capture, _ := ctx.Value(portStateCaptureKey{}).(*portStateCapture)
-	if capture == nil {
-		return nil
-	}
-	capture.mu.Lock()
-	defer capture.mu.Unlock()
-	return capture.args
-}
-
-func capturePortStates(ctx context.Context, output string) {
-	if ctx == nil {
-		return
-	}
-	capture, _ := ctx.Value(portStateCaptureKey{}).(*portStateCapture)
-	if capture == nil {
-		return
-	}
-	args := parsePortStates(output)
-	capture.mu.Lock()
-	capture.args = args
-	capture.mu.Unlock()
-}
 
 type xmlPortStates struct {
 	Ports []struct {

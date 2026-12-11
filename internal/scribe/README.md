@@ -72,11 +72,20 @@ an empty service.
 
 A manifest entry with `"target_scope": "host"` and an empty capability list runs
 once per host, including hosts with no open ports. The Lua target has port zero.
-The scanner passes `args.port_states` when Nmap supplies usable XML for the
-host. Its `rows` carry a protocol, state and CSV string of named ports and
+The manifest selects one measurement via `host_input`. The default value
+is `port_states`. The scanner passes it as `args.port_states` when Nmap
+supplies usable XML for the host. Its `rows` carry a protocol, state and CSV string of named ports and
 ranges. Its `complete` flag describes membership in the XML report. A group
 with only a count leaves membership incomplete. The scanner accepts up to
 64 KiB of CSV membership and omits unavailable or conflicting measurements.
+A module with `"host_input": "clock_samples"` receives a bounded list of whole-
+second offsets from the structured date and delta pairs emitted by previously
+selected TCP `http-date` and `ssl-date` scripts. The scanner passes these as
+`args.clock_samples.samples` (source, port and delta_seconds), with the optional
+final host `srtt_us`. A failed contributor with no structured evidence adds no
+sample. Conflicting, malformed or oversized collections yield no argument.
+Selecting the host module adds no NSE scripts.
+
 The Scribe tool-execution metadata exposes the module's returned data under
 `host_observations[<module id>]`.
 

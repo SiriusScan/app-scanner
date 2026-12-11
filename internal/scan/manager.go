@@ -933,11 +933,14 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	// Scribe phase through a sink scoped to the call, never a shared table.
 	nmapCtx, detailSink := nmap.WithPortDetailSink(ctx)
 	if sm.scribe != nil && sm.scribe.catalog != nil {
+		var inputs []string
 		for _, id := range sm.scribeSelection {
 			if m, ok := sm.scribe.catalog.Lookup(id); ok && m.TargetScope == "host" {
-				nmapCtx = nmap.WithPortStateCapture(nmapCtx)
-				break
+				inputs = append(inputs, m.HostInput)
 			}
+		}
+		if len(inputs) > 0 {
+			nmapCtx = nmap.WithHostInputCapture(nmapCtx, inputs)
 		}
 	}
 	vulnStrategy := sm.vulnerabilityStrategy()

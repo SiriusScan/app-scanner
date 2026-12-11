@@ -66,6 +66,7 @@ type ManifestEntry struct {
 	EnabledByDefault bool           `json:"enabled_by_default"`
 	References       []string       `json:"references,omitempty"`
 	TargetScope      string         `json:"target_scope,omitempty"`
+	HostInput        string         `json:"host_input,omitempty"`
 	TargetHints      map[string]any `json:"target_hints,omitempty"`
 	// Review is the optional manifest-driven patch-review rule. It is parsed
 	// separately: an invalid rule is ignored with a warning and never rejects
@@ -509,6 +510,18 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	}
 	if entry.TargetScope == "host" && len(entry.Capabilities) != 0 {
 		return nil, "host observations require an empty capability list"
+	}
+	if entry.TargetScope == "host" {
+		switch entry.HostInput {
+		case "":
+			// The first host manifest format supplied port membership implicitly.
+			entry.HostInput = "port_states"
+		case "port_states", "clock_samples":
+		default:
+			return nil, "unsupported host_input"
+		}
+	} else if entry.HostInput != "" {
+		return nil, "host_input requires host scope"
 	}
 	if entry.Dialect == "" {
 		entry.Dialect = dialectSirius
