@@ -62,11 +62,23 @@ return {
 ```
 
 `target` contains `host`, `ip`, `port`, `protocol`, `state`, `service`,
-`product`, `version` and `tls`. A run creates one target for each open TCP
+`product`, `version` and `tls`. An endpoint module runs once for each open TCP or UDP
 port that nmap reported, with nmap's `-sV` service identity. TLS is set when
 nmap reports an `ssl` tunnel or the service is `https` or `ssl/*`. If nmap
 produced no port facts, the targets are the open ports from enumeration, with
 an empty service.
+
+### Host observations
+
+A manifest entry with `"target_scope": "host"` and an empty capability list runs
+once per host, including hosts with no open ports. The Lua target has port zero.
+The scanner passes `args.port_states` when Nmap supplies usable XML for the
+host. Its `rows` carry a protocol, state and CSV string of named ports and
+ranges. Its `complete` flag describes membership in the XML report. A group
+with only a count leaves membership incomplete. The scanner accepts up to
+64 KiB of CSV membership and omits unavailable or conflicting measurements.
+The Scribe tool-execution metadata exposes the module's returned data under
+`host_observations[<module id>]`.
 
 ## Capabilities
 

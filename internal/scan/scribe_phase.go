@@ -125,6 +125,7 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	}
 	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...)}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
+	facts.PortStates = nmap.MeasuredPortStates(ctx)
 	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.
 	if sm.targetHostnames != nil && sm.targetHostnames[ip] != "" {
 		facts.Hostname = sm.targetHostnames[ip]
@@ -147,12 +148,16 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	if summary.Tasks == 0 {
 		return
 	}
-	sm.logger.LogToolExecution(sm.currentScanID, ip, scribe.SourceName, duration, summary.Failed == 0, map[string]interface{}{
+	metadata := map[string]interface{}{
 		"modules": summary.Modules, "targets": summary.Targets, "tasks": summary.Tasks,
 		"completed": summary.Completed, "skipped": summary.Skipped, "failed": summary.Failed,
 		"cancelled": summary.Cancelled, "records": summary.Records, "missing_modules": summary.Missing,
 		"unsupported_modules": summary.Unsupported, "failures": summary.Failures,
-	})
+	}
+	if len(summary.HostObservations) > 0 {
+		metadata["host_observations"] = summary.HostObservations
+	}
+	sm.logger.LogToolExecution(sm.currentScanID, ip, scribe.SourceName, duration, summary.Failed == 0, metadata)
 	if len(records) == 0 || ctx.Err() != nil {
 		return
 	}

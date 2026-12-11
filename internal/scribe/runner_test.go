@@ -230,3 +230,22 @@ func TestSourceVersionIncludesModuleCommit(t *testing.T) {
 		t.Fatalf("source version = %q", got)
 	}
 }
+
+func TestHostObservationsHaveNoCapabilityGrants(t *testing.T) {
+	repo := newFixtureRepo(t)
+	const script = `return {api_version=1,action=function() sirius.call("http.head") end}`
+	repo.add("offline", script, map[string]any{"target_scope": "host", "capabilities": []string{}})
+	repo.add("misconfigured", script, map[string]any{"target_scope": "host", "capabilities": []string{"http.head"}})
+	repo.add("typo", script, map[string]any{"target_scope": "hsot"})
+	cat := repo.catalog(nil)
+	for _, id := range []string{"misconfigured", "typo"} {
+		if _, ok := cat.Lookup(id); ok {
+			t.Fatalf("admitted %s", id)
+		}
+	}
+	runner := newTestRunner(t, cat, Options{})
+	_, summary, err := runner.RunForHost(context.Background(), HostFacts{IP: "192.0.2.77", Ports: []PortFact{{Port: 22, State: "open"}}}, Selection{IDs: []string{"offline"}})
+	if err != nil || summary.Tasks != 1 || summary.Targets != 1 || summary.Failed != 1 || len(summary.Failures) != 1 || !strings.Contains(summary.Failures[0], "denied") {
+		t.Fatalf("expected capability denial before HTTP argument processing, got %+v, %v", summary, err)
+	}
+}

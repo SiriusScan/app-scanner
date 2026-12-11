@@ -79,6 +79,7 @@ func ParseScanOutput(ctx context.Context, output string) (sirius.Host, error) {
 		return host, err
 	}
 	deliverPortDetails(ctx, details)
+	capturePortStates(ctx, output)
 	return host, nil
 }
 

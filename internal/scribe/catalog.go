@@ -65,6 +65,7 @@ type ManifestEntry struct {
 	Capabilities     []string       `json:"capabilities,omitempty"`
 	EnabledByDefault bool           `json:"enabled_by_default"`
 	References       []string       `json:"references,omitempty"`
+	TargetScope      string         `json:"target_scope,omitempty"`
 	TargetHints      map[string]any `json:"target_hints,omitempty"`
 	// Review is the optional manifest-driven patch-review rule. It is parsed
 	// separately: an invalid rule is ignored with a warning and never rejects
@@ -502,6 +503,12 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 		} else {
 			entry.Review = rule
 		}
+	}
+	if entry.TargetScope != "" && entry.TargetScope != "endpoint" && entry.TargetScope != "host" {
+		return nil, "unsupported target_scope"
+	}
+	if entry.TargetScope == "host" && len(entry.Capabilities) != 0 {
+		return nil, "host observations require an empty capability list"
 	}
 	if entry.Dialect == "" {
 		entry.Dialect = dialectSirius

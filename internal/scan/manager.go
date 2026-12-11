@@ -932,6 +932,14 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	// The port details (TLS tunnel, CPEs) of this one nmap call reach the
 	// Scribe phase through a sink scoped to the call, never a shared table.
 	nmapCtx, detailSink := nmap.WithPortDetailSink(ctx)
+	if sm.scribe != nil && sm.scribe.catalog != nil {
+		for _, id := range sm.scribeSelection {
+			if m, ok := sm.scribe.catalog.Lookup(id); ok && m.TargetScope == "host" {
+				nmapCtx = nmap.WithPortStateCapture(nmapCtx)
+				break
+			}
+		}
+	}
 	vulnStrategy := sm.vulnerabilityStrategy()
 	vulnResults, err := vulnStrategy.ExecuteWithContext(nmapCtx, ip)
 	duration := time.Since(startTime)
@@ -965,7 +973,7 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	sm.logger.LogVulnerabilityScan(sm.currentScanID, ip, vulnerabilities, "nmap")
 
 	recordErr := sm.recordVulnerabilityResults(ip, vulnResults, "nmap", reports)
-	sm.runScribePhase(ctx, ip, vulnResults, portDetails, enumerated, reports)
+	sm.runScribePhase(nmapCtx, ip, vulnResults, portDetails, enumerated, reports)
 	return recordErr
 }
 

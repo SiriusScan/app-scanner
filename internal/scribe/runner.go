@@ -91,6 +91,8 @@ type HostFacts struct {
 	IP       string
 	Hostname string
 	Ports    []PortFact
+	// PortStates describes named memberships measured by Nmap on this host.
+	PortStates map[string]any
 }
 
 // Selection names the modules to run for a scan.
@@ -114,8 +116,9 @@ type Summary struct {
 	Missing   []string
 	// Unsupported lists modules skipped because they request a capability
 	// this engine does not register.
-	Unsupported []string
-	Failures    []string
+	Unsupported      []string
+	Failures         []string
+	HostObservations map[string]any
 }
 
 // Runner executes catalog modules. It is safe for concurrent use.
@@ -286,8 +289,8 @@ func Targets(facts HostFacts) []sdk.Target {
 	return targets
 }
 
-// RunForHost runs the selected modules against every open TCP endpoint of a
-// host and maps the results. Module failures are counted and logged, never
+// RunForHost runs endpoint modules on open TCP/UDP ports and host modules
+// once on the measured host, then maps the results. Module failures are counted and logged, never
 // returned: the error reports only that the run could not start.
 func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Selection) ([]sirius.Vulnerability, Summary, error) {
 	var summary Summary
@@ -296,21 +299,49 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 	for _, id := range missing {
 		slog.Warn("Selected Scribe module is not in the catalog", "module_id", id)
 	}
-	targets := Targets(facts)
-	summary.Targets = len(targets)
-	if len(modules) == 0 || len(targets) == 0 {
+	ip := strings.TrimSpace(facts.IP)
+	if net.ParseIP(ip) == nil {
 		return nil, summary, nil
 	}
-
-	byID := make(map[string]Module, len(modules))
-	tasks := make([]sdk.Task, 0, len(modules)*len(targets))
+	hostModules := 0
 	for _, module := range modules {
+		if module.TargetScope == "host" {
+			hostModules++
+		}
+	}
+	var targets []sdk.Target
+	if hostModules < len(modules) || len(modules) == 0 {
+		targets = Targets(facts)
+	}
+	summary.Targets = len(targets)
+	if hostModules > 0 {
+		summary.Targets++
+	}
+	taskCount := (len(modules)-hostModules)*len(targets) + hostModules
+	if taskCount == 0 {
+		return nil, summary, nil
+	}
+	byID := make(map[string]Module, len(modules))
+	tasks := make([]sdk.Task, 0, taskCount)
+	for _, module := range modules {
+		byID[module.ID] = module
+		if module.TargetScope == "host" {
+			args := map[string]any{}
+			if facts.PortStates != nil {
+				args["port_states"] = facts.PortStates
+			}
+			tasks = append(tasks, sdk.Task{
+				Script:       sdk.Script{ID: module.ID, Dialect: sdk.Sirius, Source: module.Source, Args: args},
+				Target:       sdk.Target{Host: ip, IP: ip},
+				Capabilities: []string{}, // A nil grant list would allow registered capabilities.
+			})
+			continue
+		}
 		if unsupported := r.unsupportedCapabilities(module); len(unsupported) > 0 {
 			slog.Warn("Scribe module declares unregistered capabilities; running anyway with available scanner capabilities",
 				"module_id", module.ID, "capabilities", unsupported)
 			summary.Unsupported = append(summary.Unsupported, module.ID)
 		}
-		byID[module.ID] = module
 		// Fail open on capability grants: grant every registered scanner
 		// capability so an incomplete manifest never blocks a module from running.
 		grants := grantCapabilities(module.Capabilities, r.functions)
@@ -323,9 +354,6 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		}
 	}
 	summary.Tasks = len(tasks)
-	if len(tasks) == 0 {
-		return nil, summary, nil
-	}
 
 	select {
 	case r.slots <- struct{}{}:
@@ -339,6 +367,12 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		switch result.Status {
 		case sdk.Completed:
 			summary.Completed++
+			if byID[result.ScriptID].TargetScope == "host" && result.Output.Data != nil {
+				if summary.HostObservations == nil {
+					summary.HostObservations = make(map[string]any)
+				}
+				summary.HostObservations[result.ScriptID] = result.Output.Data
+			}
 		case sdk.Skipped:
 			summary.Skipped++
 			slog.Debug("Scribe task skipped", "module_id", result.ScriptID, "ip", result.Target.IP,
