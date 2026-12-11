@@ -253,8 +253,8 @@ func TestInitializeSystemTemplatesUpdatesExistingInstalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := storedTemplate(t, kv, "all")
-	if !slices.Equal(all.EnabledScripts, []string{"fixture-a", "fixture-b", "fixture-c"}) {
-		t.Fatalf("all template not sorted: %q", all.EnabledScripts)
+	if !slices.Equal(all.EnabledScripts, []string{"*"}) {
+		t.Fatalf("all template scripts = %q, want wildcard", all.EnabledScripts)
 	}
 	canonical := storedTemplate(t, kv, "high-risk")
 
@@ -274,7 +274,7 @@ func TestInitializeSystemTemplatesUpdatesExistingInstalls(t *testing.T) {
 		updated.Type != SystemTemplate || !updated.CreatedAt.Equal(canonical.CreatedAt) {
 		t.Fatalf("stale system template not restored: %+v", updated)
 	}
-	if all := storedTemplate(t, kv, "all"); !slices.Equal(all.EnabledScripts, []string{"fixture-a", "fixture-d"}) {
+	if all := storedTemplate(t, kv, "all"); !slices.Equal(all.EnabledScripts, []string{"*"}) {
 		t.Fatalf("all template not refreshed: %q", all.EnabledScripts)
 	}
 

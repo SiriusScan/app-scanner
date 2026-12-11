@@ -36,7 +36,7 @@ func (g *DefaultGitOps) Clone(repoURL, targetPath string) error {
 	if strings.HasPrefix(targetPath, "-") || hasSpaceOrControl(targetPath) {
 		return fmt.Errorf("invalid clone target %q", targetPath)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultNSEFetchTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), NSEFetchTimeout())
 	defer cancel()
 	parent := filepath.Dir(targetPath)
 	if output, err := execGit(ctx, parent, "clone", "--quiet", "--no-tags", "--no-recurse-submodules", "--", repoURL, targetPath); err != nil {
@@ -46,7 +46,7 @@ func (g *DefaultGitOps) Clone(repoURL, targetPath string) error {
 }
 
 func (g *DefaultGitOps) Fetch(repoPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultNSEFetchTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), NSEFetchTimeout())
 	defer cancel()
 	if output, err := execGit(ctx, repoPath, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", "origin"); err != nil {
 		return fmt.Errorf("failed to fetch repository: %s: %w", output, err)
@@ -85,7 +85,7 @@ func NewRepoManager(basePath string, repoURL string) *RepoManager {
 		RepoURL:      repoURL,
 		Ref:          NSERepoRef,
 		AutoUpdate:   NSEAutoUpdate,
-		FetchTimeout: DefaultNSEFetchTimeout,
+		FetchTimeout: NSEFetchTimeout(),
 		gitOps:       &DefaultGitOps{},
 		runGit:       execGit,
 	}

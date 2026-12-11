@@ -37,12 +37,24 @@ var scriptNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`
 var scriptGlobPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+*-]{0,127}$`)
 
 // ScriptsDir returns the directory nmap resolves module-repo scripts from.
+// The sirius-scripts layout keeps scripts in <basePath>/nse; legacy
+// checkouts used <basePath>/scripts. Prefer nse when it exists, fall back
+// to scripts for backward compatibility, and default to nse for a fresh
+// checkout.
 func ScriptsDir(basePath string) string {
-	return filepath.Join(basePath, "scripts")
+	nseDir := filepath.Join(basePath, "nse")
+	if info, err := os.Stat(nseDir); err == nil && info.IsDir() {
+		return nseDir
+	}
+	scriptsDir := filepath.Join(basePath, "scripts")
+	if info, err := os.Stat(scriptsDir); err == nil && info.IsDir() {
+		return scriptsDir
+	}
+	return nseDir
 }
 
 // ExpandScriptGlob expands a safe NSE glob pattern (containing '*') against
-// <basePath>/scripts/*.nse and returns matching bare script names.
+// the scripts directory (ScriptsDir(basePath)) and returns matching bare script names.
 func ExpandScriptGlob(basePath, entry string) ([]string, bool) {
 	pattern := strings.TrimSpace(entry)
 	pattern = strings.TrimSuffix(pattern, ".nse")
@@ -69,15 +81,17 @@ func ExpandScriptGlob(basePath, entry string) ([]string, bool) {
 }
 
 // NormalizeScriptEntry turns one NSE selection entry into a bare script
-// name. It accepts "name", "name.nse" and a legacy repository path whose
-// parent directory is "scripts" ("scripts/name.nse", "/sirius-nse/scripts/
-// name.nse"). Anything else (commas, whitespace, parentheses, operators, a
-// leading "-", traversal or other path separators) is rejected.
+// name. It accepts "name", "name.nse" and a repository path whose parent
+// directory is "nse" (the sirius-scripts layout: "nse/name.nse",
+// "/sirius-scripts/nse/name.nse") or legacy "scripts" ("scripts/name.nse",
+// "/sirius-nse/scripts/name.nse"). Anything else (commas, whitespace,
+// parentheses, operators, a leading "-", traversal or other path
+// separators) is rejected.
 func NormalizeScriptEntry(entry string) (string, bool) {
 	name := strings.TrimSpace(entry)
 	if strings.Contains(name, "/") {
 		parts := strings.Split(strings.TrimPrefix(name, "/"), "/")
-		if len(parts) < 2 || parts[len(parts)-2] != "scripts" {
+		if len(parts) < 2 || (parts[len(parts)-2] != "nse" && parts[len(parts)-2] != "scripts") {
 			return "", false
 		}
 		for _, part := range parts[:len(parts)-1] {
@@ -94,7 +108,7 @@ func NormalizeScriptEntry(entry string) (string, bool) {
 	return name, true
 }
 
-// ScriptFileExists reports whether <basePath>/scripts/<name>.nse is a regular
+// ScriptFileExists reports whether ScriptsDir(basePath)/<name>.nse is a regular
 // file. name may carry the .nse suffix.
 func ScriptFileExists(basePath, name string) bool {
 	bare, ok := NormalizeScriptEntry(name)
@@ -204,7 +218,7 @@ var ErrInvalidScriptName = errors.New("not a bare NSE script name")
 
 // ResolveScriptEntry returns the bare name nmap may receive for one
 // selection entry. An entry is either one script file that exists in
-// <basePath>/scripts or it is rejected: nmap categories, wildcards, boolean
+// the scripts directory or it is rejected: nmap categories, wildcards, boolean
 // expressions and comma lists never reach --script.
 func ResolveScriptEntry(basePath, entry string) (string, error) {
 	name, ok := NormalizeScriptEntry(entry)

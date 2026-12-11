@@ -1,8 +1,10 @@
 package nse
 
 import (
+	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -35,15 +37,28 @@ func (s *ScriptSelector) SelectScripts(protocols ...string) []string {
 }
 
 // BuildNmapScriptFlag constructs the --script flag value for Nmap command
-// It returns both the flag and any error that occurred during construction
+// from the manifest. A wildcard selection uses only the reviewed community
+// checks present in the manifest (sorted); any other selection uses the
+// scripts matching the given protocols (or marked "*"). A wildcard
+// selection with no reviewed checks in the manifest is an error.
 func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error) {
-	scriptIDs := s.ScriptCandidates(protocols...)
-	if len(scriptIDs) == 0 {
-		return "vulners", nil
+	var scriptIDs []string
+	wildcard := containsProtocol(protocols, "*")
+	for id, script := range s.manifest.Scripts {
+		scriptID := strings.TrimSuffix(id, ".nse")
+		if blocked, _ := IsBlacklisted(scriptID); blocked {
+			continue
+		}
+		// Wildcard templates use the reviewed defaults even with a custom catalog.
+		if wildcard && slices.Contains(curatedWildcardScripts, scriptID) ||
+			!wildcard && (script.Protocol == "*" || containsProtocol(protocols, script.Protocol)) {
+			scriptIDs = append(scriptIDs, scriptID)
+		}
 	}
-	for i, id := range scriptIDs {
-		scriptIDs[i] = strings.TrimSuffix(id, ".nse")
+	if wildcard && len(scriptIDs) == 0 {
+		return "", fmt.Errorf("NSE manifest contains no reviewed default checks")
 	}
+	slices.Sort(scriptIDs)
 	return strings.Join(scriptIDs, ","), nil
 }
 
@@ -51,36 +66,23 @@ func (s *ScriptSelector) BuildNmapScriptFlag(protocols ...string) (string, error
 // verification. An empty selection has no implicit fallback.
 func (s *ScriptSelector) ScriptCandidates(protocols ...string) []string {
 	var scriptIDs []string
-
-	// Check if this is a wildcard scan (all protocols)
 	isWildcardScan := containsProtocol(protocols, "*")
-
-	// Track blacklist statistics
 	blacklistCount := 0
 	blacklistReasons := make(map[string]int)
-
-	// For wildcard scans, skip manifest iteration - we'll use curated essential scripts only
 	if !isWildcardScan {
-		// For each script in manifest, check if it matches the protocols
 		for id, script := range s.manifest.Scripts {
-			// Ensure script ID doesn't have .nse extension
 			scriptID := strings.TrimSuffix(id, ".nse")
-
-			// Check blacklist first
 			if isBlacklisted, reason := IsBlacklisted(scriptID); isBlacklisted {
 				blacklistCount++
 				blacklistReasons[reason]++
 				continue
 			}
-
-			// Include scripts that match any of the protocols or have "*" protocol
 			if script.Protocol == "*" || containsProtocol(protocols, script.Protocol) {
 				scriptIDs = append(scriptIDs, id)
 			}
 		}
 	} else {
-		// For wildcard scans, count blacklisted scripts for stats
-		for id, _ := range s.manifest.Scripts {
+		for id := range s.manifest.Scripts {
 			scriptID := strings.TrimSuffix(id, ".nse")
 			if isBlacklisted, reason := IsBlacklisted(scriptID); isBlacklisted {
 				blacklistCount++
@@ -88,50 +90,22 @@ func (s *ScriptSelector) ScriptCandidates(protocols ...string) []string {
 			}
 		}
 	}
-
-	// Log blacklist statistics if any scripts were filtered
 	if blacklistCount > 0 {
 		slog.Debug("filtered blacklisted scripts", "count", blacklistCount)
 	}
-
-	// For wildcard scans, use ONLY high-value CVE detection scripts
-	// This dramatically reduces scan time (206 scripts = 87min, 10 scripts = ~4min)
 	if isWildcardScan {
-		// Curated high-value scripts plus the module repo's default-flagged
+		// Curated community scripts plus the module repo's default-flagged
 		// scripts (defaults.json), so newly published defaults run too.
-		essentialScripts := WildcardScripts(NSEBasePath)
-
-		// Add all essential scripts to the list
-		scriptIDs = essentialScripts
-
-		slog.Debug("wildcard scan - using minimal high-value CVE detection scripts")
+		scriptIDs = WildcardScripts(NSEBasePath)
+		slog.Debug("wildcard scan - using curated community scripts plus repository defaults")
 	}
-
 	slog.Debug("vulnerability scan script selection complete", "script_count", len(scriptIDs))
 	return scriptIDs
 }
 
-// curatedWildcardScripts is the fixed, high-value script set a "*" selection
-// runs (206 scripts took 87min; these take about 4min).
-var curatedWildcardScripts = []string{
-	// TOP PRIORITY: CVE Detection
-	"vulners", // Comprehensive CVE database lookup (HIGHEST VALUE)
-
-	// Service Identification (needed for context)
-	"banner",     // Basic banner grabbing
-	"http-title", // HTTP service identification
-	"ssl-cert",   // SSL certificate info
-
-	// Critical Vulnerabilities
-	"smb-vuln-ms17-010",      // EternalBlue (critical SMB vulnerability)
-	"http-shellshock",        // Shellshock vulnerability
-	"http-vuln-cve2017-5638", // Apache Struts RCE
-
-	// Service Discovery
-	"http-enum",        // HTTP path enumeration
-	"smb-os-discovery", // SMB OS detection
-	"ftp-anon",         // Anonymous FTP access
-}
+// curatedWildcardScripts is the reviewed community script set a "*"
+// selection runs.
+var curatedWildcardScripts = []string{"rsa-vuln-roca", "smb2-security-mode", "sshv1", "ssl-dh-params", "ssl-poodle"}
 
 // CuratedWildcardScripts returns a copy of the curated "*" script set.
 func CuratedWildcardScripts() []string {

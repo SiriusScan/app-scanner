@@ -19,6 +19,11 @@ func TestNmapArgumentsPathAndScriptFailureFallback(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			root := nmapFixtureScripts(t, "banner")
+			evaluated, err := filepath.EvalSymlinks(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root = evaluated
 			oldWD, err := os.Getwd()
 			if err != nil {
 				t.Fatal(err)
@@ -105,6 +110,9 @@ func TestExecutionRechecksScriptsAcrossSelections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := nmapFixtureScripts(t, "banner")
 			manifest := `{"scripts":{"banner":{"path":"scripts/banner.nse","protocol":"fixture-protocol"}}}`
+			if err := os.WriteFile(filepath.Join(base, "defaults.json"), []byte(`{"schema_version":1,"nse":{"default_scripts":["banner"]}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(base, "manifest.json"), []byte(manifest), 0o600); err != nil {
 				t.Fatal(err)
 			}

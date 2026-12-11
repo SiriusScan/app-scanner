@@ -12,9 +12,9 @@ This package manages NSE scripts in the Sirius Scanner, providing a robust synch
 ```
 /opt/sirius/nse/               # Base directory in Docker
 ├── manifest.json            # Repository list manifest
-├── sirius-nse/             # Repository directory
+├── sirius-scripts/             # Repository directory
 │   ├── manifest.json      # Repository manifest
-│   └── scripts/          # NSE scripts directory
+│   └── nse/              # NSE scripts directory (legacy checkouts: scripts/)
 │       └── vulners.nse  # Example script
 ```
 
@@ -31,8 +31,8 @@ The NSE system uses several types of manifests that work together:
    {
      "repositories": [
        {
-         "name": "sirius-nse",
-         "url": "https://github.com/SiriusScan/sirius-nse.git"
+         "name": "sirius-scripts",
+         "url": "https://github.com/SiriusScan/sirius-scripts.git"
        }
      ]
    }
@@ -46,13 +46,13 @@ The NSE system uses several types of manifests that work together:
 
    ```json
    {
-     "name": "sirius-nse",
+     "name": "sirius-scripts",
      "version": "0.1.0",
      "description": "NSE scripts for Sirius",
      "scripts": {
        "vulners": {
          "name": "vulners",
-         "path": "scripts/vulners.nse",
+         "path": "nse/vulners.nse",
          "protocol": "*"
        }
      }
@@ -90,7 +90,7 @@ Key features:
 ### 3a. Runtime module updates
 
 The scanner keeps the module repository (`NSE_BASE_PATH`, a git checkout of
-`sirius-nse`) current without an image rebuild. Each **cycle**:
+`sirius-scripts`) current without an image rebuild. Each **cycle**:
 
 1. `git fetch --quiet --no-tags --no-recurse-submodules -- <NSE_REPO_URL> <NSE_REPO_REF>`
    with a hard timeout (60s), `GIT_TERMINAL_PROMPT=0`,
@@ -132,8 +132,9 @@ in use. `ScanManager.ModuleRepoCommit()` returns the checked-out commit.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `NSE_REPO_URL` | `https://github.com/SiriusScan/sirius-nse.git` | Fetch source (`https`, `ssh`, `file` schemes only) |
-| `NSE_BASE_PATH` | `/sirius-nse` | Module repository checkout |
+| `NSE_REPO_URL` | `https://github.com/SiriusScan/sirius-scripts.git` | Fetch source (`https`, `ssh`, `file` schemes only) |
+| `NSE_BASE_PATH` | `/sirius-scripts` | Module repository checkout |
+| `NSE_FETCH_TIMEOUT` | `60s` | Timeout bounding every git network fetch |
 | `NSE_REPO_REF` | `main` | Branch, tag or pinned 40-hex commit SHA to follow |
 | `NSE_SYNC_INTERVAL` | `1h` | Go duration between checks; `0` disables the periodic check |
 | `NSE_AUTO_UPDATE` | `true` | `false` disables every network fetch (air-gapped installs) |
@@ -157,7 +158,9 @@ differs from the stored body:
 - **Upstream removal**: repository-owned scripts removed upstream are pruned
   from `nse:manifest` and their `nse:script:<id>` key is deleted if unedited.
   If the user modified the body, both the catalog entry and script body are
-  kept, reported, and rewritten to disk.
+  kept, reported, and rewritten to disk. When a repository is replaced, its
+  entries are pruned or re-homed under the new repository while stored bodies
+  (possible user overrides) are preserved.
 - **Downgrade guard**: if the stored body came from a commit that is not an
   ancestor of the checked-out tree and the tree was not just fetched (for
   example a recreated container that is offline), the stored body is kept.
@@ -169,7 +172,8 @@ recognise them. UI edits keep the old `repoSha256`, so they are detected.
 
 ### 3c. Invalid manifest entries
 
-Catalog sync only reads regular files under `scripts/*.nse`, never symlinks and
+Catalog sync only reads regular files under `nse/*.nse` (or the legacy
+`scripts/*.nse` layout), never symlinks and
 never anything under `.git`. A manifest entry with an invalid ID, an unsafe or
 symlinked path, a missing or empty file, or a duplicate canonical ID (all
 colliding entries) is skipped and logged individually; the rest of the catalog
@@ -191,7 +195,7 @@ Key naming convention:
 
 ```go
 // Create a repo manager with Docker path
-repoManager := nse.NewRepoManager("/opt/sirius/nse/sirius-nse", repoURL)
+repoManager := nse.NewRepoManager("/sirius-scripts", repoURL)
 
 // Create a sync manager
 syncManager := nse.NewSyncManager(repoManager, kvStore)

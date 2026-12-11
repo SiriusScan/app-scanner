@@ -346,6 +346,41 @@ func TestVulnerabilityTemplateIgnoresBlankEntries(t *testing.T) {
 	}
 }
 
+func TestHighRiskTemplateSelectsCuratedScriptsAndDefaultScribeModule(t *testing.T) {
+	base := useModuleRepo(t, "rsa-vuln-roca", "smb2-security-mode", "sshv1", "ssl-dh-params", "ssl-poodle")
+	writeModuleDefaults(t, base)
+	writeScribeModules(t, base, map[string]scribeFixtureModule{
+		"cve-2026-142748": {source: idleScribeModule, defaults: true, extra: map[string]any{
+			"review": map[string]any{"path": "confidence.stack.score", "min": 1},
+		}},
+	})
+	catalog := scribe.NewCatalog(base, nil)
+	if err := catalog.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	module, ok := catalog.Lookup("cve-2026-142748")
+	if !ok {
+		t.Fatal("cve-2026-142748 not loaded from scribe/manifest.json")
+	}
+	if !module.EnabledByDefault {
+		t.Fatal("cve-2026-142748 EnabledByDefault = false, want true")
+	}
+	if module.Review == nil || module.Review.Path != "confidence.stack.score" || module.Review.Min == nil || *module.Review.Min != 1 {
+		t.Fatalf("cve-2026-142748 Review = %+v, want Path=confidence.stack.score Min=1", module.Review)
+	}
+	plan := admit(t, Template{Type: SystemTemplate, EnabledScripts: []string{"*"}}, &scribeRuntime{catalog: catalog})
+	wantNSE := []string{"rsa-vuln-roca", "smb2-security-mode", "sshv1", "ssl-dh-params", "ssl-poodle"}
+	if !slices.Equal(plan.scriptSelection, wantNSE) {
+		t.Fatalf("high-risk scriptSelection = %q, want %q", plan.scriptSelection, wantNSE)
+	}
+	if !slices.Equal(plan.scribeSelection, []string{"cve-2026-142748"}) {
+		t.Fatalf("high-risk scribeSelection = %q, want [cve-2026-142748]", plan.scribeSelection)
+	}
+	if len(plan.droppedNSE) != 0 || len(plan.droppedScribe) != 0 {
+		t.Fatalf("dropped nse=%q scribe=%q, want none", plan.droppedNSE, plan.droppedScribe)
+	}
+}
+
 func TestAdmissionTemplateLookupDoesNotHoldModuleGate(t *testing.T) {
 	ctx := context.Background()
 	gate := newModuleGate()

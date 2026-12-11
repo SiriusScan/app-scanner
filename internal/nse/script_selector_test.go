@@ -137,3 +137,15 @@ func TestScriptSelector(t *testing.T) {
 		}
 	})
 }
+
+func TestWildcardUsesReviewedChecksPresentInManifest(t *testing.T) {
+	selector := NewScriptSelector(&Manifest{Scripts: map[string]Script{
+		"ssl-poodle":         {Protocol: "*"},
+		"sshv1.nse":          {Protocol: "ssh"},
+		"retired-test-check": {Protocol: "ssh"},
+	}})
+	flag, err := selector.BuildNmapScriptFlag("*")
+	if err != nil || flag != "sshv1,ssl-poodle" {
+		t.Fatalf("wildcard selected %q, %v", flag, err)
+	}
+}

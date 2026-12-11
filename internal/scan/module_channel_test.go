@@ -86,7 +86,7 @@ func newUpstreamFixture(t *testing.T) (*upstreamFixture, *ScanManager, string) {
 		t.Skip("git not installed")
 	}
 	root := t.TempDir()
-	f := &upstreamFixture{t: t, upstream: filepath.Join(root, "upstream"), clone: filepath.Join(root, "modules", "sirius-nse")}
+	f := &upstreamFixture{t: t, upstream: filepath.Join(root, "upstream"), clone: filepath.Join(root, "modules", "sirius-scripts")}
 	os.MkdirAll(f.upstream, 0o755)
 	f.git(f.upstream, "init", "-q", "-b", "main")
 	first := f.commit(map[string]string{"manifest.json": validRootManifest, "scripts/one.nse": "-- one v1\n"})

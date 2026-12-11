@@ -104,10 +104,12 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 
 	// Potential script args file locations
 	argsFilePaths := []string{
-		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"), // Docker NSE path
-		"/app-scanner/modules/nmap/args/args.txt",             // Docker app-scanner path (production)
-		"/app-scanner-src/modules/nmap/args/args.txt",         // Docker app-scanner-src path (development)
-		"modules/nmap/args/args.txt",                          // Local path (relative to working directory)
+		filepath.Join(nse.ScriptsDir(nse.NSEBasePath), "args.txt"), // sirius-scripts (nse/) or legacy (scripts/) layout
+		filepath.Join(nse.NSEBasePath, "nse", "args.txt"),          // explicit sirius-scripts layout
+		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"),      // legacy layout
+		"/app-scanner/modules/nmap/args/args.txt",                  // Docker app-scanner path (production)
+		"/app-scanner-src/modules/nmap/args/args.txt",              // Docker app-scanner-src path (development)
+		"modules/nmap/args/args.txt",                               // Local path (relative to working directory)
 	}
 
 	// Find the first args file that exists
@@ -382,6 +384,35 @@ func parseScriptOutput(script nmap.Script) ScriptResult {
 func extractVulnerabilities(result ScriptResult) []sirius.Vulnerability {
 	if result.ID == "vulners" {
 		return extractVulnersVulnerabilities(result)
+	}
+
+	slog.Debug("processing script result", "script_id", result.ID)
+
+	// These negotiation checks report positive configuration evidence without CVE IDs.
+	if result.ID == "sshv1" || result.ID == "smb2-security-mode" {
+		for _, line := range strings.Split(result.Output, "\n") {
+			line = strings.TrimSpace(line)
+			title := ""
+			switch {
+			case result.ID == "sshv1" && line == "Server supports SSHv1":
+				title = "Server supports obsolete SSH version 1"
+			case result.ID == "smb2-security-mode" &&
+				(line == "Message signing enabled but not required" ||
+					line == "Message signing is disabled and not required!" ||
+					line == "Message signing is disabled!"):
+				title = "SMB message signing is not enforced"
+			}
+			if title != "" {
+				return []sirius.Vulnerability{{
+					VID:         result.ID,
+					Title:       title,
+					Description: line,
+					Confidence:  0.90,
+					Metadata:    buildFindingMetadata(line, "", result.ID, nil),
+				}}
+			}
+		}
+		return nil
 	}
 
 	smb := strings.HasPrefix(result.ID, "smb-vuln")

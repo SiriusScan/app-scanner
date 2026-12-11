@@ -589,3 +589,168 @@ func TestCatalogRejectsIDsUnsupportedByUI(t *testing.T) {
 		})
 	}
 }
+
+func TestCatalogReplacesLegacyDefaultWithoutChangingCustomEntries(t *testing.T) {
+	ctx := context.Background()
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{
+		defaultNSERepoName: {"sshv1": "-- reviewed SSH check"},
+	})
+	oldRepositories := `{"repositories":[{"name":"sirius-nse","url":"https://github.com/SiriusScan/sirius-nse.git"}]}`
+	oldManifest := `{"name":"sirius-nse","scripts":{"sshv1":{"path":"scripts/sshv1.nse","source":{"type":"repository","repository":"sirius-nse"}},"retired":{"path":"scripts/retired.nse","source":{"type":"repository","repository":"sirius-nse"}},"custom":{"path":"scripts/custom.nse","source":{"type":"custom"}}},"deletedScripts":{"deleted":true}}`
+	kv.SetValue(ctx, ValKeyRepoManifestKey, oldRepositories)
+	kv.SetValue(ctx, ValKeyManifestKey, oldManifest)
+	catalogPath := filepath.Join(dir, defaultNSERepoName, ManifestFile)
+	data, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(catalogPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Sync(ctx); err == nil {
+		t.Fatal("missing replacement catalog was accepted")
+	}
+	if got := kv.snapshot(); got[ValKeyRepoManifestKey] != oldRepositories || got[ValKeyManifestKey] != oldManifest {
+		t.Fatal("failed migration changed the published catalog")
+	}
+	if err := os.WriteFile(catalogPath, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := sm.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, entries, deleted := decodeCatalog(t, kv)
+		if len(entries) != 2 || entries["custom"] == nil || !deleted["deleted"] {
+			t.Fatalf("curation or custom data changed: %v %v", entries, deleted)
+		}
+		source, err := entrySource(entries["sshv1"])
+		if err != nil || source.Repository != defaultNSERepoName {
+			t.Fatalf("retained script ownership: %+v, %v", source, err)
+		}
+		if got := kv.snapshot()[ValKeyRepoManifestKey]; !strings.Contains(got, DefaultNSERepoURL) {
+			t.Fatalf("replacement repository not published: %s", got)
+		}
+	}
+}
+
+func TestCatalogTransfersOwnershipOnRepositoryReplacement(t *testing.T) {
+	ctx := context.Background()
+	sm, kv, dir := catalogFixture(t, map[string]map[string]string{
+		"beta": {"overlap.nse": "-- beta overlap body"},
+	})
+	// Point beta at an nse/<id>.nse path under a renamed script so the test
+	// can prove name and path transfer, not just source ownership.
+	betaDir := filepath.Join(dir, "beta")
+	if err := os.MkdirAll(filepath.Join(betaDir, "nse"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(betaDir, "nse", "overlap.nse"), []byte("-- beta overlap body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(betaDir, ManifestFile)
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var betaManifest Manifest
+	if err := json.Unmarshal(data, &betaManifest); err != nil {
+		t.Fatal(err)
+	}
+	script := betaManifest.Scripts["overlap.nse"]
+	script.Name = "overlap-v2"
+	script.Path = "nse/overlap.nse"
+	betaManifest.Scripts["overlap.nse"] = script
+	data, err = json.Marshal(betaManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The catalog was built against repo "alpha"; nse:repo-manifest now
+	// points directly at "beta" (no legacy-default migration is involved).
+	kv.SetValue(ctx, ValKeyRepoManifestKey, `{"repositories":[{"name":"beta"}]}`)
+	kv.SetValue(ctx, ValKeyManifestKey, `{"scripts":{`+
+		`"overlap":{"name":"old-overlap","path":"scripts/overlap.nse","protocol":"http","source":{"type":"repository","repository":"alpha"}},`+
+		`"retired":{"name":"retired","path":"scripts/retired.nse","protocol":"http","source":{"type":"repository","repository":"alpha"}},`+
+		`"custom":{"name":"custom","path":"scripts/custom.nse","protocol":"http","source":{"type":"custom"}}`+
+		`}}`)
+	override := `{"content":"-- user override","custom":true}`
+	kv.SetValue(ctx, templates.NseScriptKey("overlap"), override)
+	kv.SetValue(ctx, templates.NseScriptKey("retired"), `{"content":"-- retired body"}`)
+	kv.SetValue(ctx, templates.NseScriptKey("custom"), `{"content":"-- custom body"}`)
+	if err := sm.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, entries, _ := decodeCatalog(t, kv)
+	if len(entries) != 2 {
+		t.Fatalf("unexpected catalog after transfer: %v", entries)
+	}
+	source, err := entrySource(entries["overlap"])
+	if err != nil || source.Type != "repository" || source.Repository != "beta" {
+		t.Fatalf("ownership not transferred: %+v %v", source, err)
+	}
+	var overlapEntry struct {
+		Name string `json:"name"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(entries["overlap"], &overlapEntry); err != nil {
+		t.Fatal(err)
+	}
+	if overlapEntry.Name != "overlap-v2" || overlapEntry.Path != "nse/overlap.nse" {
+		t.Fatalf("transferred entry not updated: %+v", overlapEntry)
+	}
+	snap := kv.snapshot()
+	if snap[templates.NseScriptKey("overlap")] != override {
+		t.Fatal("content override was not preserved on transfer")
+	}
+	if _, exists := entries["retired"]; exists {
+		t.Fatal("retired entry survived repository replacement")
+	}
+	if _, exists := snap[templates.NseScriptKey("retired")]; !exists {
+		t.Fatal("retired script body was deleted")
+	}
+	if entries["custom"] == nil {
+		t.Fatal("custom entry was lost on transfer")
+	}
+	if snap[templates.NseScriptKey("custom")] != `{"content":"-- custom body"}` {
+		t.Fatal("custom content changed on transfer")
+	}
+	body, err := os.ReadFile(filepath.Join(betaDir, "nse", "overlap.nse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "-- user override" {
+		t.Fatalf("local body not updated from preserved override: %q", body)
+	}
+}
+
+func TestCatalogPartialRepositoryRemovalPrunesOnlyRemovedRepo(t *testing.T) {
+	ctx := context.Background()
+	sm, kv, _ := catalogFixture(t, map[string]map[string]string{
+		"alpha": {"one": "-- one"},
+		"beta":  {"two": "-- two"},
+	})
+	if err := sm.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	kv.SetValue(ctx, ValKeyRepoManifestKey, `{"repositories":[{"name":"beta"}]}`)
+	if err := sm.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, entries, _ := decodeCatalog(t, kv)
+	if len(entries) != 1 {
+		t.Fatalf("unexpected catalog after partial removal: %v", entries)
+	}
+	if _, exists := entries["one"]; exists {
+		t.Fatal("removed repository entry survived")
+	}
+	source, err := entrySource(entries["two"])
+	if err != nil || source.Type != "repository" || source.Repository != "beta" {
+		t.Fatalf("remaining repository entry damaged: %+v %v", source, err)
+	}
+	if _, exists := kv.snapshot()[templates.NseScriptKey("one")]; !exists {
+		t.Fatal("removed repository body was deleted")
+	}
+}

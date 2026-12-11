@@ -89,6 +89,8 @@ func TestResolveScriptEntryAcceptsOnlyExistingBareNames(t *testing.T) {
 		{entry: "fixture-one", want: "fixture-one"},
 		{entry: " fixture-one.nse ", want: "fixture-one"},
 		{entry: "scripts/fixture-one.nse", want: "fixture-one"},
+		{entry: "nse/fixture-one.nse", want: "fixture-one"},
+		{entry: "/sirius-scripts/nse/fixture-one.nse", want: "fixture-one"},
 		{entry: "/sirius-nse/scripts/fixture-one.nse", want: "fixture-one"},
 		{entry: "fixture+two", want: "fixture+two"},
 		{entry: "fixture-absent", wantErr: ErrUnknownScript},
@@ -140,8 +142,8 @@ func TestResolveScriptEntryWithoutScriptsDirDropsEverything(t *testing.T) {
 }
 
 func TestWildcardScriptsAppendsDefaults(t *testing.T) {
-	base := fixtureRepo(t, "fixture-one", "banner")
-	writeDefaults(t, base, `{"schema_version":1,"nse":{"default_scripts":["banner","fixture-one"]}}`)
+	base := fixtureRepo(t, "fixture-one", "sshv1")
+	writeDefaults(t, base, `{"schema_version":1,"nse":{"default_scripts":["sshv1","fixture-one"]}}`)
 
 	got := WildcardScripts(base)
 	curated := CuratedWildcardScripts()
@@ -158,20 +160,19 @@ func TestWildcardScriptsAppendsDefaults(t *testing.T) {
 	}
 }
 
-func TestBuildNmapScriptFlagWildcardIncludesDefaults(t *testing.T) {
-	base := fixtureRepo(t, "fixture-one")
-	writeDefaults(t, base, `{"schema_version":1,"nse":{"default_scripts":["fixture-one"]}}`)
-	previous := NSEBasePath
-	NSEBasePath = base
-	t.Cleanup(func() { NSEBasePath = previous })
-
-	flag, err := NewScriptSelector(&Manifest{Scripts: map[string]Script{}}).BuildNmapScriptFlag("*")
-	if err != nil {
-		t.Fatal(err)
+func TestBuildNmapScriptFlagWildcardUsesReviewedManifestChecks(t *testing.T) {
+	selector := NewScriptSelector(&Manifest{Scripts: map[string]Script{
+		"sshv1.nse":     {Protocol: "ssh"},
+		"ssl-poodle":    {Protocol: "*"},
+		"retired-check": {Protocol: "ssh"},
+	}})
+	flag, err := selector.BuildNmapScriptFlag("*")
+	if err != nil || flag != "sshv1,ssl-poodle" {
+		t.Fatalf("wildcard flag = %q, %v", flag, err)
 	}
-	rules := strings.Split(flag, ",")
-	if !slices.Contains(rules, "vulners") || rules[len(rules)-1] != "fixture-one" {
-		t.Fatalf("wildcard flag = %q", flag)
+	empty := NewScriptSelector(&Manifest{Scripts: map[string]Script{}})
+	if _, err := empty.BuildNmapScriptFlag("*"); err == nil {
+		t.Fatal("wildcard with no reviewed checks in manifest accepted")
 	}
 }
 
@@ -285,5 +286,60 @@ func TestDefaultsWarningsCapAndResetPerRepository(t *testing.T) {
 	warnDefaultsOnce(second, "second warning")
 	if strings.Count(logs.String(), "first warning") != 2 || strings.Count(logs.String(), "second warning") != 1 {
 		t.Fatal("changing one repository should reset only its warning cache")
+	}
+}
+
+func TestScriptsDirPrefersNSEAndFallsBackToLegacyScripts(t *testing.T) {
+	// Fresh checkout: no directory yet, default is the sirius-scripts layout.
+	base := t.TempDir()
+	if got := ScriptsDir(base); got != filepath.Join(base, "nse") {
+		t.Fatalf("ScriptsDir(empty) = %q, want nse layout", got)
+	}
+
+	// Legacy scripts/ layout only: resolved, globbed, loaded and normalized.
+	legacyOne := filepath.Join(base, "scripts", "legacy-one.nse")
+	if err := os.MkdirAll(filepath.Dir(legacyOne), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyOne, []byte("-- legacy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ScriptsDir(base); got != filepath.Join(base, "scripts") {
+		t.Fatalf("ScriptsDir(legacy) = %q, want scripts layout", got)
+	}
+	writeDefaults(t, base, `{"schema_version":1,"nse":{"default_scripts":["legacy-one"]}}`)
+	if got := LoadDefaultNSEScripts(base); !slices.Equal(got, []string{"legacy-one"}) {
+		t.Fatalf("legacy LoadDefaultNSEScripts = %q", got)
+	}
+	if matched, ok := ExpandScriptGlob(base, "legacy-*"); !ok || !slices.Equal(matched, []string{"legacy-one"}) {
+		t.Fatalf("legacy ExpandScriptGlob = %v, %v", matched, ok)
+	}
+
+	// sirius-scripts nse/ layout appears: it wins over the legacy directory.
+	nseOne := filepath.Join(base, "nse", "sshv1.nse")
+	if err := os.MkdirAll(filepath.Dir(nseOne), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nseOne, []byte("-- reviewed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ScriptsDir(base); got != filepath.Join(base, "nse") {
+		t.Fatalf("ScriptsDir(both) = %q, want nse layout", got)
+	}
+	if name, ok := NormalizeScriptEntry("nse/sshv1.nse"); !ok || name != "sshv1" {
+		t.Fatalf("NormalizeScriptEntry(nse/sshv1.nse) = %q, %v", name, ok)
+	}
+	if name, ok := NormalizeScriptEntry("/sirius-scripts/nse/sshv1.nse"); !ok || name != "sshv1" {
+		t.Fatalf("NormalizeScriptEntry(/sirius-scripts/nse/sshv1.nse) = %q, %v", name, ok)
+	}
+	if got, err := ResolveScriptEntry(base, "nse/sshv1.nse"); err != nil || got != "sshv1" {
+		t.Fatalf("ResolveScriptEntry(nse/sshv1.nse) = %q, %v", got, err)
+	}
+	writeDefaults(t, base, `{"schema_version":1,"nse":{"default_scripts":["sshv1"]}}`)
+	if got := LoadDefaultNSEScripts(base); !slices.Equal(got, []string{"sshv1"}) {
+		t.Fatalf("nse LoadDefaultNSEScripts = %q", got)
+	}
+	if matched, ok := ExpandScriptGlob(base, "ssh*"); !ok || !slices.Equal(matched, []string{"sshv1"}) {
+		t.Fatalf("nse ExpandScriptGlob = %v, %v", matched, ok)
 	}
 }

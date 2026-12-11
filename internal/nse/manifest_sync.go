@@ -276,20 +276,24 @@ func (sm *SyncManager) collectCatalog(ctx context.Context, repositories *Reposit
 	return scripts, first, skipped, notes, nil
 }
 
-// catalogScriptPath limits catalog sync to NSE files under scripts/: the
-// cleaned path must be scripts/<...>.nse with no .git component, so the sync
-// can never read or write repository metadata or arbitrary files.
+// catalogScriptPath limits catalog sync to NSE files under nse/ (the
+// sirius-scripts layout) or the legacy scripts/ layout: the cleaned path
+// must be nse/<...>.nse or scripts/<...>.nse with no .git component, so the
+// sync can never read or write repository metadata or arbitrary files.
 func catalogScriptPath(path string) error {
 	clean := filepath.ToSlash(filepath.Clean(path))
-	if !strings.HasPrefix(clean, "scripts/") || !strings.HasSuffix(clean, ".nse") || len(clean) <= len("scripts/.nse") {
-		return fmt.Errorf("script path %q must be scripts/<name>.nse", path)
-	}
-	for _, component := range strings.Split(clean, "/") {
-		if strings.EqualFold(component, ".git") {
-			return fmt.Errorf("script path %q enters .git", path)
+	for _, prefix := range []string{"nse/", "scripts/"} {
+		if !strings.HasPrefix(clean, prefix) || !strings.HasSuffix(clean, ".nse") || len(clean) <= len(prefix+".nse") {
+			continue
 		}
+		for _, component := range strings.Split(clean, "/") {
+			if strings.EqualFold(component, ".git") {
+				return fmt.Errorf("script path %q enters .git", path)
+			}
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("script path %q must be nse/<name>.nse or scripts/<name>.nse", path)
 }
 
 func safeScriptPath(base, path string) (string, error) {
@@ -344,6 +348,20 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 		if err := json.Unmarshal([]byte(*repoRaw), &repositories); err != nil || repositories.Repositories == nil {
 			return report, fmt.Errorf("invalid NSE repository list")
 		}
+		migratingDefault := false
+		for i, repo := range repositories.Repositories {
+			if repo.Name == legacyNSERepoName && strings.TrimSuffix(repo.URL, ".git") == strings.TrimSuffix(legacyNSERepoURL, ".git") {
+				// Only migrate when the replacement checkout is installed;
+				// otherwise keep serving the legacy checkout instead of
+				// pointing the catalog at a missing repository.
+				replacementPath := filepath.Clean(filepath.Join(sm.repoManager.BasePath, "..", defaultNSERepoName))
+				if !NewRepoManager(replacementPath, DefaultNSERepoURL).isGitRepo() {
+					continue
+				}
+				repositories.Repositories[i] = Repository{Name: defaultNSERepoName, URL: DefaultNSERepoURL}
+				migratingDefault = true
+			}
+		}
 		revisions := make(map[string]catalogRevision, len(repositories.Repositories))
 		candidates, first, skipped, notes, err := sm.collectCatalog(ctx, &repositories, revisions)
 		if err != nil {
@@ -377,10 +395,28 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 			candidate, found := candidates[id]
 			if source.Type == "repository" && (!found || candidate.repository != source.Repository) {
 				if found {
-					return report, fmt.Errorf("script %q changes repository ownership from %q to %q", id, source.Repository, candidate.repository)
+					// Ownership transfer is allowed when a repository is replaced
+					// in nse:repo-manifest: the add/update loop below re-homes the
+					// entry under the new repository while readCandidateContent
+					// still sees the previous owner's body. Simultaneous duplicate
+					// IDs across configured repositories are skipped by
+					// collectCatalog, and readCatalog rejects any ID present in
+					// both scripts and deletedScripts, so continuing here cannot
+					// resurrect a deleted entry.
+					continue
 				}
-				// Removed upstream: drop the entry and its unedited body; keep
-				// (and report) a body the user modified.
+				if _, configured := revisions[source.Repository]; !configured && len(repositories.Repositories) > 0 {
+					// The owning repository was replaced or removed while other
+					// repositories remain configured: prune the entry but preserve
+					// its stored body, which may be a user override.
+					delete(entries, rawID)
+					delete(ids, id)
+					report.Removed++
+					continue
+				}
+				// Removed upstream within a still-configured repository (or no
+				// repository remains configured): drop the entry and its
+				// unedited body; keep (and report) a body the user modified.
 				removal, err := sm.removedUpstream(ctx, id, rawID, entries[rawID], source, revisions[source.Repository], opts, expected)
 				if err != nil {
 					return report, fmt.Errorf("script %q: %w", id, err)
@@ -392,8 +428,6 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 					report.Retained++
 					report.KeptNotes = append(report.KeptNotes, id)
 					if removal.path != "" && removal.body != "" {
-						// The tracked file left with the upstream commit; keep
-						// the user's script runnable.
 						files = append(files, scriptFile{path: removal.path, content: removal.body})
 					}
 					continue
@@ -518,7 +552,18 @@ func (sm *SyncManager) syncCatalog(ctx context.Context, opts SyncOptions) (SyncR
 			}
 			files = append(files, scriptFile{path: path, content: body})
 		}
-		if manifestRaw == nil && first != nil {
+		if migratingDefault {
+			if err := errors.Join(failures...); err != nil {
+				return report, fmt.Errorf("validate replacement NSE catalog: %w", err)
+			}
+			repositoryJSON, err := json.Marshal(repositories)
+			if err != nil {
+				return report, err
+			}
+			value := string(repositoryJSON)
+			updates[ValKeyRepoManifestKey] = &value
+		}
+		if first != nil && (manifestRaw == nil || migratingDefault && string(root["name"]) == `"sirius-nse"` && first.Name == defaultNSERepoName) {
 			root["name"], _ = json.Marshal(first.Name)
 			root["version"], _ = json.Marshal(first.Version)
 			root["description"], _ = json.Marshal(first.Description)

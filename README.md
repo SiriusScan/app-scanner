@@ -196,11 +196,13 @@ GO_API_URL=http://sirius-go-api:8080
 
 # Scanning & Module Channel
 NMAP_PATH=/usr/bin/nmap
-NSE_BASE_PATH=/sirius-nse
-NSE_REPO_URL=https://github.com/SiriusScan/sirius-nse.git
+NSE_BASE_PATH=/sirius-scripts
+NSE_REPO_URL=https://github.com/SiriusScan/sirius-scripts.git
 NSE_REPO_REF=main
 NSE_SYNC_INTERVAL=1h
 NSE_AUTO_UPDATE=true
+NSE_FETCH_TIMEOUT=60s
+NSE_SCRIPTS_DIR=/opt/sirius/nse/sirius-scripts
 ```
 
 ### Runtime Module Updates & Scribe Phase
