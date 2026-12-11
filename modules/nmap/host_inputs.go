@@ -46,12 +46,18 @@ func captureHostInputs(ctx context.Context, xml string, host gonmap.Host) {
 	wantIndex := slices.Contains(capture.requested, "port_index")
 	if wantStates || wantIndex {
 		// go-nmap omits the named ports in compressed extrareasons.
-		if states := parsePortStates(xml); states != nil {
+		if members, complete := parsePortMembership(xml); members != nil {
 			if wantStates {
-				inputs["port_states"] = states
+				if rows := members.rows(false); rows != nil {
+					inputs["port_states"] = map[string]any{"complete": complete, "rows": rows}
+				}
 			}
 			if wantIndex {
-				inputs["port_index"] = indexMembership(states)
+				if rows := members.rows(true); rows != nil {
+					inputs["port_index"] = indexMembership(rows, complete)
+				} else {
+					inputs["port_index"] = map[string]any{"input_limit": true}
+				}
 			}
 		}
 	}

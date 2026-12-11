@@ -158,6 +158,9 @@ func (o *scanObservations) record(ctx context.Context, scheduled, measured strin
 
 func scanPortIndexRecord(id int, input any) (map[string]any, bool) {
 	portIndex, _ := input.(map[string]any)
+	if portIndex["input_limit"] == true {
+		return nil, true
+	}
 	complete, valid := portIndex["complete"].(bool)
 	rows, haveRows := portIndex["rows"].([]any)
 	if !valid || !haveRows || len(rows) > 2 {
@@ -212,6 +215,11 @@ func (o *scanObservations) inputs() map[string]any {
 			hosts = append(hosts, map[string]any{"id": id, "group": group})
 		}
 		inputs["mac_groups"] = envelope(hosts)
+	}
+	for _, name := range o.inputNames {
+		if _, exists := inputs[name]; !exists {
+			inputs[name] = map[string]any{"input_limit": true}
+		}
 	}
 	return inputs
 }

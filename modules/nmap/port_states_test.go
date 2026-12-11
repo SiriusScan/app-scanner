@@ -48,7 +48,7 @@ func TestPortMembershipWithholdsOversizedArgument(t *testing.T) {
 	for n := range values {
 		values[n] = byte(1 + n%2)
 	}
-	if rows := (portMembership{"tcp": values}).rows(); rows != nil {
+	if rows := (portMembership{"tcp": values}).rows(false); rows != nil {
 		t.Fatal("oversized membership reached the argument table")
 	}
 }

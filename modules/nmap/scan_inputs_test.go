@@ -2,7 +2,9 @@ package nmap
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -33,5 +35,23 @@ func TestScanInputCapture(t *testing.T) {
 		if got := MeasuredHostInputs(ctx); len(got) != 0 {
 			t.Fatalf("unexpected inputs for %q: %v", mac, got)
 		}
+	}
+}
+
+func TestIndexHasIndependentPortBudget(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<nmaprun><host><ports><port protocol="tcp" portid="443"><state state="open"/></port>`)
+	for n := 10000; n < 22000; n++ {
+		state := []string{"filtered", "closed"}[n%2]
+		fmt.Fprintf(&b, `<port protocol="tcp" portid="%d"><state state="%s"/></port>`, n, state)
+	}
+	b.WriteString("</ports></host></nmaprun>")
+	ctx := WithHostInputCapture(context.Background(), []string{"port_states", "port_index"})
+	if _, err := ParseScanOutput(ctx, b.String()); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"port_index": map[string]any{"complete": true, "rows": []any{map[string]any{"protocol": "tcp", "ports": "443"}}}}
+	if got := MeasuredHostInputs(ctx); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
 	}
 }

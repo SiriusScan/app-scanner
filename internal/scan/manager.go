@@ -557,7 +557,7 @@ func (sm *ScanManager) scheduleTargets(targetIPs []string) {
 			scan.SubScans = make(map[string]store.SubScan)
 		}
 		netScan := scan.SubScans["network"]
-		networkCompleted = observations != nil && netScan.Status == "completed"
+		networkCompleted = netScan.Status == "completed"
 		if networkCompleted {
 			// A replay while another subscan is still running must preserve
 			// the completed network execution and its observations.
@@ -802,7 +802,7 @@ func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally)
 	}
 
 	var updated *store.ScanResult
-	err := sm.scanUpdater.UpdateForScan(ctx, sm.currentScanID, func(scan *store.ScanResult) error {
+	apply := func(scan *store.ScanResult) error {
 		updated = nil
 		if scanIsTerminal(scan.Status) || scan.Status == "cancelling" {
 			return nil
@@ -832,7 +832,23 @@ func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally)
 		finishScanIfDone(scan)
 		updated = scan
 		return nil
-	})
+	}
+	err := sm.scanUpdater.UpdateForScan(ctx, sm.currentScanID, apply)
+	if err != nil && o != nil && updated != nil && ctx.Err() == nil {
+		// A CAS may commit before the transport loses its acknowledgement. Read
+		// through the same ID/scope check; retry only if progress did not move.
+		attempt := updated.SubScans["network"]
+		err = sm.scanUpdater.UpdateForScan(ctx, sm.currentScanID, func(scan *store.ScanResult) error {
+			current := scan.SubScans["network"]
+			if current.Progress == attempt.Progress && (scanObservationsMatch(current, o) ||
+				(current.Status == "completed" && attempt.Status == "completed" &&
+					bytes.Equal(current.Metadata, attempt.Metadata))) {
+				updated = scan
+				return nil
+			}
+			return apply(scan)
+		})
+	}
 	if err != nil {
 		return err
 	}

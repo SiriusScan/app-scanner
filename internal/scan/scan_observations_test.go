@@ -142,7 +142,8 @@ func TestScanObservationNetworkCompletion(t *testing.T) {
 	}
 
 	replay, _, _ := testManager(t, initial)
-	replay.scribe, replay.admittedScanPlan = rt, plan
+	// Replay after the selected catalog modules are no longer available.
+	replay.scribe = nil
 	replay.scanUpdater = NewScanUpdater(kv)
 	replay.scheduleTargets([]string{"192.0.2.20", "2001:db8::1"})
 	if len(replay.workerPool.tasks) != 0 || !reflect.DeepEqual(readTestScan(t, kv), got) {
@@ -303,7 +304,8 @@ func TestScanObservationInputBounds(t *testing.T) {
 	}
 	last := targets[len(targets)-1]
 	o.record(ctx, last, last, measuredScanFixture("22"))
-	if len(o.inputs()) != 0 {
+	limit := map[string]any{"input_limit": true}
+	if !reflect.DeepEqual(o.inputs(), map[string]any{"mac_groups": limit, "port_index": limit}) {
 		t.Fatal("published truncated inputs over the host limit")
 	}
 
@@ -317,7 +319,7 @@ func TestScanObservationInputBounds(t *testing.T) {
 	// Replacing an uncommitted measurement adjusts the aggregate byte limit.
 	o.record(ctx, targets[1], targets[1], measuredScanFixture(large))
 	inputs := o.inputs()
-	if inputs["port_index"] != nil || inputs["mac_groups"] == nil {
+	if !reflect.DeepEqual(inputs["port_index"], limit) || inputs["mac_groups"] == nil {
 		t.Fatal("oversized port input was truncated or affected independent MAC membership")
 	}
 }
@@ -363,5 +365,38 @@ func TestScanObservationRetainsSuccessfulSibling(t *testing.T) {
 	}
 	if len(results["test-index"]) == 0 || string(results["test-mac"]) != `{"status":"error"}` {
 		t.Fatalf("expected successful sibling and failure status: %s", obs.result)
+	}
+}
+
+type lostScanAckStore struct {
+	*fakeKVStore
+	loseNext bool
+}
+
+func (s *lostScanAckStore) CompareAndSetValue(ctx context.Context, key, expected, value string) (bool, error) {
+	swapped, err := s.fakeKVStore.CompareAndSetValue(ctx, key, expected, value)
+	if swapped && s.loseNext {
+		s.loseNext = false
+		return false, errors.New("lost acknowledgement after write")
+	}
+	return swapped, err
+}
+
+func TestScanObservationLostWriteAcknowledgement(t *testing.T) {
+	rt, plan := scanObservationTestRuntime(t)
+	sm, kv, _ := testManager(t, activeTestScan("lost-ack", 0))
+	sm.scribe, sm.admittedScanPlan = rt, plan
+	sm.scheduleTargets([]string{"192.0.2.1", "192.0.2.2"})
+	store := &lostScanAckStore{fakeKVStore: kv}
+	sm.scanUpdater = NewScanUpdater(store)
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+		store.loseNext = true
+		if err := sm.markHostComplete(ip, inventoryReportTally{inventoryReportAccepted: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := readTestScan(t, kv)
+	if result.HostsCompleted != 2 || result.SubScans["network"].Status != "completed" || sm.observations.finished != 2 {
+		t.Fatalf("completion not reconciled: %+v", result)
 	}
 }

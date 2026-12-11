@@ -7,16 +7,13 @@ import (
 	gonmap "github.com/lair-framework/go-nmap"
 )
 
-// indexMembership consumes only validated parsePortStates output and keeps
-// the named ports eligible for Nmap's numeric reverse index.
-func indexMembership(states map[string]any) map[string]any {
+// indexMembership combines open and open|filtered rows for each protocol.
+func indexMembership(eligibleRows []any, complete bool) map[string]any {
 	portsByProtocol := make(map[string][]string)
-	for _, value := range states["rows"].([]any) {
+	for _, value := range eligibleRows {
 		row := value.(map[string]any)
 		protocol := row["protocol"].(string)
-		if (protocol == "tcp" || protocol == "udp") && (row["state"] == "open" || row["state"] == "open|filtered") {
-			portsByProtocol[protocol] = append(portsByProtocol[protocol], row["ports"].(string))
-		}
+		portsByProtocol[protocol] = append(portsByProtocol[protocol], row["ports"].(string))
 	}
 	rows := []any{}
 	for _, protocol := range []string{"tcp", "udp"} {
@@ -24,7 +21,7 @@ func indexMembership(states map[string]any) map[string]any {
 			rows = append(rows, map[string]any{"protocol": protocol, "ports": strings.Join(ports, ",")})
 		}
 	}
-	return map[string]any{"complete": states["complete"], "rows": rows}
+	return map[string]any{"complete": complete, "rows": rows}
 }
 
 // measuredMAC returns one individual 48-bit address from this host's Nmap

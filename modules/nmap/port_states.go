@@ -94,18 +94,18 @@ func (m portMembership) add(proto, state string, ranges []interval) bool {
 // budget before converting Go values to Lua.
 const maxPortStateCSVBytes = 64 << 10
 
-func (m portMembership) rows() []any {
+func (m portMembership) rows(indexOnly bool) []any {
 	rows := []any{}
 	bytes := 0
 	for _, proto := range measuredProtocols {
 		values := m[proto]
-		if values == nil {
+		if values == nil || (indexOnly && proto == "sctp") {
 			continue
 		}
 		parts := make([][]string, len(measuredStates))
 		for n := 0; n < len(values); n++ {
 			tag := values[n]
-			if tag == 0 {
+			if tag == 0 || (indexOnly && measuredStates[tag-1] != "open" && measuredStates[tag-1] != "open|filtered") {
 				continue
 			}
 			first := n
@@ -134,30 +134,30 @@ func (m portMembership) rows() []any {
 	return rows
 }
 
-func parsePortStates(output string) map[string]any {
+func parsePortMembership(output string) (portMembership, bool) {
 	var report struct {
 		Hosts []struct {
 			Ports *xmlPortStates `xml:"ports"`
 		} `xml:"host"`
 	}
 	if xml.Unmarshal([]byte(output), &report) != nil || len(report.Hosts) == 0 || report.Hosts[0].Ports == nil {
-		return nil
+		return nil, false
 	}
 	ports := report.Hosts[0].Ports
 	if len(ports.Ports) == 0 && len(ports.Groups) == 0 {
-		return nil
+		return nil, false
 	}
 	membership := portMembership{}
 	for _, p := range ports.Ports {
 		n, ok := portNumber(p.ID)
 		if !ok || !membership.add(p.Protocol, p.State.Name, []interval{{n, n}}) {
-			return nil
+			return nil, false
 		}
 	}
 	complete := true
 	for _, g := range ports.Groups {
 		if g.Count <= 0 || !slices.Contains(measuredStates, g.State) {
-			return nil
+			return nil, false
 		}
 		named := 0
 		for _, r := range g.Reasons {
@@ -167,20 +167,16 @@ func parsePortStates(output string) map[string]any {
 			}
 			ranges, ok := measuredRanges(r.Ports, r.Count)
 			if !ok || !membership.add(r.Protocol, g.State, ranges) {
-				return nil
+				return nil, false
 			}
 			named += r.Count
 		}
 		if named > g.Count {
-			return nil
+			return nil, false
 		}
 		if named < g.Count {
 			complete = false
 		}
 	}
-	rows := membership.rows()
-	if rows == nil {
-		return nil
-	}
-	return map[string]any{"complete": complete, "rows": rows}
+	return membership, complete
 }
