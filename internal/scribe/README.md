@@ -124,7 +124,31 @@ or unavailable, the scanner omits the argument and the observation is
 inconclusive. This attribution describes the address in the operator's
 database.
 
+### ASN database and Tor consensus
+
+Select `scribe:asn-query` and set `SIRIUS_GEOIP_ASN_DB` to an operator-supplied
+GeoLite2-ASN MMDB v2 file of up to 128 MiB. The host input
+`ip_asn.autonomous_system_number` contains the ASN the database attributes to
+the target's literal IPv4 or IPv6 address. Country and ASN databases are
+configured independently. Restart the scanner to load updated files.
+
+Select `scribe:tor-consensus-checker` and set `SIRIUS_TOR_CONSENSUS_FILE` to a
+raw, unflavored v3 consensus already authenticated by your Tor client.
+The scanner loads a startup snapshot, then checks its validity interval
+at lookup time. A usable snapshot supplies `tor_consensus.listed_in_consensus`
+as a boolean for primary IPv4 relay addresses. Expired snapshots and
+unsupported addresses supply no measurement. To load a new consensus,
+replace the file and restart the scanner.
+
 ### Scan-wide observations
+
+For `scribe:targets-xml`, set `SIRIUS_NMAP_XML_FILE` to the operator's saved
+Nmap XML report before starting the scanner. The scanner retains only IPv4
+and IPv6 address row counts for hosts recorded as up. Duplicate rows
+contribute separately. These counts describe the saved report at startup
+and appear only on selecting the module. To bind the report to an owning
+subject, set `SIRIUS_NMAP_XML_SUBJECT` to its exact ID. An unset subject
+binds the file to global scans. Other subjects receive no measurement.
 
 Manifest entries with `"target_scope": "scan"` declare an empty capability
 list and select one `scan_input`. The runner executes these modules at network

@@ -47,6 +47,11 @@ type Options struct {
 	// CountryDBPath is the operator-provided Country MMDB snapshot to load at startup.
 	// An empty path disables country lookups.
 	CountryDBPath string
+	// ASNDBPath is the operator-provided ASN MMDB snapshot to load at startup.
+	// An empty path disables ASN lookups.
+	ASNDBPath string
+	// TorConsensusPath is a local consensus authenticated by the operator.
+	TorConsensusPath string
 }
 
 // DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
@@ -128,13 +133,15 @@ type Summary struct {
 
 // Runner executes catalog modules. It is safe for concurrent use.
 type Runner struct {
-	catalog   *Catalog
-	engine    *sdk.Engine
-	http      *HTTPClient
-	functions map[string]sdk.Function
-	slots     chan struct{}
-	version   string
-	countryDB *countryDB
+	catalog      *Catalog
+	engine       *sdk.Engine
+	http         *HTTPClient
+	functions    map[string]sdk.Function
+	slots        chan struct{}
+	version      string
+	countryDB    *countryDB
+	asnDB        *asnDB
+	torConsensus *torConsensus
 }
 
 // NewRunner builds the engine and capability registry once.
@@ -177,16 +184,25 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 	if err != nil {
 		slog.Warn("Scribe country lookup unavailable", "error", err)
 	}
+	asnDB, err := newASNDB(options.ASNDBPath)
+	if err != nil {
+		slog.Warn("Scribe ASN lookup unavailable", "error", err)
+	}
+	consensus, err := newTorConsensus(options.TorConsensusPath)
+	if err != nil {
+		slog.Warn("Scribe Tor consensus unavailable", "error", err)
+	}
 	return &Runner{
 		catalog: catalog, engine: engine, http: httpClient, functions: functions,
-		slots: slots, version: EngineVersion(), countryDB: countryDB,
+		slots: slots, version: EngineVersion(), countryDB: countryDB, asnDB: asnDB, torConsensus: consensus,
 	}, nil
 }
 
-// Close releases idle HTTP connections and the country database snapshot.
+// Close releases idle HTTP connections and the local database snapshots.
 func (r *Runner) Close() {
 	r.http.Close()
 	_ = r.countryDB.Close()
+	_ = r.asnDB.Close()
 }
 
 // Catalog returns the runner's module catalog.
@@ -301,6 +317,28 @@ func Targets(facts HostFacts) []sdk.Target {
 	return targets
 }
 
+// hostMeasurement reads configured reference data only for a requested input.
+// Lookup misses, invalid records and unavailable snapshots leave the argument absent.
+func (r *Runner) hostMeasurement(name string, addr netip.Addr, facts HostFacts) any {
+	switch name {
+	case "ip_country":
+		if country, _ := r.countryDB.lookup(addr); country != "" {
+			return map[string]any{"country_iso_code": country}
+		}
+	case "ip_asn":
+		if asn, _ := r.asnDB.lookup(addr); asn != 0 {
+			return map[string]any{asnField: int64(asn)}
+		}
+	case "tor_consensus":
+		if listed, ok := r.torConsensus.lookup(addr, time.Now()); ok {
+			return map[string]any{"listed_in_consensus": listed}
+		}
+	default:
+		return facts.HostInputs[name]
+	}
+	return nil
+}
+
 // RunForHost runs endpoint modules on open TCP/UDP ports and host modules
 // once on the measured host, then maps the results. Module failures are counted and logged, never
 // returned: the error reports only that the run could not start.
@@ -318,11 +356,16 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		return nil, summary, nil
 	}
 	hostModules := 0
-	wantsCountry := false
+	var hostInputs map[string]any
 	for _, module := range modules {
 		if module.TargetScope == "host" {
 			hostModules++
-			wantsCountry = wantsCountry || module.HostInput == "ip_country"
+			if hostInputs == nil {
+				hostInputs = make(map[string]any)
+			}
+			if _, seen := hostInputs[module.HostInput]; !seen {
+				hostInputs[module.HostInput] = r.hostMeasurement(module.HostInput, addr, facts)
+			}
 		}
 	}
 	var targets []sdk.Target
@@ -337,21 +380,13 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 	if taskCount == 0 {
 		return nil, summary, nil
 	}
-	var country string
-	if wantsCountry && r.countryDB != nil {
-		country, _ = r.countryDB.lookup(addr)
-	}
 	byID := make(map[string]Module, len(modules))
 	tasks := make([]sdk.Task, 0, taskCount)
 	for _, module := range modules {
 		byID[module.ID] = module
 		if module.TargetScope == "host" {
 			args := map[string]any{}
-			if module.HostInput == "ip_country" {
-				if country != "" {
-					args["ip_country"] = map[string]any{"country_iso_code": country}
-				}
-			} else if input, ok := facts.HostInputs[module.HostInput]; ok {
+			if input := hostInputs[module.HostInput]; input != nil {
 				args[module.HostInput] = input
 			}
 			tasks = append(tasks, sdk.Task{

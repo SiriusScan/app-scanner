@@ -21,8 +21,10 @@ const maxScribeFallbackPorts = 1024
 
 // scribeRuntime is shared by every run snapshot of one ScanManager.
 type scribeRuntime struct {
-	catalog *scribe.Catalog
-	runner  *scribe.Runner
+	catalog            *scribe.Catalog
+	runner             *scribe.Runner
+	savedReport        *scribe.XMLAddressCounts
+	savedReportSubject string
 }
 
 // newScribeRuntime creates the module catalog under the NSE checkout, loads
@@ -34,12 +36,23 @@ func newScribeRuntime(kvStore store.KVStore) *scribeRuntime {
 	if err := catalog.Refresh(ctx); err != nil {
 		slog.Warn("Initial Scribe catalog refresh failed", "error", err)
 	}
-	runner, err := scribe.NewRunner(catalog, scribe.Options{CountryDBPath: os.Getenv("SIRIUS_GEOIP_COUNTRY_DB")})
+	runner, err := scribe.NewRunner(catalog, scribe.Options{
+		CountryDBPath:    os.Getenv("SIRIUS_GEOIP_COUNTRY_DB"),
+		ASNDBPath:        os.Getenv("SIRIUS_GEOIP_ASN_DB"),
+		TorConsensusPath: os.Getenv("SIRIUS_TOR_CONSENSUS_FILE"),
+	})
 	if err != nil {
 		slog.Error("Scribe runtime unavailable; Scribe modules will not run", "error", err)
 		return &scribeRuntime{catalog: catalog}
 	}
-	return &scribeRuntime{catalog: catalog, runner: runner}
+	counts, err := scribe.LoadXMLAddressCounts(os.Getenv("SIRIUS_NMAP_XML_FILE"))
+	if err != nil {
+		slog.Warn("Scribe saved Nmap report unavailable", "error", err)
+	}
+	return &scribeRuntime{
+		catalog: catalog, runner: runner, savedReport: counts,
+		savedReportSubject: os.Getenv("SIRIUS_NMAP_XML_SUBJECT"),
+	}
 }
 
 // wireScribeModuleSync makes every module repository update refresh the

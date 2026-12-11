@@ -28,11 +28,12 @@ const (
 // scanObservations belongs to one scheduled execution and is shared by all
 // its host snapshots. Only anonymous ordinals leave the collector.
 type scanObservations struct {
-	runID      string
-	modules    []scribe.Module
-	inputNames []string
-	hostIDs    []string
-	ordinals   map[netip.Addr]int
+	runID       string
+	modules     []scribe.Module
+	inputNames  []string // Measurements requested from each Nmap invocation.
+	savedReport *scribe.XMLAddressCounts
+	hostIDs     []string
+	ordinals    map[netip.Addr]int
 
 	mu        sync.Mutex
 	completed []bool
@@ -55,7 +56,13 @@ func (sm *ScanManager) prepareScanObservations(targets []string) ([]string, *sca
 	for _, module := range modules {
 		if module.TargetScope == "scan" {
 			o.modules = append(o.modules, module)
-			if !slices.Contains(o.inputNames, module.ScanInput) {
+			if module.ScanInput == "xml_address_counts" {
+				// The report belongs to the operator-configured subject. An
+				// empty binding applies only to unscoped scans.
+				if sm.subjectID == sm.scribe.savedReportSubject {
+					o.savedReport = sm.scribe.savedReport
+				}
+			} else if !slices.Contains(o.inputNames, module.ScanInput) {
 				o.inputNames = append(o.inputNames, module.ScanInput)
 			}
 		}
@@ -192,6 +199,9 @@ func scanPortIndexRecord(id int, input any) (map[string]any, bool) {
 // inputs is called with mu held, after all scheduled host attempts finished.
 func (o *scanObservations) inputs() map[string]any {
 	inputs := make(map[string]any, len(o.inputNames))
+	if o.savedReport != nil {
+		inputs["xml_address_counts"] = map[string]any{"ipv4": o.savedReport.IPv4, "ipv6": o.savedReport.IPv6}
+	}
 	envelope := func(hosts []any) map[string]any {
 		return map[string]any{"expected_hosts": len(o.ordinals), "hosts": hosts}
 	}
