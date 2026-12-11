@@ -3,6 +3,7 @@ package scribe
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -439,5 +440,40 @@ func TestHTTPGetSelectedOriginDoesNotChangeScheme(t *testing.T) {
 	if resp["status"] != int64(http.StatusBadRequest) || origin["scheme"] != "http" ||
 		connections.Load() != 1 || requests.Load() != 0 {
 		t.Fatalf("response=%#v connections=%d application requests=%d", resp, connections.Load(), requests.Load())
+	}
+}
+
+func TestHTTPPostSelectedOriginJSON(t *testing.T) {
+	const body = `{"jsonrpc":"2.0","method":"apiinfo.version","params":[],"id":1}`
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodPost || r.URL.RequestURI() != "/selected" || !r.Close ||
+			r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "" ||
+			r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("unexpected request: %s %s close=%t", r.Method, r.URL, r.Close)
+		}
+		var got strings.Builder
+		if _, err := io.Copy(&got, r.Body); err != nil || got.String() != body {
+			t.Errorf("body=%q error=%v", got.String(), err)
+		}
+		w.Header().Set("Location", "/not-selected")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: "fixture.example", IP: ip, Port: port, Protocol: "tcp", TLS: true}
+	client := newTestClient(t)
+	args := []any{"/selected", body, "selected-origin-json"}
+	resp := responseMap(t)(client.Post(t.Context(), target, args))
+	origin := resp["origin"].(map[string]any)
+	if resp["status"] != int64(http.StatusFound) || origin["scheme"] != "https" ||
+		origin["headers_complete"] != true || origin["observed_at"] == "" || requests.Load() != 1 {
+		t.Fatalf("response=%#v requests=%d", resp, requests.Load())
+	}
+	target.TLS = false
+	resp = responseMap(t)(client.Post(t.Context(), target, args))
+	if resp["status"] != int64(http.StatusBadRequest) || requests.Load() != 1 {
+		t.Fatalf("scheme mismatch response=%#v requests=%d", resp, requests.Load())
 	}
 }
