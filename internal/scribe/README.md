@@ -78,6 +78,7 @@ The registered capabilities are:
 | --- | --- |
 | `http.get`, `http.head` | Same contract as Scribe's `httpcap`: origin-form path plus optional string headers; returns `{status, headers, body}` with lowercase header names and array values. Requests go only to the target's IP and port. No proxy is used and redirects are not followed. Limits: 1 MiB body (a larger body is an error), 64 KiB response headers, 10 s timeout. Host, framing and proxy headers are reserved. **Certificates are not verified**, because scanned services are often self-signed. SNI is sent when `target.host` is a hostname. TLS responses also include `tls = {version, cipher_suite, subject, issuer, not_before, not_after, verified=false}`. |
 | `tcp.exchange` | Scribe's stock `tcpcap` (bounded single-connection exchange). Its TLS mode verifies certificates. |
+| `xmpp.features` | Bounded, credential-free RFC 6120 pre-authentication `<stream:features>` acquisition using Go's standard `encoding/xml` decoder (64 KiB read cap, DTD/entity directives rejected, no external references, direct-TLS endpoints observed via `scannerTLSConfig`). |
 
 POST/PUT/PATCH and UDP are not registered.
 
