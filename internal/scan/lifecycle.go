@@ -263,6 +263,7 @@ func (sm *ScanManager) forHostPorts(portList string) *ScanManager {
 	run.cancel = sm.cancel
 	run.coordinator = sm.coordinator
 	run.observations = sm.observations
+	run.targetDNSOtherAddresses = sm.targetDNSOtherAddresses
 	return run
 }
 

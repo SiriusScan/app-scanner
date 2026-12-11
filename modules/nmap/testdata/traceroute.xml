@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- Offline fixture following Nmap output.cc at 049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35. -->
+<nmaprun scanner="nmap" version="7.99" xmloutputversion="1.05">
+<host>
+<status state="up" reason="syn-ack" reason_ttl="51"/>
+<address addr="192.0.2.77" addrtype="ipv4"/>
+<hostnames><hostname name="destination.example" type="PTR"/></hostnames>
+<ports><port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="51"/></port></ports>
+<trace port="443" proto="tcp">
+<hop ttl="1" ipaddr="198.51.100.20" rtt="--" host="first.example"/>
+<hop ttl="3" ipaddr="198.51.100.20" rtt="0.35"/>
+<hop ttl="4" ipaddr="198.51.100.25" rtt="0.62" host="operator-target.example"/>
+<hop ttl="5" ipaddr="192.0.2.77" rtt="0.87" host="destination.example"/>
+</trace>
+</host>
+</nmaprun>

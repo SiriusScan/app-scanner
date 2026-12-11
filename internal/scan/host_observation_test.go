@@ -55,13 +55,14 @@ func TestHostObservationReceivesOnlyMeasuredPortStates(t *testing.T) {
 	const open = `<port protocol="tcp" portid="22"><state state="open"/></port><port protocol="udp" portid="53"><state state="open"/></port>`
 	row := func(p, s, r string) any { return map[string]any{"protocol": p, "state": s, "ports": r} }
 	for _, tc := range []struct {
-		name, ports string
-		endpoints   int
-		expected    any
+		name, address, ports string
+		endpoints            int
+		expected             any
 	}{
-		{"mixed", open + closed + extra, 2, map[string]any{"complete": true, "rows": []any{row("tcp", "open", "22"), row("tcp", "closed", "23,26-27"), row("tcp", "filtered", "24,28"), row("udp", "open", "53")}}},
-		{"only closed", closed, 0, map[string]any{"complete": true, "rows": []any{row("tcp", "closed", "23")}}},
-		{"no port measurement", "", 0, map[string]any{"available": false}},
+		{"mixed", "192.0.2.77", open + closed + extra, 2, map[string]any{"complete": true, "rows": []any{row("tcp", "open", "22"), row("tcp", "closed", "23,26-27"), row("tcp", "filtered", "24,28"), row("udp", "open", "53")}}},
+		{"only closed", "192.0.2.77", closed, 0, map[string]any{"complete": true, "rows": []any{row("tcp", "closed", "23")}}},
+		{"no port measurement", "192.0.2.77", "", 0, map[string]any{"available": false}},
+		{"different XML host", "192.0.2.99", open, 0, map[string]any{"available": false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const ip = "192.0.2.77"
@@ -71,7 +72,7 @@ func TestHostObservationReceivesOnlyMeasuredPortStates(t *testing.T) {
 				if c.Target != ip || c.PortRange != "22-24,26-28,53" || !c.ServiceDetectionOnly {
 					t.Fatalf("unexpected Nmap configuration %+v", c)
 				}
-				return nmap.ParseScanOutput(c.Ctx, `<nmaprun><host><address addr="192.0.2.77" addrtype="ipv4"/><ports>`+tc.ports+`</ports></host></nmaprun>`)
+				return nmap.ParseScanOutput(c.Ctx, `<nmaprun><host><address addr="`+tc.address+`" addrtype="ipv4"/><ports>`+tc.ports+`</ports></host></nmaprun>`)
 			}
 			t.Cleanup(func() { nmapScanWithConfig = previous })
 			t.Setenv("SIRIUS_API_KEY_FILE", "")
@@ -82,8 +83,9 @@ func TestHostObservationReceivesOnlyMeasuredPortStates(t *testing.T) {
 			logger := &hostObservationLogger{}
 			sm := &ScanManager{ctx: ctx, currentScanID: "a", apiBaseURL: "http://fixture.invalid", apiHTTPClient: inventoryFixtureClient(http.StatusOK, "{}"), scanUpdater: &ScanUpdater{kvStore: kv, keyed: true}, kvStore: kv, logger: logger, scribe: rt, admittedScanPlan: plan, toolFactory: factory}
 			var reports inventoryReportTally
-			if err := sm.runVulnerabilityPhase(ctx, ip, "22-24,26-28,53", nil, &reports); err != nil {
-				t.Fatal(err)
+			err := sm.runVulnerabilityPhase(ctx, ip, "22-24,26-28,53", nil, &reports)
+			if (err != nil) != (tc.address != ip) {
+				t.Fatalf("scan %s with report for %s: %v", ip, tc.address, err)
 			}
 			meta := logger.metadata
 			if meta["completed"] != 1+tc.endpoints || meta["targets"] != 1+tc.endpoints || meta["failed"] != 0 || meta["skipped"] != 0 || meta["records"] != 0 {

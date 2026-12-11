@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap">
+  <host>
+    <status state="up" reason="user-set"/>
+    <address addr="192.0.2.42" addrtype="ipv4"/>
+    <ports>
+      <port protocol="udp" portid="161">
+        <state state="open" reason="udp-response"/>
+        <service name="snmp" product="Example SNMPv3 server" method="probed" conf="10"/>
+        <script id="snmp-info" output="&#xa;  enterprise: Example&#xa;  engineIDFormat: mac&#xa;  engineIDData: 02:00:00:00:00:01&#xa;  snmpEngineBoots: 6&#xa;  snmpEngineTime: 358d01h26m34s">
+          <elem key="enterprise">Example</elem>
+          <elem key="engineIDFormat">mac</elem>
+          <elem key="engineIDData">02:00:00:00:00:01</elem>
+          <elem key="snmpEngineBoots">6</elem>
+          <elem key="snmpEngineTime">358d01h26m34s</elem>
+        </script>
+      </port>
+    </ports>
+  </host>
+</nmaprun>

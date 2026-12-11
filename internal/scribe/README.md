@@ -93,6 +93,17 @@ The `smb_uptime` host input requires a paired current and boot time from an
 existing `smb2-time` result. The module returns elapsed seconds. Missing and
 unavailable boot times yield an inconclusive observation.
 
+The `dns_resolution` host input carries `other_address_count` for the first
+hostname associated with a target IP. It reuses the target preparation
+lookup and counts distinct other addresses of the same IP family.
+
+For integrations supplying Nmap XML, the `snmp_engine_boots` input carries
+the SNMPv3 engine boot counter from one eligible structured UDP result.
+The `trace_hops` input carries the number of distinct responding intermediate
+IP addresses and whether the recorded path to the destination has a response
+at every TTL. Stock Community scan settings do not collect UDP or traceroute
+evidence. Both inputs are available with qualifying saved XML.
+
 ### MaxMind country database
 
 To use `scribe:ip-geolocation-maxmind`, supply a GeoIP2-Country or

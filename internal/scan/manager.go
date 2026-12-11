@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -517,7 +518,10 @@ func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 func (sm *ScanManager) prepareScanTargetsWithLookup(targets []Target, lookupIP func(string) ([]net.IP, error)) ([]string, error) {
 	seen := make(map[string]bool)
 	hostnames := make(map[string]string)
-	dnsCounts := make(map[string]int)
+	var dnsCounts map[string]int
+	if slices.Contains(sm.selectedHostInputs(nil), "dns_resolution") {
+		dnsCounts = make(map[string]int)
+	}
 	var ips []string
 	var lastErr error
 	for _, target := range targets {
@@ -531,9 +535,6 @@ func (sm *ScanManager) prepareScanTargetsWithLookup(targets []Target, lookupIP f
 			lastErr = fmt.Errorf("target %q: %w", target.Value, err)
 			continue
 		}
-		if target.Type == DNSName && net.ParseIP(strings.TrimSpace(target.Value)) == nil {
-			recordDNSOtherAddresses(dnsCounts, expanded)
-		}
 		for _, ip := range expanded {
 			if target.Type == DNSName {
 				if _, exists := hostnames[ip]; !exists {
@@ -543,6 +544,11 @@ func (sm *ScanManager) prepareScanTargetsWithLookup(targets []Target, lookupIP f
 			if !seen[ip] {
 				seen[ip] = true
 				ips = append(ips, ip)
+			}
+		}
+		if dnsCounts != nil && target.Type == DNSName {
+			if _, err := netip.ParseAddr(strings.TrimSpace(target.Value)); err != nil {
+				recordDNSOtherAddresses(dnsCounts, expanded)
 			}
 		}
 	}
@@ -1044,13 +1050,7 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	if sm.observations != nil {
 		inputs = append(inputs, sm.observations.inputNames...)
 	}
-	if sm.scribe != nil && sm.scribe.catalog != nil {
-		for _, id := range sm.hostScribeSelection() {
-			if m, ok := sm.scribe.catalog.Lookup(id); ok && m.TargetScope == "host" {
-				inputs = append(inputs, m.HostInput)
-			}
-		}
-	}
+	inputs = sm.selectedHostInputs(inputs)
 	if len(inputs) > 0 {
 		nmapCtx = nmap.WithHostInputCapture(nmapCtx, inputs)
 	}
@@ -1058,7 +1058,9 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	vulnResults, err := vulnStrategy.ExecuteWithContext(nmapCtx, ip)
 	duration := time.Since(startTime)
 	portDetails := detailSink.Details()
-
+	if err == nil && vulnResults.IP != "" && scanObservationAddr(vulnResults.IP) != scanObservationAddr(ip) {
+		err = fmt.Errorf("Nmap report address %q differs from scheduled target %q", vulnResults.IP, ip)
+	}
 	if err != nil {
 		sm.observations.record(ctx, ip, "", nil)
 		sm.logger.LogToolExecution(sm.currentScanID, ip, "nmap", duration, false, map[string]interface{}{

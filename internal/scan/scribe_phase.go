@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"maps"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -122,6 +121,17 @@ func (sm *ScanManager) hostScribeSelection() []string {
 	return sm.scribeSelection
 }
 
+func (sm *ScanManager) selectedHostInputs(inputs []string) []string {
+	if sm.scribe != nil && sm.scribe.catalog != nil {
+		for _, id := range sm.hostScribeSelection() {
+			if m, ok := sm.scribe.catalog.Lookup(id); ok && m.TargetScope == "host" {
+				inputs = append(inputs, m.HostInput)
+			}
+		}
+	}
+	return inputs
+}
+
 // runScribePhase runs the selected Scribe modules for one host after nmap
 // and records their findings under the "scribe" source. Nothing here can fail
 // or cancel the scan: errors are logged and the phase is skipped.
@@ -135,10 +145,20 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 		return
 	}
 	selection := scribe.Selection{IDs: ids}
+	var hostInputs map[string]any
+	scheduled := scanObservationAddr(ip)
+	if scheduled.IsValid() && scanObservationAddr(nmapHost.IP) == scheduled {
+		hostInputs = nmap.MeasuredHostInputs(ctx)
+	} else {
+		// Resolver and enumeration facts belong to the scheduled address.
+		// A missing or different XML host cannot supply its service facts.
+		nmapHost = sirius.Host{}
+		details = nil
+	}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
-	facts.HostInputs = nmap.MeasuredHostInputs(ctx)
+	facts.HostInputs = hostInputs
 	if len(sm.targetDNSOtherAddresses) > 0 {
-		if count, ok := sm.targetDNSOtherAddresses[net.ParseIP(ip).String()]; ok {
+		if count, ok := sm.targetDNSOtherAddresses[scheduled.String()]; ok {
 			// Nmap's host inputs may be shared with other consumers.
 			inputs := make(map[string]any, len(facts.HostInputs)+1)
 			maps.Copy(inputs, facts.HostInputs)

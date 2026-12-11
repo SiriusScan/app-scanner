@@ -256,7 +256,16 @@ func processNmapOutput(output string) (sirius.Host, error) {
 func parseNmapOutput(ctx context.Context, output string) (sirius.Host, []PortDetail, error) {
 	host := sirius.Host{}
 
-	var nmapRun nmap.NmapRun
+	capture := hostCaptureFrom(ctx)
+	if capture != nil {
+		capture.replaceInputs(nil)
+	}
+	// Progress and timing estimates at the run level are irrelevant to
+	// host inventory. Nmap can print "--" for an unavailable estimate.
+	var nmapRun struct {
+		XMLName xml.Name      `xml:"nmaprun"`
+		Hosts   []nmapXMLHost `xml:"host"`
+	}
 	if err := xml.Unmarshal([]byte(output), &nmapRun); err != nil {
 		return host, nil, fmt.Errorf("error unmarshalling XML: %w", err)
 	}
@@ -267,7 +276,9 @@ func parseNmapOutput(ctx context.Context, output string) (sirius.Host, []PortDet
 	}
 
 	nmapHost := nmapRun.Hosts[0]
-	captureHostInputs(ctx, output, nmapHost)
+	if capture != nil {
+		capture.collect(output, nmapHost)
+	}
 
 	// Process basic host information
 	if len(nmapHost.Addresses) > 0 {
