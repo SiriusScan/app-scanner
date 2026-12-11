@@ -40,6 +40,7 @@ const (
 	CapTCPExchange = "tcp.exchange"
 	CapUDPExchange = "udp.exchange"
 	CapDNSQuery    = "dns.query"
+	CapVMwareAbout = "vmware.about"
 )
 
 const (
@@ -516,6 +517,7 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapTCPExchange: TCPExchange,
 		CapUDPExchange: udpcap.Function,
 		CapDNSQuery:    DNSQuery,
+		CapVMwareAbout: VMwareAbout,
 	}
 }
 
