@@ -38,6 +38,7 @@ const (
 	CapHTTPPatch   = "http.patch"
 	CapTCPExchange = "tcp.exchange"
 	CapUDPExchange = "udp.exchange"
+	CapVMwareAbout = "vmware.about"
 )
 
 const (
@@ -512,6 +513,7 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapHTTPPatch:   httpClient.Patch,
 		CapTCPExchange: TCPExchange,
 		CapUDPExchange: udpcap.Function,
+		CapVMwareAbout: VMwareAbout,
 	}
 }
 
