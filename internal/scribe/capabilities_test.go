@@ -361,3 +361,76 @@ func ExampleFunctions() {
 	fmt.Println(len(Functions(client)))
 	// Output: 7
 }
+
+func TestHTTPGetSelectedOrigin(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		for _, hostClass := range []string{"dns", "ip", "unknown"} {
+			t.Run(fmt.Sprintf("tls=%t/%s", secure, hostClass), func(t *testing.T) {
+				var requests atomic.Int32
+				var connections atomic.Int32
+				server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					if r.Method != http.MethodGet || r.URL.RequestURI() != "/" || !r.Close ||
+						r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+						t.Errorf("unexpected request: %s %s (close=%t)", r.Method, r.URL, r.Close)
+					}
+					w.Header().Set("Location", "/do-not-follow")
+					w.WriteHeader(http.StatusFound)
+				}))
+				server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+					if state == http.StateNew {
+						connections.Add(1)
+					}
+				}
+				scheme := "http"
+				if secure {
+					server.StartTLS()
+					scheme = "https"
+				} else {
+					server.Start()
+				}
+				defer server.Close()
+				ip, port := endpoint(t, server)
+				host := map[string]string{"dns": "fixture.example", "ip": ip, "unknown": "127.1"}[hostClass]
+				target := sdk.Target{Host: host, IP: ip, Port: port, Protocol: "tcp", TLS: secure}
+				client := newTestClient(t)
+				for i := 0; i < 2; i++ {
+					resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", "selected-origin"}))
+					origin, ok := resp["origin"].(map[string]any)
+					if resp["status"] != int64(http.StatusFound) || !ok || origin["scheme"] != scheme ||
+						origin["host_class"] != hostClass || origin["headers_complete"] != true {
+						t.Fatalf("response status=%v origin=%#v", resp["status"], resp["origin"])
+					}
+				}
+				if requests.Load() != 2 || connections.Load() != 2 {
+					t.Fatalf("requests=%d connections=%d", requests.Load(), connections.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestHTTPGetSelectedOriginDoesNotChangeScheme(t *testing.T) {
+	var requests atomic.Int32
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: "fixture.example", IP: ip, Port: port, Protocol: "tcp"}
+	client := newTestClient(t)
+	resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", "selected-origin"}))
+	origin := resp["origin"].(map[string]any)
+	if resp["status"] != int64(http.StatusBadRequest) || origin["scheme"] != "http" ||
+		connections.Load() != 1 || requests.Load() != 0 {
+		t.Fatalf("response=%#v connections=%d application requests=%d", resp, connections.Load(), requests.Load())
+	}
+}
