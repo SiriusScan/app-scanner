@@ -39,6 +39,7 @@ const (
 	CapTCPExchange = "tcp.exchange"
 	CapUDPExchange = "udp.exchange"
 	CapDNSQuery    = "dns.query"
+	CapDNSDNSSEC   = "dns.dnssec_rrset"
 )
 
 const (
@@ -514,6 +515,7 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapTCPExchange: TCPExchange,
 		CapUDPExchange: udpcap.Function,
 		CapDNSQuery:    DNSQuery,
+		CapDNSDNSSEC:   DNSDNSSECRRset,
 	}
 }
 

@@ -27,6 +27,8 @@ const (
 	maxDNSTXTRecordBytes   = 4096
 	dnsTypeDNAME           = dnsmessage.Type(39)
 	dnsTypeRRSIG           = dnsmessage.Type(46)
+	dnsTypeDNSKEY          = dnsmessage.Type(48)
+	dnsTypeCAA             = dnsmessage.Type(257)
 )
 
 // DNSQuery implements the bounded, non-recursive "dns.query" capability.
@@ -34,17 +36,9 @@ const (
 // IN-class query with RD=0 strictly to the selected UDP or non-TLS TCP
 // endpoint, validates message attribution, and returns typed RRset data.
 func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("DNS context is required")
-	}
-	if err := ctx.Err(); err != nil {
+	addr, err := validateDNSTarget(ctx, target)
+	if err != nil {
 		return nil, err
-	}
-	if err := target.Validate(); err != nil {
-		return nil, err
-	}
-	if target.Port == 0 || (target.Protocol != "udp" && target.Protocol != "tcp") || target.TLS {
-		return nil, fmt.Errorf("DNS query requires an explicit non-TLS UDP or TCP endpoint")
 	}
 	if len(args) != 2 {
 		return nil, fmt.Errorf("dns.query requires qname and qtype")
@@ -72,9 +66,45 @@ func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
 		return nil, fmt.Errorf("encode DNS name: %w", err)
 	}
 
+	reqID, queryWire, err := packDNSQuery(wireName, rrType, false)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, defaultDNSTimeout)
+	defer cancel()
+
+	reply, err := exchangeDNSWire(ctx, target.Protocol, addr, queryWire)
+	if err != nil {
+		return nil, err
+	}
+	return parseDNSReply(reply, reqID, canonicalName, wireFQDN, qtype, rrType, target.Protocol)
+}
+
+func validateDNSTarget(ctx context.Context, target sdk.Target) (string, error) {
+	if ctx == nil {
+		return "", fmt.Errorf("DNS context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := target.Validate(); err != nil {
+		return "", err
+	}
+	if target.Port == 0 || (target.Protocol != "udp" && target.Protocol != "tcp") || target.TLS {
+		return "", fmt.Errorf("DNS query requires an explicit non-TLS UDP or TCP endpoint")
+	}
+	host := target.Host
+	if target.IP != "" {
+		host = target.IP
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(target.Port))), nil
+}
+
+func packDNSQuery(wireName dnsmessage.Name, rrType dnsmessage.Type, dnssecOK bool) (uint16, []byte, error) {
 	var idBytes [2]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
-		return nil, fmt.Errorf("generate DNS transaction ID: %w", err)
+		return 0, nil, fmt.Errorf("generate DNS transaction ID: %w", err)
 	}
 	reqID := binary.BigEndian.Uint16(idBytes[:])
 
@@ -89,25 +119,50 @@ func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
 			Class: dnsmessage.ClassINET,
 		}},
 	}
+	if dnssecOK {
+		var optHeader dnsmessage.ResourceHeader
+		if err := optHeader.SetEDNS0(maxUDPDNSReplyBytes, dnsmessage.RCodeSuccess, true); err != nil {
+			return 0, nil, fmt.Errorf("configure EDNS0 OPT: %w", err)
+		}
+		queryMsg.Additionals = []dnsmessage.Resource{{
+			Header: optHeader,
+			Body:   &dnsmessage.OPTResource{},
+		}}
+	}
 	queryWire, err := queryMsg.Pack()
 	if err != nil {
-		return nil, fmt.Errorf("pack DNS query: %w", err)
+		return 0, nil, fmt.Errorf("pack DNS query: %w", err)
 	}
+	return reqID, queryWire, nil
+}
 
-	ctx, cancel := context.WithTimeout(ctx, defaultDNSTimeout)
-	defer cancel()
-
-	host := target.Host
-	if target.IP != "" {
-		host = target.IP
-	}
-	addr := net.JoinHostPort(host, strconv.Itoa(int(target.Port)))
-
-	reply, err := exchangeDNSWire(ctx, target.Protocol, addr, queryWire)
+func startDNSReply(reply []byte, reqID uint16, wireFQDN string, rrType dnsmessage.Type) (dnsmessage.Parser, dnsmessage.Header, error) {
+	var p dnsmessage.Parser
+	header, err := p.Start(reply)
 	if err != nil {
-		return nil, err
+		return p, header, fmt.Errorf("malformed DNS reply header: %w", err)
 	}
-	return parseDNSReply(reply, reqID, canonicalName, wireFQDN, qtype, rrType, target.Protocol)
+	if header.ID != reqID {
+		return p, header, fmt.Errorf("DNS reply transaction ID mismatch")
+	}
+	if !header.Response {
+		return p, header, fmt.Errorf("DNS message is not a response")
+	}
+	if header.OpCode != 0 {
+		return p, header, fmt.Errorf("DNS reply opcode %d does not match QUERY", header.OpCode)
+	}
+
+	q, err := p.Question()
+	if err != nil {
+		return p, header, fmt.Errorf("DNS reply missing question section: %w", err)
+	}
+	if !strings.EqualFold(q.Name.String(), wireFQDN) || q.Type != rrType || q.Class != dnsmessage.ClassINET {
+		return p, header, fmt.Errorf("DNS reply question does not match query")
+	}
+	if _, err := p.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return p, header, fmt.Errorf("DNS reply contains unexpected extra question")
+	}
+	return p, header, nil
 }
 
 func validateDNSQueryName(raw string) (string, error) {
@@ -229,30 +284,9 @@ func exchangeDNSWire(ctx context.Context, proto, addr string, query []byte) ([]b
 }
 
 func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype string, rrType dnsmessage.Type, proto string) (map[string]any, error) {
-	var p dnsmessage.Parser
-	header, err := p.Start(reply)
+	p, header, err := startDNSReply(reply, reqID, wireFQDN, rrType)
 	if err != nil {
-		return nil, fmt.Errorf("malformed DNS reply header: %w", err)
-	}
-	if header.ID != reqID {
-		return nil, fmt.Errorf("DNS reply transaction ID mismatch")
-	}
-	if !header.Response {
-		return nil, fmt.Errorf("DNS message is not a response")
-	}
-	if header.OpCode != 0 {
-		return nil, fmt.Errorf("DNS reply opcode %d does not match QUERY", header.OpCode)
-	}
-
-	q, err := p.Question()
-	if err != nil {
-		return nil, fmt.Errorf("DNS reply missing question section: %w", err)
-	}
-	if !strings.EqualFold(q.Name.String(), wireFQDN) || q.Type != rrType || q.Class != dnsmessage.ClassINET {
-		return nil, fmt.Errorf("DNS reply question does not match query")
-	}
-	if _, err := p.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
-		return nil, fmt.Errorf("DNS reply contains unexpected extra question")
+		return nil, err
 	}
 
 	records := make([]any, 0)
