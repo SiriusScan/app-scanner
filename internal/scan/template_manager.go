@@ -42,40 +42,46 @@ func (tm *TemplateManager) GetTemplate(ctx context.Context, id string) (*Templat
 	return &template, nil
 }
 
-// CreateTemplate creates a new template
-func (tm *TemplateManager) CreateTemplate(ctx context.Context, template *Template) error {
-	// Validate template
+func (tm *TemplateManager) writeTemplate(ctx context.Context, template *Template, createdAt time.Time, ensureLists bool) error {
 	if err := tm.validateTemplate(template); err != nil {
 		return fmt.Errorf("invalid template: %w", err)
 	}
 
-	// Set timestamps
 	now := time.Now()
-	template.CreatedAt = now
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	template.CreatedAt = createdAt
 	template.UpdatedAt = now
 
-	// Marshal template to JSON
 	templateJSON, err := json.Marshal(template)
 	if err != nil {
 		return fmt.Errorf("failed to marshal template: %w", err)
 	}
 
-	// Store template in ValKey
 	key := TemplateKeyPrefix + template.ID
 	if err := tm.kvStore.SetValue(ctx, key, string(templateJSON)); err != nil {
 		return fmt.Errorf("failed to store template: %w", err)
 	}
 
-	// Add to template list
-	if err := tm.addToTemplateList(ctx, template.ID); err != nil {
-		return fmt.Errorf("failed to add template to list: %w", err)
+	if ensureLists {
+		if err := tm.addToTemplateList(ctx, template.ID); err != nil {
+			return fmt.Errorf("failed to add template to list: %w", err)
+		}
+		if template.Type == SystemTemplate {
+			if err := tm.addToSystemTemplatesList(ctx, template.ID); err != nil {
+				return fmt.Errorf("failed to add to system templates list: %w", err)
+			}
+		}
 	}
 
-	// If system template, add to system templates list
-	if template.Type == SystemTemplate {
-		if err := tm.addToSystemTemplatesList(ctx, template.ID); err != nil {
-			return fmt.Errorf("failed to add to system templates list: %w", err)
-		}
+	return nil
+}
+
+// CreateTemplate creates a new template
+func (tm *TemplateManager) CreateTemplate(ctx context.Context, template *Template) error {
+	if err := tm.writeTemplate(ctx, template, time.Time{}, true); err != nil {
+		return err
 	}
 
 	slog.Info("created template", "template_name", template.Name, "template_id", template.ID)
@@ -95,29 +101,23 @@ func (tm *TemplateManager) UpdateTemplate(ctx context.Context, template *Templat
 		return fmt.Errorf("cannot modify system template '%s'", template.ID)
 	}
 
-	// Validate template
-	if err := tm.validateTemplate(template); err != nil {
-		return fmt.Errorf("invalid template: %w", err)
-	}
-
-	// Preserve creation time, update modification time
-	template.CreatedAt = existing.CreatedAt
-	template.UpdatedAt = time.Now()
 	template.Type = CustomTemplate // Ensure it stays custom
-
-	// Marshal template to JSON
-	templateJSON, err := json.Marshal(template)
-	if err != nil {
-		return fmt.Errorf("failed to marshal template: %w", err)
-	}
-
-	// Store template in ValKey
-	key := TemplateKeyPrefix + template.ID
-	if err := tm.kvStore.SetValue(ctx, key, string(templateJSON)); err != nil {
-		return fmt.Errorf("failed to update template: %w", err)
+	if err := tm.writeTemplate(ctx, template, existing.CreatedAt, false); err != nil {
+		return err
 	}
 
 	slog.Info("updated template", "template_name", template.Name, "template_id", template.ID)
+	return nil
+}
+
+// updateSystemTemplate refreshes an existing built-in system template in place.
+func (tm *TemplateManager) updateSystemTemplate(ctx context.Context, existing *Template, template *Template) error {
+	template.Type = SystemTemplate
+	if err := tm.writeTemplate(ctx, template, existing.CreatedAt, true); err != nil {
+		return err
+	}
+
+	slog.Info("updated system template", "template_name", template.Name, "template_id", template.ID)
 	return nil
 }
 
@@ -305,11 +305,10 @@ func (tm *TemplateManager) InitializeSystemTemplates(ctx context.Context) error 
 				"template_id", template.ID,
 				"reasons", reasons)
 			// Overwrite with the canonical definition
-			if err := tm.UpdateTemplate(ctx, &template); err != nil {
-				slog.Warn("failed to update system template", "template_id", template.ID, "error", err)
-			} else {
-				updated++
+			if err := tm.updateSystemTemplate(ctx, existing, &template); err != nil {
+				return fmt.Errorf("failed to update system template %q: %w", template.ID, err)
 			}
+			updated++
 			continue
 		}
 
