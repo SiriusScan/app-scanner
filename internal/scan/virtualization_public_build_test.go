@@ -153,7 +153,22 @@ func TestVirtualizationPublicBuildClockBoundariesAndGuards(t *testing.T) {
 		wantFindings  int
 		wantPhase     string
 		wantEndOfSupp string
+		wantPublished string
 	}{
+		{
+			name:         "ESXi 7.0 U3w before its 2025-07-15 publication date is inconclusive",
+			fn:           stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2025-07-14T23:59:59Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "observation_precedes_build_publication_date",
+			wantFindings: 0,
+		},
+		{
+			name:         "ESXi 6.7 Extended Support build 23084122 before its 2024-03-05 publication date is inconclusive despite post-EOGS clock",
+			fn:           stubESXi("6.7.0", "23084122", "6.7.3", "6.0", "2024-03-04T23:59:59Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "observation_precedes_build_publication_date",
+			wantFindings: 0,
+		},
 		{
 			name:         "ESXi 7.0 day before EOGS is supported",
 			fn:           stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2025-10-01T23:59:59Z"),
@@ -176,12 +191,48 @@ func TestVirtualizationPublicBuildClockBoundariesAndGuards(t *testing.T) {
 			wantFindings:  1,
 			wantPhase:     "technical_guidance_no_security_patches",
 			wantEndOfSupp: "2025-10-02",
+			wantPublished: "2025-07-15",
 		},
 		{
-			name:         "ESXi 9.1 observation before release date is inconclusive",
+			name:         "Cross-branch 7.0.3 with 8.0 GA build 20513097 is inconclusive",
+			fn:           stubESXi("7.0.3", "20513097", "7.0.3.0", "7.0", "2026-12-11T12:00:00Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "version_build_mismatch",
+			wantFindings: 0,
+		},
+		{
+			name:         "Cross-update 7.0.3 with 7.0 U1 build 16850804 is inconclusive",
+			fn:           stubESXi("7.0.3", "16850804", "7.0.3.0", "7.0", "2026-12-11T12:00:00Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "version_build_mismatch",
+			wantFindings: 0,
+		},
+		{
+			name:         "Non-published integer 20000000 inside old 7.0 span is inconclusive",
+			fn:           stubESXi("7.0.3", "20000000", "7.0.3.0", "7.0", "2026-12-11T12:00:00Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "build_not_in_published_catalog",
+			wantFindings: 0,
+		},
+		{
+			name:         "Contradictory apiVersion update 7.0.1.0 on 7.0.3 build is inconclusive",
+			fn:           stubESXi("7.0.3", "24784741", "7.0.1.0", "7.0", "2026-12-11T12:00:00Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "api_version_mismatch",
+			wantFindings: 0,
+		},
+		{
+			name:         "Contradictory apiVersion update 6.7.1 on 6.7 U3 build is inconclusive",
+			fn:           stubESXi("6.7.0", "20497097", "6.7.1", "6.0", "2026-12-11T12:00:00Z"),
+			wantOutcome:  "inconclusive",
+			wantReason:   "api_version_mismatch",
+			wantFindings: 0,
+		},
+		{
+			name:         "ESXi 9.1 observation before build publication date is inconclusive",
 			fn:           stubESXi("9.1.0", "25370933", "9.1.0.0", "9.0", "2026-05-11T23:59:59Z"),
 			wantOutcome:  "inconclusive",
-			wantReason:   "observation_precedes_release_date",
+			wantReason:   "observation_precedes_build_publication_date",
 			wantFindings: 0,
 		},
 		{
@@ -213,7 +264,8 @@ func TestVirtualizationPublicBuildClockBoundariesAndGuards(t *testing.T) {
 					t.Fatalf("unexpected VID: %s", v.VID)
 				}
 				fm, _ := v.Metadata["finding_metadata"].(map[string]any)
-				if fm["lifecycle_phase"] != tc.wantPhase || fm["end_of_support_date"] != tc.wantEndOfSupp {
+				if fm["lifecycle_phase"] != tc.wantPhase || fm["end_of_support_date"] != tc.wantEndOfSupp ||
+					fm["build_published_date"] != tc.wantPublished {
 					t.Fatalf("unexpected finding_metadata: %#v", fm)
 				}
 			}
@@ -235,6 +287,18 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		)))
 	}))
 	defer esxi7Srv.Close()
+
+	var crossBranchReqs atomic.Int64
+	crossBranchSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crossBranchReqs.Add(1)
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(formatESXiAboutXML(
+			"VMware ESXi", "7.0.3", "20513097", "vmnix-x86", "embeddedEsx",
+			"HostAgent", "7.0.3.0", "VMware ESX Server", "7.0", "",
+		)))
+	}))
+	defer crossBranchSrv.Close()
 
 	var esxi8Reqs atomic.Int64
 	esxi8Srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -297,7 +361,8 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		t.Fatalf("missing finding_metadata: %#v", v.Metadata)
 	}
 	if fm["product"] != "VMware ESXi" || fm["release"] != "7.0" || fm["version"] != "7.0.3" ||
-		fm["build"] != "24784741" || fm["product_line_id"] != "embeddedEsx" || fm["api_type"] != "HostAgent" ||
+		fm["build"] != "24784741" || fm["build_published_date"] != "2025-07-15" ||
+		fm["product_line_id"] != "embeddedEsx" || fm["api_type"] != "HostAgent" ||
 		fm["os_type"] != "vmnix-x86" || fm["edition"] != "unknown" ||
 		fm["end_of_support_date"] != "2025-10-02" || fm["general_support_end_date"] != "2025-10-02" ||
 		fm["technical_guidance_end_date"] != "2027-04-02" || fm["security_support_ended"] != true ||
@@ -332,7 +397,18 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		}
 	}
 
-	// 2. Explicit negative: ESXi 8.0 U3m with forged ESXi 6.5 target inventory -> 0 findings.
+	// 2. Reproduced cross-branch mismatch: version 7.0.3 + 8.0 GA build 20513097 -> inconclusive, 0 findings.
+	ipCB, portCB := parsePort(crossBranchSrv)
+	resCB := runVirtualizationTask(t, module, sdk.Target{
+		Host: ipCB, IP: ipCB, Port: portCB, Protocol: "tcp", State: "open", Service: "https", TLS: true,
+	}, map[string]any{"service_role": "esxi-host-management"}, scribe.VMwareAbout)
+	cbData, _ := resCB.Output.Data.(map[string]any)
+	if crossBranchReqs.Load() != 1 || cbData["outcome"] != "inconclusive" ||
+		cbData["reason"] != "version_build_mismatch" || len(scribe.MapResult(module, resCB)) != 0 {
+		t.Fatalf("cross-branch 7.0.3/20513097 must be inconclusive with 0 findings: reqs=%d data=%#v", crossBranchReqs.Load(), cbData)
+	}
+
+	// 3. Explicit negative: ESXi 8.0 U3m with forged ESXi 6.5 target inventory -> 0 findings.
 	ip8, port8 := parsePort(esxi8Srv)
 	res8 := runVirtualizationTask(t, module, sdk.Target{
 		Host: ip8, IP: ip8, Port: port8, Protocol: "tcp", State: "open", Service: "https",
@@ -342,7 +418,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		t.Fatalf("ESXi 8.0 should emit 0 findings after 1 request: reqs=%d res=%+v", esxi8Reqs.Load(), res8)
 	}
 
-	// 3. vCenter Server on port 443 -> distinguished & 0 findings.
+	// 4. vCenter Server on port 443 -> distinguished & 0 findings.
 	ipVC, portVC := parsePort(vcSrv)
 	resVC := runVirtualizationTask(t, module, sdk.Target{
 		Host: ipVC, IP: ipVC, Port: portVC, Protocol: "tcp", State: "open", Service: "https", TLS: true,
@@ -351,7 +427,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		t.Fatalf("vCenter must emit 0 findings after 1 request: reqs=%d res=%+v", vcReqs.Load(), resVC)
 	}
 
-	// 4. Missing explicit role & forged arg -> ZERO requests and 0 findings.
+	// 5. Missing explicit role & forged arg -> ZERO requests and 0 findings.
 	beforeReqs := esxi7Reqs.Load()
 	resNoRole := runVirtualizationTask(t, module, sdk.Target{
 		Host: ip7, IP: ip7, Port: port7, Protocol: "tcp", State: "open", Service: "https", TLS: true,
@@ -366,7 +442,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		t.Fatal("missing role / forged arg must emit 0 findings")
 	}
 
-	// 5. Community Runner.RunForHost: verify opt-in behavior (not in defaults) and
+	// 6. Community Runner.RunForHost: verify opt-in behavior (not in defaults) and
 	// explicit role gate with 0 wire requests and 0 findings when service_role is absent.
 	runner, err := scribe.NewRunner(catalog, scribe.Options{})
 	if err != nil {
