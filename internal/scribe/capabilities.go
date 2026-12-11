@@ -31,15 +31,17 @@ import (
 
 // Registered capability names exposed to Scribe modules.
 const (
-	CapHTTPGet     = "http.get"
-	CapHTTPHead    = "http.head"
-	CapHTTPPost    = "http.post"
-	CapHTTPPut     = "http.put"
-	CapHTTPPatch   = "http.patch"
-	CapLDAPRootDSE = "ldap.rootdse"
-	CapTCPExchange = "tcp.exchange"
-	CapUDPExchange = "udp.exchange"
-	CapDNSQuery    = "dns.query"
+	CapHTTPGet           = "http.get"
+	CapHTTPHead          = "http.head"
+	CapHTTPPost          = "http.post"
+	CapHTTPPut           = "http.put"
+	CapHTTPPatch         = "http.patch"
+	CapLDAPRootDSE       = "ldap.rootdse"
+	CapTCPExchange       = "tcp.exchange"
+	CapUDPExchange       = "udp.exchange"
+	CapDNSQuery          = "dns.query"
+	CapDNSChaosTXT       = "dns.chaos_txt"
+	CapDNSRecursionProbe = "dns.recursion_probe"
 )
 
 const (
@@ -507,15 +509,17 @@ func (c *HTTPClient) acquire(key string) (*http.Client, func(), error) {
 // Functions returns the full capability registry handed to the Lua runtime.
 func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 	return map[string]sdk.Function{
-		CapHTTPGet:     httpClient.Get,
-		CapHTTPHead:    httpClient.Head,
-		CapHTTPPost:    httpClient.Post,
-		CapHTTPPut:     httpClient.Put,
-		CapHTTPPatch:   httpClient.Patch,
-		CapLDAPRootDSE: ldapRootDSE,
-		CapTCPExchange: TCPExchange,
-		CapUDPExchange: udpcap.Function,
-		CapDNSQuery:    DNSQuery,
+		CapHTTPGet:           httpClient.Get,
+		CapHTTPHead:          httpClient.Head,
+		CapHTTPPost:          httpClient.Post,
+		CapHTTPPut:           httpClient.Put,
+		CapHTTPPatch:         httpClient.Patch,
+		CapLDAPRootDSE:       ldapRootDSE,
+		CapTCPExchange:       TCPExchange,
+		CapUDPExchange:       udpcap.Function,
+		CapDNSQuery:          DNSQuery,
+		CapDNSChaosTXT:       DNSChaosTXT,
+		CapDNSRecursionProbe: DNSRecursionProbe,
 	}
 }
 
