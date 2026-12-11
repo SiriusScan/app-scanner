@@ -140,6 +140,52 @@ as a boolean for primary IPv4 relay addresses. Expired snapshots and
 unsupported addresses supply no measurement. To load a new consensus,
 replace the file and restart the scanner.
 
+### RIR delegated statistics and saved crt.sh responses
+
+Select `scribe:whois-ip` and set `SIRIUS_RIR_DELEGATED_FILE` to a verified,
+uncompressed delegated statistics snapshot from one regional Internet
+registry. The scanner reads a regular file of up to 64 MiB at startup.
+A uniquely covered literal IPv4 or IPv6 address with an allocated or
+assigned record supplies `args.rir_allocation.registry` and
+`args.rir_allocation.snapshot_date`. The date is the snapshot header's
+end date in `YYYY-MM-DD` form. Missing or rejected files and addresses
+without a unique eligible record leave the observation inconclusive.
+The lookup runs offline and returns no address, prefix, or organization.
+
+Select `scribe:hostmap-crtsh` and set `SIRIUS_CRTSH_FILE` to the original
+JSON array saved by the operator, up to 16 MiB. Set `SIRIUS_CRTSH_DOMAIN`
+to the exact DNS query domain and `SIRIUS_CRTSH_SUBJECT` to the exact
+owner subject ID. An unset subject binds the file to global scans only.
+For a matching subject and prepared scan hostname, the scanner supplies
+`args.crtsh_snapshot.subdomain_count` as the number of distinct strict
+subdomains in the saved response. DNS names compare case-insensitively
+with one optional trailing dot. The lookup uses the first scan hostname
+associated with the IP during normal target preparation. A valid empty
+response supplies zero. Missing or rejected files, IP-only targets,
+and differing hosts or subjects leave the observation inconclusive.
+The lookup introduces no network requests and returns no names.
+
+Restart the scanner to load a replacement snapshot. Both observations
+require explicit selection and report an unknown verdict with zero findings.
+
+### Passive Ident observation
+
+Select `scribe:auth-spoof` to check for a syntactically valid unsolicited
+Ident reply. Its permissive dispatch checks open plaintext TCP endpoints,
+including endpoints on ports other than 113. The module opens one connection
+per eligible endpoint and receives the first line without sending application
+bytes. It reports an unknown verdict with zero findings.
+
+A module can declare one boolean field name in its manifest
+`endpoint_observation`. Scribe tool-execution metadata includes up to 128
+completed entries per host under `endpoint_observations`, with
+`module_id`, `port`, `protocol` and an `observed` or `inconclusive`
+`outcome`. An entry carries `observations` only when the declared field
+has a boolean value. For Ident that field is `pre_query_reply_observed`.
+An inconclusive Ident entry omits it. Account names, raw replies and reply
+port pairs stay out of the metadata. At the cap, a measured boolean takes priority over an inconclusive or unmeasured entry. If the cap drops an entry, metadata
+includes `endpoint_observations_truncated: true`.
+
 ### Scan-wide observations
 
 For `scribe:targets-xml`, set `SIRIUS_NMAP_XML_FILE` to the operator's saved

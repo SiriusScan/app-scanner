@@ -53,22 +53,25 @@ var moduleIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 
 // ManifestEntry is one module's manifest record.
 type ManifestEntry struct {
-	ID               string         `json:"id"`
-	Path             string         `json:"path"`
-	SHA256           string         `json:"sha256"`
-	Dialect          string         `json:"dialect,omitempty"`
-	MinAPIVersion    int            `json:"min_api_version,omitempty"`
-	Title            string         `json:"title,omitempty"`
-	Description      string         `json:"description,omitempty"`
-	CVE              []string       `json:"cve,omitempty"`
-	Severity         string         `json:"severity,omitempty"`
-	Capabilities     []string       `json:"capabilities,omitempty"`
-	EnabledByDefault bool           `json:"enabled_by_default"`
-	References       []string       `json:"references,omitempty"`
-	TargetScope      string         `json:"target_scope,omitempty"`
-	HostInput        string         `json:"host_input,omitempty"`
-	ScanInput        string         `json:"scan_input,omitempty"`
-	TargetHints      map[string]any `json:"target_hints,omitempty"`
+	ID               string   `json:"id"`
+	Path             string   `json:"path"`
+	SHA256           string   `json:"sha256"`
+	Dialect          string   `json:"dialect,omitempty"`
+	MinAPIVersion    int      `json:"min_api_version,omitempty"`
+	Title            string   `json:"title,omitempty"`
+	Description      string   `json:"description,omitempty"`
+	CVE              []string `json:"cve,omitempty"`
+	Severity         string   `json:"severity,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+	EnabledByDefault bool     `json:"enabled_by_default"`
+	References       []string `json:"references,omitempty"`
+	TargetScope      string   `json:"target_scope,omitempty"`
+	HostInput        string   `json:"host_input,omitempty"`
+	ScanInput        string   `json:"scan_input,omitempty"`
+	// EndpointObservation names one boolean field from assessment.observations
+	// to publish alongside a completed endpoint assessment's outcome.
+	EndpointObservation string         `json:"endpoint_observation,omitempty"`
+	TargetHints         map[string]any `json:"target_hints,omitempty"`
 	// Review is the optional manifest-driven patch-review rule. It is parsed
 	// separately: an invalid rule is ignored with a warning and never rejects
 	// the module.
@@ -83,7 +86,7 @@ type ReviewRule struct {
 	Min  *float64 `json:"min,omitempty"`
 }
 
-var reviewSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+var manifestFieldPattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 
 // parseReviewRule validates a manifest "review" object: path is 1 to 8
 // dot-separated segments of [A-Za-z0-9_]{1,64}; min is an optional finite
@@ -102,7 +105,7 @@ func parseReviewRule(raw json.RawMessage) (*ReviewRule, error) {
 		return nil, fmt.Errorf("review.path must have 1 to 8 segments")
 	}
 	for _, segment := range segments {
-		if !reviewSegmentPattern.MatchString(segment) {
+		if !manifestFieldPattern.MatchString(segment) {
 			return nil, fmt.Errorf("review.path segment %q is invalid", segment)
 		}
 	}
@@ -512,12 +515,20 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	if (entry.TargetScope == "host" || entry.TargetScope == "scan") && len(entry.Capabilities) != 0 {
 		return nil, "offline observations require an empty capability list"
 	}
+	if entry.EndpointObservation != "" {
+		if entry.TargetScope == "host" || entry.TargetScope == "scan" {
+			return nil, "endpoint_observation requires endpoint scope"
+		}
+		if !manifestFieldPattern.MatchString(entry.EndpointObservation) {
+			return nil, "invalid endpoint_observation field name"
+		}
+	}
 	if entry.TargetScope == "host" {
 		switch entry.HostInput {
 		case "":
 			// The first host manifest format supplied port membership implicitly.
 			entry.HostInput = "port_states"
-		case "port_states", "clock_samples", "smb_uptime", "ip_country", "ip_asn", "tor_consensus", "dns_resolution", "trace_hops", "snmp_engine_boots":
+		case "port_states", "clock_samples", "smb_uptime", "ip_country", "ip_asn", "tor_consensus", "dns_resolution", "trace_hops", "snmp_engine_boots", "rir_allocation", "crtsh_snapshot":
 		default:
 			return nil, "unsupported host_input"
 		}

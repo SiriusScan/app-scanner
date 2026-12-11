@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,8 @@ type scribeRuntime struct {
 	runner             *scribe.Runner
 	savedReport        *scribe.XMLAddressCounts
 	savedReportSubject string
+	crtshSnapshot      *scribe.CRTShSnapshot
+	crtshSubject       string
 }
 
 // newScribeRuntime creates the module catalog under the NSE checkout, loads
@@ -40,6 +43,7 @@ func newScribeRuntime(kvStore store.KVStore) *scribeRuntime {
 		CountryDBPath:    os.Getenv("SIRIUS_GEOIP_COUNTRY_DB"),
 		ASNDBPath:        os.Getenv("SIRIUS_GEOIP_ASN_DB"),
 		TorConsensusPath: os.Getenv("SIRIUS_TOR_CONSENSUS_FILE"),
+		RIRDelegatedPath: os.Getenv("SIRIUS_RIR_DELEGATED_FILE"),
 	})
 	if err != nil {
 		slog.Error("Scribe runtime unavailable; Scribe modules will not run", "error", err)
@@ -49,8 +53,13 @@ func newScribeRuntime(kvStore store.KVStore) *scribeRuntime {
 	if err != nil {
 		slog.Warn("Scribe saved Nmap report unavailable", "error", err)
 	}
+	crtsh, err := scribe.LoadCRTShSnapshot(os.Getenv("SIRIUS_CRTSH_FILE"), os.Getenv("SIRIUS_CRTSH_DOMAIN"))
+	if err != nil {
+		slog.Warn("Scribe saved crt.sh response unavailable", "error", err)
+	}
 	return &scribeRuntime{
 		catalog: catalog, runner: runner, savedReport: counts,
+		crtshSnapshot: crtsh, crtshSubject: os.Getenv("SIRIUS_CRTSH_SUBJECT"),
 		savedReportSubject: os.Getenv("SIRIUS_NMAP_XML_SUBJECT"),
 	}
 }
@@ -180,8 +189,16 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 		}
 	}
 	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.
-	if sm.targetHostnames != nil && sm.targetHostnames[ip] != "" {
-		facts.Hostname = sm.targetHostnames[ip]
+	if hostname := sm.targetHostnames[ip]; hostname != "" {
+		facts.Hostname = hostname
+		// Only the prepared scan hostname is eligible. The subject binding
+		// is exact, so an empty binding applies only to global scans.
+		if sm.scribe.crtshSnapshot != nil && sm.subjectID == sm.scribe.crtshSubject &&
+			slices.Contains(sm.selectedHostInputs(nil), "crtsh_snapshot") {
+			if count, ok := sm.scribe.crtshSnapshot.Lookup(hostname); ok {
+				facts.CRTShSubdomainCount = &count
+			}
+		}
 	}
 	start := time.Now()
 	records, summary, err := sm.scribe.runner.RunForHost(ctx, facts, selection)
@@ -209,6 +226,12 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	}
 	if len(summary.HostObservations) > 0 {
 		metadata["host_observations"] = summary.HostObservations
+	}
+	if len(summary.EndpointObservations) > 0 {
+		metadata["endpoint_observations"] = summary.EndpointObservations
+	}
+	if summary.EndpointObservationsTruncated {
+		metadata["endpoint_observations_truncated"] = true
 	}
 	sm.logger.LogToolExecution(sm.currentScanID, ip, scribe.SourceName, duration, summary.Failed == 0, metadata)
 	if len(records) == 0 || ctx.Err() != nil {

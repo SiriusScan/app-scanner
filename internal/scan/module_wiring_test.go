@@ -385,8 +385,13 @@ func TestAdmissionTemplateLookupDoesNotHoldModuleGate(t *testing.T) {
 	ctx := context.Background()
 	gate := newModuleGate()
 	started, unblock := make(chan struct{}), make(chan struct{})
-	defer close(unblock)
+	done := make(chan struct{})
+	defer func() {
+		close(unblock)
+		<-done
+	}()
 	go func() {
+		defer close(done)
 		_, _ = resolveScanPlanWithModules(ctx, ScanOptions{TemplateID: "fixture"}, func(context.Context, string) (*Template, error) {
 			close(started)
 			<-unblock

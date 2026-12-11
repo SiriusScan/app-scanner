@@ -24,8 +24,9 @@ const (
 	scribeModulePath = "github.com/SiriusScan/scribe"
 	// fallbackEngineVersion is the pinned go.mod version, used when build
 	// info is unavailable (for example in some test binaries).
-	fallbackEngineVersion = "v1.140.0"
-	maxReportedFailures   = 16
+	fallbackEngineVersion   = "v1.140.0"
+	maxReportedFailures     = 16
+	maxEndpointObservations = 128
 )
 
 // Options configures the engine. Zero values select the defaults below.
@@ -52,6 +53,9 @@ type Options struct {
 	ASNDBPath string
 	// TorConsensusPath is a local consensus authenticated by the operator.
 	TorConsensusPath string
+	// RIRDelegatedPath is the operator-provided delegated statistics snapshot.
+	// An empty path disables RIR allocation lookups.
+	RIRDelegatedPath string
 }
 
 // DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
@@ -103,6 +107,9 @@ type HostFacts struct {
 	Ports    []PortFact
 	// HostInputs contains the measurements available for this host task.
 	HostInputs map[string]any
+	// CRTShSubdomainCount is a successful, scope-checked lookup made by the
+	// scan phase using the hostname supplied during target preparation.
+	CRTShSubdomainCount *int
 }
 
 // Selection names the modules to run for a scan.
@@ -126,22 +133,72 @@ type Summary struct {
 	Missing   []string
 	// Unsupported lists modules skipped because they request a capability
 	// this engine does not register.
-	Unsupported      []string
-	Failures         []string
-	HostObservations map[string]any
+	Unsupported                   []string
+	Failures                      []string
+	HostObservations              map[string]any
+	EndpointObservations          []EndpointObservation
+	EndpointObservationsTruncated bool
+}
+
+// EndpointObservation is the bounded projection of a completed endpoint
+// assessment into the Scribe tool-execution metadata for one host.
+type EndpointObservation struct {
+	ModuleID     string          `json:"module_id"`
+	Port         int             `json:"port"`
+	Protocol     string          `json:"protocol"`
+	Outcome      string          `json:"outcome"`
+	Observations map[string]bool `json:"observations,omitempty"`
+}
+
+func (s *Summary) addEndpointObservation(field string, result sdk.Result) {
+	data, _ := result.Output.Data.(map[string]any)
+	assessment, _ := data["assessment"].(map[string]any)
+	outcome, _ := assessment["outcome"].(string)
+	if outcome != "observed" && outcome != "inconclusive" {
+		return
+	}
+	fields, _ := assessment["observations"].(map[string]any)
+	value, measured := fields[field].(bool)
+	index := len(s.EndpointObservations)
+	if index == maxEndpointObservations {
+		s.EndpointObservationsTruncated = true
+		if outcome != "observed" || !measured {
+			return
+		}
+		// A measured value displaces an inconclusive or unmeasured row.
+		index = slices.IndexFunc(s.EndpointObservations, func(row EndpointObservation) bool {
+			return row.Outcome != "observed" || len(row.Observations) == 0
+		})
+		if index < 0 {
+			return
+		}
+	}
+	observation := EndpointObservation{
+		ModuleID: result.ScriptID, Port: int(result.Target.Port),
+		Protocol: result.Target.Protocol, Outcome: outcome,
+	}
+	if measured {
+		observation.Observations = map[string]bool{field: value}
+	}
+	if index < len(s.EndpointObservations) {
+		s.EndpointObservations[index] = observation
+		return
+	}
+	s.EndpointObservations = append(s.EndpointObservations, observation)
 }
 
 // Runner executes catalog modules. It is safe for concurrent use.
 type Runner struct {
-	catalog      *Catalog
-	engine       *sdk.Engine
-	http         *HTTPClient
-	functions    map[string]sdk.Function
-	slots        chan struct{}
-	version      string
-	countryDB    *countryDB
-	asnDB        *asnDB
-	torConsensus *torConsensus
+	catalog       *Catalog
+	engine        *sdk.Engine
+	http          *HTTPClient
+	functions     map[string]sdk.Function
+	slots         chan struct{}
+	version       string
+	countryDB     *countryDB
+	asnDB         *asnDB
+	torConsensus  *torConsensus
+	rirAllocation *rirAllocation
 }
 
 // NewRunner builds the engine and capability registry once.
@@ -192,9 +249,14 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 	if err != nil {
 		slog.Warn("Scribe Tor consensus unavailable", "error", err)
 	}
+	rir, err := newRIRAllocation(options.RIRDelegatedPath)
+	if err != nil {
+		slog.Warn("Scribe RIR allocation snapshot unavailable", "error", err)
+	}
 	return &Runner{
 		catalog: catalog, engine: engine, http: httpClient, functions: functions,
 		slots: slots, version: EngineVersion(), countryDB: countryDB, asnDB: asnDB, torConsensus: consensus,
+		rirAllocation: rir,
 	}, nil
 }
 
@@ -329,6 +391,14 @@ func (r *Runner) hostMeasurement(name string, addr netip.Addr, facts HostFacts) 
 		if asn, _ := r.asnDB.lookup(addr); asn != 0 {
 			return map[string]any{asnField: int64(asn)}
 		}
+	case "rir_allocation":
+		if registry, snapshotDate := r.rirAllocation.lookup(addr); registry != "" && snapshotDate != "" {
+			return map[string]any{"registry": registry, "snapshot_date": snapshotDate}
+		}
+	case "crtsh_snapshot":
+		if facts.CRTShSubdomainCount != nil {
+			return map[string]any{"subdomain_count": int64(*facts.CRTShSubdomainCount)}
+		}
 	case "tor_consensus":
 		if listed, ok := r.torConsensus.lookup(addr, time.Now()); ok {
 			return map[string]any{"listed_in_consensus": listed}
@@ -423,14 +493,18 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 
 	var records []sirius.Vulnerability
 	runErr := r.engine.Run(ctx, tasks, func(result sdk.Result) error {
+		module := byID[result.ScriptID]
 		switch result.Status {
 		case sdk.Completed:
 			summary.Completed++
-			if byID[result.ScriptID].TargetScope == "host" && result.Output.Data != nil {
+			if module.TargetScope == "host" && result.Output.Data != nil {
 				if summary.HostObservations == nil {
 					summary.HostObservations = make(map[string]any)
 				}
 				summary.HostObservations[result.ScriptID] = result.Output.Data
+			}
+			if module.EndpointObservation != "" {
+				summary.addEndpointObservation(module.EndpointObservation, result)
 			}
 		case sdk.Skipped:
 			summary.Skipped++
@@ -446,7 +520,7 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 			slog.Warn("Scribe module failed", "module_id", result.ScriptID, "ip", result.Target.IP,
 				"port", result.Target.Port, "elapsed_ms", result.ElapsedMS, "error", result.Error)
 		}
-		mapped := MapResult(byID[result.ScriptID], result)
+		mapped := MapResult(module, result)
 		records = append(records, mapped...)
 		return nil
 	})
