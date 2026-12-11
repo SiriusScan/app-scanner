@@ -54,6 +54,8 @@ type HTTPOptions struct {
 	Timeout time.Duration
 	// MaxBodyBytes bounds response bytes; zero uses 768 KiB.
 	MaxBodyBytes int64
+	// Now supplies the local UTC response-receipt clock; nil defaults to time.Now.
+	Now func() time.Time
 }
 
 // HTTPClient grants GET and HEAD requests only to the task's own endpoint.
@@ -61,6 +63,7 @@ type HTTPClient struct {
 	client       *http.Client
 	transport    *http.Transport
 	maxBodyBytes int64
+	now          func() time.Time
 	mu           sync.Mutex
 	pools        map[string]*endpointPool
 	closed       bool
@@ -109,6 +112,10 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 			return dialer.DialContext(ctx, network, address)
 		},
 	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &HTTPClient{
 		client: &http.Client{
 			Transport: transport,
@@ -119,6 +126,7 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 		},
 		transport:    transport,
 		maxBodyBytes: options.MaxBodyBytes,
+		now:          now,
 		pools:        make(map[string]*endpointPool),
 	}, nil
 }
@@ -289,6 +297,9 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 		"headers": responseHeaders,
 		"body":    bodyStr,
 	}
+	if !attempt.observedAt.IsZero() {
+		result["observed_at"] = attempt.observedAt.UTC().Format(time.RFC3339Nano)
+	}
 	if truncated {
 		result["truncated"] = true
 	}
@@ -299,9 +310,10 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 }
 
 type httpAttemptResult struct {
-	resp      *http.Response
-	body      []byte
-	truncated bool
+	resp       *http.Response
+	body       []byte
+	truncated  bool
+	observedAt time.Time
 }
 
 func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string) (httpAttemptResult, error) {
@@ -326,6 +338,7 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 	if err != nil {
 		return httpAttemptResult{}, fmt.Errorf("HTTP request: %w", err)
 	}
+	observedAt := c.now()
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
 	if err != nil {
@@ -335,7 +348,7 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 	if truncated {
 		body = truncateUTF8Bytes(body, c.maxBodyBytes)
 	}
-	return httpAttemptResult{resp: resp, body: body, truncated: truncated}, nil
+	return httpAttemptResult{resp: resp, body: body, truncated: truncated, observedAt: observedAt}, nil
 }
 
 func truncateUTF8Bytes(b []byte, maxBytes int64) []byte {

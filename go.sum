@@ -16,6 +16,8 @@ github.com/SiriusScan/scribe v1.140.0 h1:lZhVPRM40RAGfcv13EzbPPaZ8TfkdcgvGEOwQea
 github.com/SiriusScan/scribe v1.140.0/go.mod h1:EfI7xb5cgkmsnZIOtodIOSer5yLzPb6nxKESrMjbP8M=
 github.com/SiriusScan/scribe v1.140.1-0.20261211154440-3f7096026a88 h1:ZzZb03NHXJG8dnZNsYblzDL/xsnaHsQmL4cQgQVIIAk=
 github.com/SiriusScan/scribe v1.140.1-0.20261211154440-3f7096026a88/go.mod h1:EfI7xb5cgkmsnZIOtodIOSer5yLzPb6nxKESrMjbP8M=
+github.com/SiriusScan/scribe v1.140.1-0.20261211163649-8a106978bbf3 h1:1QR1Fkx9+OtU04f3lsGKIvCCqk6t/dQw6A1j1tMkPo8=
+github.com/SiriusScan/scribe v1.140.1-0.20261211163649-8a106978bbf3/go.mod h1:EfI7xb5cgkmsnZIOtodIOSer5yLzPb6nxKESrMjbP8M=
 github.com/VividCortex/ewma v1.2.0 h1:f58SaIzcDXrSy3kWaHNvuJgJ3Nmz59Zji6XoJR/q1ow=
 github.com/VividCortex/ewma v1.2.0/go.mod h1:nz4BbCtbLyFDeC9SUHbtcT5644juEuWfUAUnGx7j5l4=
 github.com/akrylysov/pogreb v0.10.1 h1:FqlR8VR7uCbJdfUob916tPM+idpKgeESDXOA1K0DK4w=

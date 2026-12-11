@@ -22,7 +22,7 @@ const (
 	scribeModulePath = "github.com/SiriusScan/scribe"
 	// fallbackEngineVersion is the pinned go.mod version, used when build
 	// info is unavailable (for example in some test binaries).
-	fallbackEngineVersion = "v1.140.1-0.20261211154440-3f7096026a88"
+	fallbackEngineVersion = "v1.140.1-0.20261211163649-8a106978bbf3"
 	maxReportedFailures   = 16
 )
 
@@ -42,6 +42,9 @@ type Options struct {
 	// process-wide limit (DefaultMaxParallelHosts, shared by every runner in
 	// the process), which caps total VMs at that limit times Concurrency.
 	MaxParallelHosts int
+	// Now overrides the local UTC response-receipt clock for HTTP capabilities;
+	// nil uses time.Now.
+	Now func() time.Time
 }
 
 // DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
@@ -138,7 +141,7 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 	if httpTimeout <= 0 {
 		httpTimeout = options.ScriptTimeout
 	}
-	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: httpTimeout})
+	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: httpTimeout, Now: options.Now})
 	if err != nil {
 		return nil, err
 	}

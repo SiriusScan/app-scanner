@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
@@ -88,6 +89,34 @@ func TestHTTPGetPlainResponseShape(t *testing.T) {
 	head := responseMap(t)(client.Head(context.Background(), target, []any{"/"}))
 	if head["status"] != int64(http.StatusTeapot) || head["body"] != "" {
 		t.Fatalf("head = %v", head)
+	}
+	if stamp, ok := head["observed_at"].(string); !ok || stamp == "" {
+		t.Fatalf("expected UTC observed_at on HEAD response, got %#v", head["observed_at"])
+	}
+}
+
+func TestHTTPObservedAtUsesLocalUTCClockNotRemoteDateHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Deliberately spoof a stale remote Date header; observed_at must ignore it.
+		w.Header().Set("Date", "Mon, 01 Jan 2001 00:00:00 GMT")
+		w.Header().Set("Server", "nginx/1.28.3")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	fixed := time.Date(2026, 4, 15, 1, 2, 3, 456000000, time.FixedZone("UTC+2", 2*3600))
+	client, err := NewHTTPClient(HTTPOptions{Now: func() time.Time { return fixed }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "tcp", State: "open"}
+	for _, fn := range []sdk.Function{client.Head, client.Get} {
+		resp := responseMap(t)(fn(context.Background(), target, []any{"/"}))
+		if resp["observed_at"] != "2026-04-14T23:02:03.456Z" {
+			t.Fatalf("observed_at = %#v, want 2026-04-14T23:02:03.456Z", resp["observed_at"])
+		}
 	}
 }
 
