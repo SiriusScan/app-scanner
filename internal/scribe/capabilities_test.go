@@ -265,7 +265,7 @@ func TestRegistryAndGrants(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	wantAll := []string{"http.get", "http.head", "http.patch", "http.post", "http.put", "tcp.exchange", "udp.exchange"}
+	wantAll := []string{"http.get", "http.head", "http.patch", "http.post", "http.put", "tcp.exchange", "udp.exchange", "xmpp.features"}
 	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}
@@ -359,5 +359,5 @@ func ExampleFunctions() {
 	client, _ := NewHTTPClient(HTTPOptions{})
 	defer client.Close()
 	fmt.Println(len(Functions(client)))
-	// Output: 7
+	// Output: 8
 }
