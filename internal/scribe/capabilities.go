@@ -34,10 +34,11 @@ const (
 	CapHTTPGet     = "http.get"
 	CapHTTPHead    = "http.head"
 	CapHTTPPost    = "http.post"
-	CapHTTPPut     = "http.put"
-	CapHTTPPatch   = "http.patch"
-	CapTCPExchange = "tcp.exchange"
-	CapUDPExchange = "udp.exchange"
+	CapHTTPPut          = "http.put"
+	CapHTTPPatch        = "http.patch"
+	CapMailCapabilities = "mail.capabilities"
+	CapTCPExchange      = "tcp.exchange"
+	CapUDPExchange      = "udp.exchange"
 )
 
 const (
@@ -509,8 +510,9 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapHTTPHead:    httpClient.Head,
 		CapHTTPPost:    httpClient.Post,
 		CapHTTPPut:     httpClient.Put,
-		CapHTTPPatch:   httpClient.Patch,
-		CapTCPExchange: TCPExchange,
+		CapHTTPPatch:        httpClient.Patch,
+		CapMailCapabilities: MailCapabilities,
+		CapTCPExchange:      TCPExchange,
 		CapUDPExchange: udpcap.Function,
 	}
 }
