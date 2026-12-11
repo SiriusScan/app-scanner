@@ -49,6 +49,24 @@ func (m Module) ValidatePolicyArgs(raw map[string]json.RawMessage) (map[string]a
 	return args, nil
 }
 
+// unknownPolicyArgType is what decode returns for a declared type it has no
+// decoder for.
+type unknownPolicyArgType struct{}
+
+// AdmitsPolicyArg reports whether admission has a decoder for this declared
+// argument's type. It asks decode itself, so the answer follows
+// ValidatePolicyArgs exactly. Value constraints, such as integer bounds or
+// enum values, are still checked per value at admission.
+func (m Module) AdmitsPolicyArg(name string) bool {
+	rule, declared := m.PolicyArgs[name]
+	if !declared || !policyArgName.MatchString(name) {
+		return false
+	}
+	marker, _ := rule.decode(json.RawMessage("null"))
+	_, unknown := marker.(unknownPolicyArgType)
+	return !unknown
+}
+
 func (r PolicyArgRule) decode(raw json.RawMessage) (any, bool) {
 	if len(raw) == 0 || len(raw) > 8192 {
 		return nil, false
@@ -71,6 +89,8 @@ func (r PolicyArgRule) decode(raw json.RawMessage) (any, bool) {
 			strings.IndexFunc(value, unicode.IsControl) < 0 && r.validString(value) {
 			return value, true
 		}
+	default:
+		return unknownPolicyArgType{}, false
 	}
 	return nil, false
 }
