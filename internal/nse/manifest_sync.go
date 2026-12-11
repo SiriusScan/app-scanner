@@ -264,11 +264,16 @@ func (sm *SyncManager) syncCatalog(ctx context.Context) error {
 			}
 			candidate, found := candidates[id]
 			if source.Type == "repository" && (!found || candidate.repository != source.Repository) {
-				if found && migratingDefault && source.Repository == legacyNSERepoName && candidate.repository == defaultNSERepoName {
-					continue
-				}
+				// Ownership transfer is allowed when a repository is replaced
+				// in nse:repo-manifest: the add/update loop below re-homes the
+				// entry under the new repository while readCandidateContent
+				// still sees the legacy ids[id] body. Simultaneous duplicate
+				// IDs across two configured repositories are already rejected
+				// by collectCatalog before this loop runs, and readCatalog
+				// rejects any ID present in both scripts and deletedScripts,
+				// so continuing here cannot resurrect a deleted entry.
 				if found {
-					return fmt.Errorf("script %q changes repository ownership from %q to %q", id, source.Repository, candidate.repository)
+					continue
 				}
 				delete(entries, rawID)
 				delete(ids, id)
