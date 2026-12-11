@@ -338,14 +338,18 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 			if validUTF8 {
 				text = string(raw)
 			}
-			records = append(records, map[string]any{
+			entry := map[string]any{
 				"text":         text,
 				"valid_utf8":   validUTF8,
 				"ascii":        isPrintableASCII(raw),
 				"spf_prefix":   hasSPF1Prefix(raw),
 				"dmarc_prefix": hasDMARC1Prefix(raw),
 				"chunks":       int64(len(res.TXT)),
-			})
+			}
+			if isDKIMSelectorQName(canonicalName) {
+				entry["dkim"] = inspectDKIMKeyRecord(raw)
+			}
+			records = append(records, entry)
 		case dnsmessage.TypeMX:
 			res, err := p.MXResource()
 			if err != nil {
