@@ -24,9 +24,10 @@ const (
 	scribeModulePath = "github.com/SiriusScan/scribe"
 	// fallbackEngineVersion is the pinned go.mod version, used when build
 	// info is unavailable (for example in some test binaries).
-	fallbackEngineVersion   = "v1.140.0"
-	maxReportedFailures     = 16
-	maxEndpointObservations = 128
+	fallbackEngineVersion       = "v1.140.0"
+	maxReportedFailures         = 16
+	maxEndpointObservations     = 128
+	maxEndpointObservationCount = 1 << 20
 )
 
 // Options configures the engine. Zero values select the defaults below.
@@ -150,14 +151,34 @@ type Summary struct {
 // EndpointObservation is the bounded projection of a completed endpoint
 // assessment into the Scribe tool-execution metadata for one host.
 type EndpointObservation struct {
-	ModuleID     string          `json:"module_id"`
-	Port         int             `json:"port"`
-	Protocol     string          `json:"protocol"`
-	Outcome      string          `json:"outcome"`
-	Observations map[string]bool `json:"observations,omitempty"`
+	ModuleID     string         `json:"module_id"`
+	Port         int            `json:"port"`
+	Protocol     string         `json:"protocol"`
+	Outcome      string         `json:"outcome"`
+	Observations map[string]any `json:"observations,omitempty"`
 }
 
-func (s *Summary) addEndpointObservation(field string, result sdk.Result) {
+func endpointObservationValue(raw any, fieldType string) (any, bool) {
+	switch fieldType {
+	case "", "boolean":
+		v, ok := raw.(bool)
+		return v, ok
+	case "integer":
+		switch v := raw.(type) {
+		case int64:
+			if v >= 0 && v <= maxEndpointObservationCount {
+				return v, true
+			}
+		case int:
+			if v >= 0 && v <= maxEndpointObservationCount {
+				return int64(v), true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *Summary) addEndpointObservation(field, fieldType string, result sdk.Result) {
 	data, _ := result.Output.Data.(map[string]any)
 	assessment, _ := data["assessment"].(map[string]any)
 	outcome, _ := assessment["outcome"].(string)
@@ -165,7 +186,7 @@ func (s *Summary) addEndpointObservation(field string, result sdk.Result) {
 		return
 	}
 	fields, _ := assessment["observations"].(map[string]any)
-	value, measured := fields[field].(bool)
+	value, measured := endpointObservationValue(fields[field], fieldType)
 	index := len(s.EndpointObservations)
 	if index == maxEndpointObservations {
 		s.EndpointObservationsTruncated = true
@@ -185,7 +206,7 @@ func (s *Summary) addEndpointObservation(field string, result sdk.Result) {
 		Protocol: result.Target.Protocol, Outcome: outcome,
 	}
 	if measured {
-		observation.Observations = map[string]bool{field: value}
+		observation.Observations = map[string]any{field: value}
 	}
 	if index < len(s.EndpointObservations) {
 		s.EndpointObservations[index] = observation
@@ -523,7 +544,7 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 				summary.HostObservations[result.ScriptID] = result.Output.Data
 			}
 			if module.EndpointObservation != "" {
-				summary.addEndpointObservation(module.EndpointObservation, result)
+				summary.addEndpointObservation(module.EndpointObservation, module.EndpointObservationType, result)
 			}
 		case sdk.Skipped:
 			summary.Skipped++

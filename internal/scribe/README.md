@@ -104,10 +104,16 @@ IP addresses and whether the recorded path to the destination has a response
 at every TTL. Stock Community scan settings do not collect UDP or traceroute
 evidence. Both inputs are available with qualifying saved XML.
 
-Select `scribe:broadcast-xdmcp-discover` or `scribe:broadcast-db2-discover`
-explicitly to report an existing UDP service measurement for the scheduled
-host. The scanner passes XDMCP willingness as `args.xdmcp_willingness.willing`
-and the DB2 DAS release as `args.db2_discovery.release`. The scanner requires
+Select `scribe:broadcast-xdmcp-discover`, `scribe:broadcast-db2-discover`,
+`scribe:broadcast-pc-anywhere`, `scribe:broadcast-pc-duo`, or
+`scribe:broadcast-sybase-asa-discover` explicitly to report an existing UDP
+service measurement for the scheduled host. The scanner passes XDMCP
+willingness as `args.xdmcp_willingness.willing`, DB2 DAS release as
+`args.db2_discovery.release`, pcAnywhere presence as
+`args.pcanywhere_discovery.pcanywhere_responder`, PC-DUO host and gateway
+presence as `args.pc_duo_discovery.pc_duo_host_responder` and
+`args.pc_duo_discovery.pc_duo_gateway_responder`, and SQL Anywhere presence as
+`args.sybase_discovery.sql_anywhere_responder`. The scanner requires
 probe-derived evidence on the matching host. A table-only service label or
 missing measurement yields an inconclusive result. Stock Community does not
 perform UDP service detection, so these observations require pre-existing
@@ -219,14 +225,19 @@ including endpoints on ports other than 113. The module opens one connection
 per eligible endpoint and receives the first line without sending application
 bytes. It reports an unknown verdict with zero findings.
 
-A module can declare one boolean field name in its manifest
-`endpoint_observation`. Scribe tool-execution metadata includes up to 128
-completed entries per host under `endpoint_observations`, with
-`module_id`, `port`, `protocol` and an `observed` or `inconclusive`
-`outcome`. An entry carries `observations` only when the declared field
-has a boolean value. For Ident that field is `pre_query_reply_observed`.
-An inconclusive Ident entry omits it. Account names, raw replies and reply
-port pairs stay out of the metadata. At the cap, a measured boolean takes priority over an inconclusive or unmeasured entry. If the cap drops an entry, metadata
+A module can declare one projected field name in its manifest
+`endpoint_observation` and optionally `endpoint_observation_type` (`"boolean"`,
+the default when omitted, or `"integer"`). Scribe tool-execution metadata
+includes up to 128 completed entries per host under `endpoint_observations`,
+with `module_id`, `port`, `protocol` and an `observed` or `inconclusive`
+`outcome`. An entry carries `observations` only when the declared field matches
+its declared type (`bool` for `"boolean"`, such as `auth-spoof`'s
+`pre_query_reply_observed`, or a nonnegative integer `0..1048576` for
+`"integer"`, such as `ldap-search`'s `naming_contexts_count` and
+`dns-srv-enum`'s `srv_record_count`). An inconclusive entry omits it. Account
+names, raw replies, distinguished names, DNS targets, and reply port pairs stay
+out of the metadata. At the cap, a measured value takes priority over an
+inconclusive or unmeasured entry. If the cap drops an entry, metadata
 includes `endpoint_observations_truncated: true`.
 
 ### Scan-wide observations

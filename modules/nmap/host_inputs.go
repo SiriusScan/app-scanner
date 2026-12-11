@@ -89,6 +89,21 @@ func (capture *hostInputCapture) collect(rawXML string, report nmapXMLHost) {
 			inputs["db2_discovery"] = discovery
 		}
 	}
+	if slices.Contains(capture.requested, "pcanywhere_discovery") {
+		if discovery := extractPcAnywhereDiscovery(host.Ports, []byte(rawXML)); discovery != nil {
+			inputs["pcanywhere_discovery"] = discovery
+		}
+	}
+	if slices.Contains(capture.requested, "pc_duo_discovery") {
+		if discovery := extractPcDuoDiscovery(host.Ports, []byte(rawXML)); discovery != nil {
+			inputs["pc_duo_discovery"] = discovery
+		}
+	}
+	if slices.Contains(capture.requested, "sybase_discovery") {
+		if discovery := extractSybaseDiscovery(host.Ports, []byte(rawXML)); discovery != nil {
+			inputs["sybase_discovery"] = discovery
+		}
+	}
 	if slices.Contains(capture.requested, "trace_hops") {
 		if trace := report.measuredTraceHops(); trace != nil {
 			inputs["trace_hops"] = trace

@@ -30,7 +30,7 @@ const (
 )
 
 // DNSQuery implements the bounded, non-recursive "dns.query" capability.
-// It accepts (qname, qtype) with qtype in {"TXT", "MX"}, sends a single
+// It accepts (qname, qtype) with qtype in {"TXT", "MX", "SRV"}, sends a single
 // IN-class query with RD=0 strictly to the selected UDP or non-TLS TCP
 // endpoint, validates message attribution, and returns typed RRset data.
 func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
@@ -40,7 +40,15 @@ func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	isSRV := false
+	if len(args) == 2 {
+		qtype, _ := args[1].(string)
+		isSRV = qtype == "SRV"
+	}
 	if err := target.Validate(); err != nil {
+		if isSRV {
+			return nil, fmt.Errorf("invalid DNS SRV endpoint")
+		}
 		return nil, err
 	}
 	if target.Port == 0 || (target.Protocol != "udp" && target.Protocol != "tcp") || target.TLS {
@@ -64,6 +72,10 @@ func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	rrType, err := parseDNSQueryType(qtype)
 	if err != nil {
 		return nil, err
+	}
+
+	if rrType == dnsmessage.TypeSRV && !validSRVQueryName(canonicalName) {
+		return nil, fmt.Errorf("invalid DNS SRV query name")
 	}
 
 	wireFQDN := canonicalName + "."
@@ -105,9 +117,16 @@ func DNSQuery(ctx context.Context, target sdk.Target, args []any) (any, error) {
 
 	reply, err := exchangeDNSWire(ctx, target.Protocol, addr, queryWire)
 	if err != nil {
+		if isSRV {
+			return nil, fmt.Errorf("DNS SRV exchange failed")
+		}
 		return nil, err
 	}
-	return parseDNSReply(reply, reqID, canonicalName, wireFQDN, qtype, rrType, target.Protocol)
+	result, err := parseDNSReply(reply, reqID, canonicalName, wireFQDN, qtype, rrType, target.Protocol)
+	if isSRV && err != nil {
+		return map[string]any{"complete": false}, nil
+	}
+	return result, err
 }
 
 func validateDNSQueryName(raw string) (string, error) {
@@ -147,14 +166,28 @@ func validateDNSQueryName(raw string) (string, error) {
 	return strings.ToLower(raw), nil
 }
 
+// validSRVQueryName adds SRV-specific restrictions to a canonical name
+// whose label lengths and ASCII characters have already been validated.
+func validSRVQueryName(name string) bool {
+	labels := strings.SplitN(name, ".", 3)
+	if len(labels) != 3 || (labels[1] != "_tcp" && labels[1] != "_udp") {
+		return false
+	}
+	service, ok := strings.CutPrefix(labels[0], "_")
+	return ok && service != "" && service[0] != '-' &&
+		!strings.Contains(service, "_") && !strings.Contains(labels[2], "_")
+}
+
 func parseDNSQueryType(qtype string) (dnsmessage.Type, error) {
 	switch qtype {
 	case "TXT":
 		return dnsmessage.TypeTXT, nil
 	case "MX":
 		return dnsmessage.TypeMX, nil
+	case "SRV":
+		return dnsmessage.TypeSRV, nil
 	default:
-		return 0, fmt.Errorf("unsupported DNS query type %q (allowed: TXT, MX)", qtype)
+		return 0, fmt.Errorf("unsupported DNS query type %q (allowed: TXT, MX, SRV)", qtype)
 	}
 }
 
@@ -255,6 +288,11 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 		return nil, fmt.Errorf("DNS reply contains unexpected extra question")
 	}
 
+	isSRV := rrType == dnsmessage.TypeSRV
+	if isSRV && !validDNSWireMessage(reply) {
+		return map[string]any{"complete": false}, nil
+	}
+	srvCount := 0
 	records := make([]any, 0)
 	rrsetTruncated := false
 	hasCNAME := false
@@ -294,7 +332,7 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 			}
 			continue
 		}
-		if sameOwner && h.Type == dnsTypeRRSIG {
+		if !isSRV && sameOwner && h.Type == dnsTypeRRSIG {
 			if err := p.SkipAnswer(); err != nil {
 				return nil, fmt.Errorf("malformed DNS RRSIG answer: %w", err)
 			}
@@ -307,7 +345,7 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 			}
 			continue
 		}
-		if len(records) >= maxDNSAnswerRecords {
+		if len(records)+srvCount >= maxDNSAnswerRecords {
 			rrsetTruncated = true
 			if err := p.SkipAnswer(); err != nil {
 				return nil, fmt.Errorf("malformed DNS answer: %w", err)
@@ -316,6 +354,16 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 		}
 
 		switch rrType {
+		case dnsmessage.TypeSRV:
+			if h.Length < 7 || h.Length > 6+255 {
+				return map[string]any{"complete": false}, nil
+			}
+			// Read the exact RDLENGTH bytes without decoding the target.
+			raw, err := p.UnknownResource()
+			if err != nil || !validSRVRData(raw.Data) {
+				return map[string]any{"complete": false}, nil
+			}
+			srvCount++
 		case dnsmessage.TypeTXT:
 			res, err := p.TXTResource()
 			if err != nil {
@@ -403,7 +451,7 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 			if _, err := p.SOAResource(); err != nil {
 				return nil, fmt.Errorf("malformed DNS SOA resource: %w", err)
 			}
-		case h.Class == dnsmessage.ClassINET && h.Type == dnsmessage.TypeNS:
+		case h.Type == dnsmessage.TypeNS && (isSRV || h.Class == dnsmessage.ClassINET):
 			authorityNSCount++
 			if dnsNameCovers(owner, wireFQDN) {
 				authorityNSCoversQName = true
@@ -417,6 +465,32 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 			}
 		}
 	}
+	if isSRV {
+		for {
+			h, err := p.AdditionalHeader()
+			if errors.Is(err, dnsmessage.ErrSectionDone) {
+				break
+			}
+			if err != nil || p.SkipAdditional() != nil {
+				return map[string]any{"complete": false}, nil
+			}
+			if h.Type == dnsmessage.TypeOPT && h.TTL>>24 != 0 {
+				return map[string]any{"complete": false}, nil
+			}
+		}
+
+		complete := header.Authoritative && !header.Truncated && !header.RecursionDesired && !rrsetTruncated &&
+			!hasCNAME && !hasDNAME && otherAnswerCount == 0
+		if complete && srvCount > 0 && header.RCode == dnsmessage.RCodeSuccess {
+			return map[string]any{"complete": true, "srv_record_count": int64(srvCount)}, nil
+		}
+		if complete && srvCount == 0 && authorityNSCount == 0 && authoritySOACount == 1 && authoritySOACoversQName &&
+			(header.RCode == dnsmessage.RCodeSuccess || header.RCode == dnsmessage.RCodeNameError) {
+			return map[string]any{"complete": true, "srv_record_count": int64(0)}, nil
+		}
+		return map[string]any{"complete": false}, nil
+	}
+
 	if err := p.SkipAllAdditionals(); err != nil {
 		return nil, fmt.Errorf("malformed DNS additional section: %w", err)
 	}
@@ -442,6 +516,129 @@ func parseDNSReply(reply []byte, reqID uint16, canonicalName, wireFQDN, qtype st
 		"wire_bytes":                 int64(len(reply)),
 		"records":                    records,
 	}, nil
+}
+
+// validDNSWireMessage verifies section framing and Authority SOA RDATA bounds.
+func validDNSWireMessage(msg []byte) bool {
+	if len(msg) < 12 {
+		return false
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(msg[8:10]))
+	arCount := int(binary.BigEndian.Uint16(msg[10:12]))
+
+	off := 12
+	for i := 0; i < qdCount; i++ {
+		var ok bool
+		off, ok = skipDNSWireName(msg, off, len(msg))
+		if !ok || len(msg)-off < 4 {
+			return false
+		}
+		off += 4
+	}
+	for section, count := range [3]int{anCount, nsCount, arCount} {
+		for i := 0; i < count; i++ {
+			var ok bool
+			off, ok = skipDNSWireName(msg, off, len(msg))
+			if !ok || len(msg)-off < 10 {
+				return false
+			}
+			rtype := binary.BigEndian.Uint16(msg[off : off+2])
+			rclass := binary.BigEndian.Uint16(msg[off+2 : off+4])
+			rdlen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
+			off += 10
+			if rdlen > len(msg)-off {
+				return false
+			}
+			rdataEnd := off + rdlen
+			if section == 1 && rclass == uint16(dnsmessage.ClassINET) && rtype == uint16(dnsmessage.TypeSOA) {
+				pos, ok := skipDNSWireName(msg, off, rdataEnd)
+				if !ok {
+					return false
+				}
+				pos, ok = skipDNSWireName(msg, pos, rdataEnd)
+				if !ok || rdataEnd-pos != 20 {
+					return false
+				}
+			}
+			off = rdataEnd
+		}
+	}
+	return off == len(msg)
+}
+
+func skipDNSWireName(msg []byte, off, limit int) (int, bool) {
+	if limit > len(msg) || off < 0 || off >= limit {
+		return 0, false
+	}
+	pos := off
+	endOff := 0
+	curLimit := limit
+	ptrs := 0
+	total := 0
+	for steps := 0; steps < 256; steps++ {
+		if pos >= curLimit {
+			return 0, false
+		}
+		b := msg[pos]
+		switch b & 0xc0 {
+		case 0x00:
+			if b == 0 {
+				if total+1 > 255 {
+					return 0, false
+				}
+				pos++
+				if ptrs == 0 {
+					endOff = pos
+				}
+				return endOff, true
+			}
+			labelLen := int(b)
+			if labelLen > curLimit-1-pos || total+1+labelLen > 254 {
+				return 0, false
+			}
+			pos += 1 + labelLen
+			total += 1 + labelLen
+		case 0xc0:
+			if curLimit-pos < 2 {
+				return 0, false
+			}
+			if ptrs == 0 {
+				endOff = pos + 2
+			}
+			ptrs++
+			if ptrs > 10 {
+				return 0, false
+			}
+			ptr := int(b&0x3f)<<8 | int(msg[pos+1])
+			if ptr >= len(msg) {
+				return 0, false
+			}
+			curLimit = len(msg)
+			pos = ptr
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// An SRV target is an uncompressed wire name after three uint16 fields.
+func validSRVRData(data []byte) bool {
+	const targetOffset = 6
+	for i := targetOffset; i < len(data); {
+		length := int(data[i])
+		i++
+		if length == 0 {
+			return i == len(data)
+		}
+		if length > 63 || length > len(data)-i {
+			return false
+		}
+		i += length
+	}
+	return false
 }
 
 func isPrintableASCII(b []byte) bool {

@@ -17,13 +17,25 @@ const ldapReplyLimit = 4096
 // scope, neverDerefAliases, a size limit of one, a time limit of two seconds,
 // typesOnly=false, the presence filter (objectClass=*), and one attribute.
 func ldapRootDSE(ctx context.Context, target sdk.Target, args []any) (any, error) {
+	if len(args) > 1 || len(args) == 1 && args[0] != "naming_contexts_count" {
+		return nil, fmt.Errorf("invalid LDAP Root DSE selector")
+	}
+	countContexts := len(args) == 1
+	result, err := searchLDAPRootDSE(ctx, target, countContexts)
+	if countContexts && err != nil {
+		return nil, fmt.Errorf("LDAP Root DSE request failed")
+	}
+	return result, err
+}
+
+func searchLDAPRootDSE(parent context.Context, target sdk.Target, countContexts bool) (any, error) {
 	if err := target.Validate(); err != nil {
 		return nil, err
 	}
-	if len(args) != 0 || target.Protocol != "tcp" || target.Port == 0 || target.TLS || net.ParseIP(target.IP) == nil {
+	if target.Protocol != "tcp" || target.Port == 0 || target.TLS || net.ParseIP(target.IP) == nil {
 		return nil, fmt.Errorf("LDAP Root DSE requires a cleartext TCP IP endpoint and takes no arguments")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(target.IP, strconv.Itoa(int(target.Port))))
 	if err != nil {
@@ -37,17 +49,94 @@ func ldapRootDSE(ctx context.Context, target sdk.Target, args []any) (any, error
 		return nil, err
 	}
 
-	const request = "\x30\x3e\x02\x01\x01\x63\x39" +
+	request := "\x30\x3e\x02\x01\x01\x63\x39" +
 		"\x04\x00\x0a\x01\x00\x0a\x01\x00\x02\x01\x01\x02\x01\x02\x01\x01\x00" +
 		"\x87\x0bobjectClass\x30\x19\x04\x17supportedSASLMechanisms"
+	if countContexts {
+		request = "\x30\x35\x02\x01\x01\x63\x30" +
+			"\x04\x00\x0a\x01\x00\x0a\x01\x00\x02\x01\x01\x02\x01\x02\x01\x01\x00" +
+			"\x87\x0bobjectClass\x30\x10\x04\x0enamingContexts"
+	}
 	if _, err := io.WriteString(conn, request); err != nil {
 		return nil, err
+	}
+	if countContexts {
+		count, complete := readLDAPNamingContexts(conn)
+		if !complete {
+			return map[string]any{"complete": false}, nil
+		}
+		return map[string]any{"complete": true, "naming_contexts_count": count}, nil
 	}
 	mechanisms := readLDAPMechanisms(conn)
 	if mechanisms == nil {
 		return map[string]any{"complete": false}, nil
 	}
 	return map[string]any{"complete": true, "advertised_sasl": mechanisms}, nil
+}
+
+func readLDAPNamingContexts(stream io.Reader) (int64, bool) {
+	reader := &io.LimitedReader{R: stream, N: ldapReplyLimit}
+	entry, ok := readLDAPOperation(reader, 0x64)
+	if !ok {
+		return 0, false
+	}
+	count, ok := countLDAPEntryContexts(entry)
+	if !ok {
+		return 0, false
+	}
+	raw, ok := readLDAPOperation(reader, 0x65)
+	if !ok {
+		return 0, false
+	}
+	done := ldapFields(raw)
+	code := done.take(0x0a)
+	dn, diagnostic := done.take(0x04), done.take(0x04)
+	if len(code) != 1 || code[0] != 0 || dn == nil || len(dn) != 0 || diagnostic == nil || len(done) != 0 {
+		return 0, false
+	}
+	return count, true
+}
+
+func readLDAPOperation(reader *io.LimitedReader, operation byte) ([]byte, bool) {
+	tag, raw, err := readLDAPValue(reader)
+	if err != nil || tag != 0x30 {
+		return nil, false
+	}
+	message := ldapFields(raw)
+	if id := message.take(0x02); len(id) != 1 || id[0] != 1 {
+		return nil, false
+	}
+	body := message.take(operation)
+	return body, body != nil && len(message) == 0
+}
+
+func countLDAPEntryContexts(raw []byte) (int64, bool) {
+	entry := ldapFields(raw)
+	dn, rawAttributes := entry.take(0x04), entry.take(0x30)
+	if dn == nil || len(dn) != 0 || rawAttributes == nil || len(entry) != 0 {
+		return 0, false
+	}
+	attributes := ldapFields(rawAttributes)
+	if len(attributes) == 0 {
+		return 0, true
+	}
+	attribute := ldapFields(attributes.take(0x30))
+	if len(attributes) != 0 || !asciiEqualFold(string(attribute.take(0x04)), "namingContexts") {
+		return 0, false
+	}
+	rawValues := attribute.take(0x31)
+	if rawValues == nil || len(attribute) != 0 {
+		return 0, false
+	}
+	values := ldapFields(rawValues)
+	var count int64
+	for len(values) > 0 {
+		if values.take(0x04) == nil {
+			return 0, false
+		}
+		count++
+	}
+	return count, true
 }
 
 func readLDAPMechanisms(stream io.Reader) []any {

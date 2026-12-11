@@ -1,10 +1,12 @@
 package scribe
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -460,4 +462,201 @@ func TestDNSQueryFlagsCNAMETruncationAndAttributionErrors(t *testing.T) {
 			t.Fatalf("unexpected non-UTF8 DMARC record: %#v", second)
 		}
 	})
+}
+
+func TestDNSQuerySRV(t *testing.T) {
+	const query = "_sip._udp.private-domain.test."
+	const sentinel = "private-target.test."
+	zone := mustDNSName(t, "private-domain.test.")
+	owner := mustDNSName(t, query)
+	root := mustDNSName(t, ".")
+	targetName := mustDNSName(t, sentinel)
+	h := dnsmessage.ResourceHeader{Name: owner, Class: dnsmessage.ClassINET}
+	positive := dnsmessage.Resource{Header: h, Body: &dnsmessage.SRVResource{Port: 5060, Target: targetName}}
+	rootRecord := dnsmessage.Resource{Header: h, Body: &dnsmessage.SRVResource{Target: root}}
+	soa := dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{Name: zone, Class: dnsmessage.ClassINET},
+		Body:   &dnsmessage.SOAResource{NS: targetName, MBox: targetName},
+	}
+	referral := dnsmessage.Resource{Header: soa.Header, Body: &dnsmessage.NSResource{NS: targetName}}
+	nonCovering := soa
+	nonCovering.Header.Name = targetName
+	unrelated := positive
+	unrelated.Header.Name = targetName
+	rawSRV := func(target []byte) dnsmessage.Resource {
+		return dnsmessage.Resource{Header: h, Body: &dnsmessage.UnknownResource{
+			Type: dnsmessage.TypeSRV, Data: append(make([]byte, 6), target...),
+		}}
+	}
+	many := make([]dnsmessage.Resource, 65)
+	for i := range many {
+		many[i] = rootRecord
+	}
+	for _, tc := range []struct {
+		name                     string
+		answers                  []dnsmessage.Resource
+		authority                []dnsmessage.Resource
+		rcode                    dnsmessage.RCode
+		noAA, truncated, rd      bool
+		shortWire, extendedRCode bool
+		wireMutate               func([]byte) []byte
+		complete                 bool
+		count                    int64
+	}{
+		{name: "positive", answers: []dnsmessage.Resource{positive, rootRecord}, complete: true, count: 2},
+		{name: "root", answers: []dnsmessage.Resource{rootRecord}, complete: true, count: 1},
+		{name: "record cap", answers: many[:64], complete: true, count: 64},
+		{name: "NODATA", authority: []dnsmessage.Resource{soa}, complete: true},
+		{name: "NXDOMAIN", authority: []dnsmessage.Resource{soa}, rcode: dnsmessage.RCodeNameError, complete: true},
+		{name: "non-authoritative", answers: []dnsmessage.Resource{positive}, noAA: true},
+		{name: "truncated", answers: []dnsmessage.Resource{positive}, truncated: true},
+		{name: "RD set on reply", answers: []dnsmessage.Resource{positive}, rd: true},
+		{name: "referral", authority: []dnsmessage.Resource{referral}},
+		{name: "positive with NS", answers: []dnsmessage.Resource{positive}, authority: []dnsmessage.Resource{referral}, complete: true, count: 1},
+		{name: "empty with SOA and NS", authority: []dnsmessage.Resource{soa, referral}},
+		{name: "empty without SOA"},
+		{name: "non-covering SOA", authority: []dnsmessage.Resource{nonCovering}, rcode: dnsmessage.RCodeNameError},
+		{name: "duplicate SOA", authority: []dnsmessage.Resource{soa, soa}},
+		{name: "CNAME", answers: []dnsmessage.Resource{positive, {Header: h, Body: &dnsmessage.CNAMEResource{CNAME: targetName}}}},
+		{name: "DNAME", answers: []dnsmessage.Resource{positive, {Header: h, Body: &dnsmessage.UnknownResource{Type: dnsTypeDNAME, Data: []byte{0}}}}},
+		{name: "RRSIG", answers: []dnsmessage.Resource{positive, {Header: h, Body: &dnsmessage.UnknownResource{Type: dnsTypeRRSIG, Data: []byte{0}}}}},
+		{name: "unrelated owner", answers: []dnsmessage.Resource{positive, unrelated}},
+		{name: "compression pointer", answers: []dnsmessage.Resource{positive, rawSRV([]byte{0xc0, 0x0c})}},
+		{name: "missing target", answers: []dnsmessage.Resource{rawSRV(nil)}},
+		{name: "short label", answers: []dnsmessage.Resource{rawSRV([]byte{3, 'a', 0})}},
+		{name: "unterminated label", answers: []dnsmessage.Resource{rawSRV([]byte{1, 'a'})}},
+		{name: "invalid label length", answers: []dnsmessage.Resource{rawSRV([]byte{64, 0})}},
+		{name: "trailing bytes", answers: []dnsmessage.Resource{rawSRV([]byte{0, 0})}},
+		{name: "short wire RDATA", answers: []dnsmessage.Resource{positive}, shortWire: true},
+		{
+			name:      "SOA RDLENGTH exceeds packet",
+			authority: []dnsmessage.Resource{soa},
+			wireMutate: func(wire []byte) []byte {
+				// Bump the SOA record's RDLENGTH above remaining packet bytes.
+				soaRDLenOff := bytes.LastIndex(wire, []byte{0x00, 0x06, 0x00, 0x01}) + 8
+				wire[soaRDLenOff+1] += 10
+				return wire
+			},
+		},
+		{
+			name:      "SOA RDLENGTH shorter than SOA",
+			authority: []dnsmessage.Resource{soa},
+			wireMutate: func(wire []byte) []byte {
+				soaRDLenOff := bytes.LastIndex(wire, []byte{0x00, 0x06, 0x00, 0x01}) + 8
+				wire[soaRDLenOff+1] -= 4
+				return wire
+			},
+		},
+		{
+			name:      "SOA trailing RDATA bytes",
+			authority: []dnsmessage.Resource{soa},
+			wireMutate: func(wire []byte) []byte {
+				soaRDLenOff := bytes.LastIndex(wire, []byte{0x00, 0x06, 0x00, 0x01}) + 8
+				wire[soaRDLenOff+1]++
+				return append(wire, 0x00)
+			},
+		},
+		{
+			name:    "trailing bytes after DNS packet",
+			answers: []dnsmessage.Resource{positive},
+			wireMutate: func(wire []byte) []byte {
+				return append(wire, 0x00)
+			},
+		},
+		{
+			name:      "compressed SOA NODATA",
+			authority: []dnsmessage.Resource{soa},
+			wireMutate: func(wire []byte) []byte {
+				// Replace packed authority SOA with a valid compressed-RNAME SOA pointing to question qname (offset 12).
+				questionEnd := 12 + int(owner.Length) + 1 + 4
+				compressedSOA := []byte{
+					0xc0, byte(12 + 1 + len("_sip") + 1 + len("_udp")), // owner = private-domain.test.
+					0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+					0x00, 26, // RDLENGTH: 2 (ptr) + 4 (label+ptr) + 20 (timers)
+					0xc0, 0x0c,
+					0x01, 'a', 0xc0, 0x0c,
+				}
+				compressedSOA = append(compressedSOA, make([]byte, 20)...)
+				out := append([]byte(nil), wire[:questionEnd]...)
+				return append(out, compressedSOA...)
+			},
+			complete: true,
+		},
+		{name: "record cap exceeded", answers: many},
+		{name: "extended RCODE", answers: []dnsmessage.Resource{positive}, extendedRCode: true},
+		{name: "SERVFAIL", answers: []dnsmessage.Resource{positive}, rcode: dnsmessage.RCodeServerFailure},
+	} {
+		for _, protocol := range []string{"udp", "tcp"} {
+			t.Run(tc.name+"/"+protocol, func(t *testing.T) {
+				start := startLoopbackUDPDNS
+				if protocol == "tcp" {
+					start = startLoopbackTCPDNS
+				}
+				ip, port, hits := start(t, func(req dnsmessage.Message, raw []byte) []byte {
+					want := dnsmessage.Message{
+						Header:    dnsmessage.Header{ID: req.ID},
+						Questions: []dnsmessage.Question{{Name: owner, Type: dnsmessage.TypeSRV, Class: dnsmessage.ClassINET}},
+					}
+					wire, err := want.Pack()
+					if err != nil || !bytes.Equal(raw, wire) {
+						t.Errorf("wire question = %x, want %x (err=%v)", raw, wire, err)
+					}
+					reply := dnsmessage.Message{
+						Header:    dnsmessage.Header{ID: req.ID, Response: true, Authoritative: !tc.noAA, Truncated: tc.truncated, RecursionDesired: tc.rd, RCode: tc.rcode},
+						Questions: req.Questions, Answers: tc.answers, Authorities: tc.authority,
+					}
+					if tc.extendedRCode {
+						reply.Additionals = []dnsmessage.Resource{{
+							Header: dnsmessage.ResourceHeader{Name: root, Class: 4096, TTL: 1 << 24},
+							Body:   &dnsmessage.OPTResource{},
+						}}
+					}
+					wire, err = reply.Pack()
+					if err != nil {
+						t.Error(err)
+						return nil
+					}
+					if tc.shortWire {
+						wire = wire[:len(wire)-1]
+					}
+					if tc.wireMutate != nil {
+						wire = tc.wireMutate(wire)
+					}
+					return wire
+				})
+				got, err := DNSQuery(t.Context(), sdk.Target{Host: ip, IP: ip, Port: port, Protocol: protocol},
+					[]any{strings.ToUpper(strings.TrimSuffix(query, ".")), "SRV"})
+				want := map[string]any{"complete": tc.complete}
+				if tc.complete {
+					want["srv_record_count"] = tc.count
+				}
+				if err != nil || !reflect.DeepEqual(got, want) || hits.Load() != 1 {
+					t.Fatalf("result = %v, err = %v, queries = %d, want %v and one query", got, err, hits.Load(), want)
+				}
+			})
+		}
+	}
+}
+
+func TestDNSQuerySRVRejectsInvalidQNameBeforeDial(t *testing.T) {
+	ip, port, hits := startLoopbackUDPDNS(t, func(dnsmessage.Message, []byte) []byte { return []byte{0} })
+	target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "udp"}
+	for _, name := range []string{
+		"sip._udp.private-domain.test", "_sip.udp.private-domain.test", "_sip._sctp.private-domain.test",
+		"_._udp.private-domain.test", "_-sip._udp.private-domain.test", "_sip-._udp.private-domain.test",
+		"_si_p._udp.private-domain.test", "_sip._udp.private_domain.test", "_sip._udp.private-domain.123",
+		"_sip._udp.127.0.0.1", "_sip._udp.::1", "_sip._udp..private-domain.test", "_sip._udp.private-domain.test.",
+		"_" + strings.Repeat("a", 63) + "._tcp.test",
+		"_sip._tcp." + strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("z", 63),
+	} {
+		if got, err := DNSQuery(t.Context(), target, []any{name, "SRV"}); got != nil || err == nil || strings.Contains(err.Error(), name) {
+			t.Errorf("invalid qname %q gave result %v and error %v", name, got, err)
+		}
+	}
+	if got, err := DNSQuery(t.Context(), target, []any{"_sip._udp.private-domain.test", "srv"}); got != nil || err == nil {
+		t.Errorf("lowercase type gave result %v and error %v", got, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("invalid request sent %d packets", hits.Load())
+	}
 }
