@@ -58,6 +58,8 @@ func scannerTLSConfig(serverName string) *tls.Config {
 // An empty payload and a {frame = "mysql_packet"} read selector read a
 // complete MySQL packet (four-byte header and up to 1024 payload bytes).
 // The response carries packet_hex so binary bytes survive the UTF-8 Lua bridge.
+// The standalone plaintext mysql_greeting selector uses the same frame reader,
+// validates the initial handshake and returns only the version and UTC time.
 func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context required")
@@ -87,6 +89,14 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 		}
 	}
 	for _, step := range steps {
+		if len(step) == 2 {
+			if selector, ok := step[1].(map[string]any); ok {
+				frame, _ := selector["frame"].(string)
+				if frame == "mysql_greeting" && (isSequence || target.TLS) {
+					return nil, fmt.Errorf("MySQL greeting requires a standalone plaintext read")
+				}
+			}
+		}
 		if _, err := tcpStep(nil, step); err != nil {
 			return nil, err
 		}
@@ -173,7 +183,7 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 	readBytes := 0
 	writeOnly := false
 	delimiter := ""
-	mysqlPacket := false
+	mysqlFrame := ""
 	if len(args) > 2 {
 		return nil, fmt.Errorf("tcp.exchange accepts a payload and optional read selector")
 	}
@@ -194,10 +204,10 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 			writeOnly = v == 0
 		case map[string]any:
 			frame, _ := v["frame"].(string)
-			if len(v) != 1 || frame != "mysql_packet" || payload != "" {
+			if len(v) != 1 || (frame != "mysql_packet" && frame != "mysql_greeting") || payload != "" {
 				return nil, fmt.Errorf("invalid TCP frame selector or nonempty payload")
 			}
-			mysqlPacket = true
+			mysqlFrame = frame
 		case string:
 			if v == "" || len(v) > 256 {
 				return nil, fmt.Errorf("read delimiter must contain 1 to 256 bytes")
@@ -223,8 +233,11 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 		}
 		payload = payload[n:]
 	}
-	if mysqlPacket {
+	switch mysqlFrame {
+	case "mysql_packet":
 		return readMySQLPacket(stream)
+	case "mysql_greeting":
+		return readMySQLGreeting(stream)
 	}
 	if writeOnly {
 		return map[string]any{"data": "", "eof": false}, nil
@@ -279,6 +292,14 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 }
 
 func readMySQLPacket(stream io.Reader) (any, error) {
+	packet, err := readMySQLFrame(stream)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"packet_hex": hex.EncodeToString(packet)}, nil
+}
+
+func readMySQLFrame(stream io.Reader) ([]byte, error) {
 	var header [4]byte
 	if _, err := io.ReadFull(stream, header[:]); err != nil {
 		return nil, err
@@ -292,5 +313,5 @@ func readMySQLPacket(stream io.Reader) (any, error) {
 	if _, err := io.ReadFull(stream, packet[len(header):]); err != nil {
 		return nil, err
 	}
-	return map[string]any{"packet_hex": hex.EncodeToString(packet)}, nil
+	return packet, nil
 }

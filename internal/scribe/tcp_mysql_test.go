@@ -51,3 +51,42 @@ func TestTCPMySQLFrameSelectorValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestMySQLGreetingValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		authLength byte
+		sequence   byte
+		protocol   byte
+		short      bool
+		want       bool
+	}{
+		{"Oracle challenge terminator", 21, 0, 10, false, true},
+		{"MariaDB challenge without terminator", 20, 0, 10, false, true},
+		{"not initial packet", 21, 1, 10, false, false},
+		{"server error packet", 21, 0, 255, false, false},
+		{"short plugin field", 21, 0, 10, true, false},
+		{"invalid challenge length", 19, 0, 10, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := append([]byte{tc.protocol}, []byte("5.5.5-10.5.29-MariaDB\x00")...)
+			fixed := make([]byte, 31)
+			fixed[14] = 0x82
+			fixed[18] = 0x08
+			fixed[20] = tc.authLength
+			payload = append(payload, fixed...)
+			payload = append(payload, bytes.Repeat([]byte{'x'}, int(tc.authLength)-8)...)
+			if tc.authLength >= 21 {
+				payload[len(payload)-1] = 0
+			}
+			payload = append(payload, []byte("mysql_native_password\x00")...)
+			if tc.short {
+				payload = payload[:len(payload)-1]
+			}
+			version, err := mysqlGreetingVersion(tc.sequence, payload)
+			if (err == nil) != tc.want || (tc.want && version != "5.5.5-10.5.29-MariaDB") {
+				t.Fatalf("version=%q err=%v", version, err)
+			}
+		})
+	}
+}
