@@ -149,8 +149,11 @@ func TestSMBNegotiateDelegatesToSharedSMBCap(t *testing.T) {
 		t.Fatalf("hits=%d extra=%d reqLen=%d", hits(), extra, len(req))
 	}
 	m := res.(map[string]any)
-	if m["observation_complete"] != true || m["dialect"] != "3.1.1" || m["signing_required"] != false || m["encryption_capable"] != true {
+	if m["observation_complete"] != true || m["dialect"] != "3.1.1" || m["signing_required"] != false || m["encryption_capable"] != true || m["encryption_context_present"] != true {
 		t.Fatalf("got %#v", m)
+	}
+	if ciphers, ok := m["offered_encryption_ciphers"].([]string); !ok || len(ciphers) != 4 {
+		t.Fatalf("offered_encryption_ciphers = %#v", m["offered_encryption_ciphers"])
 	}
 
 	// Non-SMB HTTP responder yields incomplete observation.
