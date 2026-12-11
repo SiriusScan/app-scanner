@@ -167,3 +167,31 @@ func TestMultiFindingDataBounds(t *testing.T) {
 		t.Fatal("one omission marker changed another record")
 	}
 }
+
+func TestMultiCVEProductFamilyFindingAttribution(t *testing.T) {
+	module := Module{ManifestEntry: ManifestEntry{
+		ID:          "http-server-release",
+		Title:       "HTTP Server Release Advisory and Lifecycle Observer",
+		Description: "Evaluates live HTTP server release identity against vendor rules.",
+		CVE:         []string{"CVE-2021-41773", "CVE-2021-42013", "CVE-2022-22720"},
+		References:  []string{"https://httpd.apache.org/security/vulnerabilities_24.html"},
+	}}
+	result := completed(sdk.Unknown, map[string]any{"product": "Apache HTTP Server", "release": "2.4.49"},
+		sdk.Finding{ID: "CVE-2021-41773", Title: "Affected release for CVE-2021-41773", Severity: "critical", Metadata: map[string]any{"evidence_class": "affected_release", "exploitation_verified": false}},
+		sdk.Finding{ID: "CVE-2022-22720", Title: "Affected release for CVE-2022-22720", Severity: "high", Metadata: map[string]any{"evidence_class": "affected_release", "exploitation_verified": false}},
+		sdk.Finding{ID: "apache-http-server-eol", Title: "Apache HTTP Server EOL", Severity: "medium", Metadata: map[string]any{"evidence_class": "lifecycle"}},
+	)
+	records := MapResult(module, result)
+	if len(records) != 3 {
+		t.Fatalf("records = %d, want 3", len(records))
+	}
+	if records[0].VID != "CVE-2021-41773" || records[0].CVEID != "CVE-2021-41773" || records[0].Metadata["related_cve"] != "CVE-2021-41773" || records[0].Confidence != 0.5 {
+		t.Fatalf("first = %+v", records[0])
+	}
+	if records[1].VID != "CVE-2022-22720" || records[1].CVEID != "CVE-2022-22720" || records[1].Metadata["related_cve"] != "CVE-2022-22720" || records[1].Confidence != 0.5 {
+		t.Fatalf("second = %+v", records[1])
+	}
+	if records[2].VID != "SCRIBE-HTTP-SERVER-RELEASE-APACHE-HTTP-SERVER-EOL" || records[2].CVEID != "" || records[2].Metadata["related_cve"] != "" || records[2].Confidence != 0.5 {
+		t.Fatalf("third = %+v", records[2])
+	}
+}

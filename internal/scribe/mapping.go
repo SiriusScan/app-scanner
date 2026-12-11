@@ -173,7 +173,7 @@ func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidenc
 	if len(refs) == 0 {
 		refs = module.References
 	}
-	meta := baseMetadata(module, result, bounded(finding.Evidence), refs, runData)
+	meta := baseMetadata(module, result, bounded(finding.Evidence), refs, runData, cve)
 	if len(finding.Metadata) > 0 {
 		meta["finding_metadata"] = boundedData(finding.Metadata)
 	}
@@ -212,7 +212,7 @@ func mapVulnerableVerdict(module Module, result sdk.Result, data map[string]any)
 		Severity:    severityLabel(score),
 		Confidence:  confidenceVulnerable,
 		Tags:        []string{"scribe"},
-		Metadata:    baseMetadata(module, result, bounded(evidence), module.References, boundedData(result.Output.Data)),
+		Metadata:    baseMetadata(module, result, bounded(evidence), module.References, boundedData(result.Output.Data), firstCVE(module)),
 	}
 }
 
@@ -228,7 +228,7 @@ func mapReviewCandidate(module Module, result sdk.Result, data map[string]any) s
 		title = module.ID
 	}
 	evidence, _ := data["evidence"].(string)
-	meta := baseMetadata(module, result, bounded(evidence), module.References, boundedData(result.Output.Data))
+	meta := baseMetadata(module, result, bounded(evidence), module.References, boundedData(result.Output.Data), firstCVE(module))
 	meta["review"] = true
 	return sirius.Vulnerability{
 		VID:         "SIRIUS-REVIEW-" + subject,
@@ -275,7 +275,7 @@ func capDescription(text string) string {
 
 // baseMetadata uses the nmap finding keys (evidence, references, port,
 // protocol, service, service_info) plus the Scribe provenance fields.
-func baseMetadata(module Module, result sdk.Result, evidence string, refs []string, runData any) map[string]interface{} {
+func baseMetadata(module Module, result sdk.Result, evidence string, refs []string, runData any, relatedCVE string) map[string]interface{} {
 	target := result.Target
 	meta := map[string]interface{}{
 		"engine":        "scribe",
@@ -284,7 +284,7 @@ func baseMetadata(module Module, result sdk.Result, evidence string, refs []stri
 		"module_sha256": result.ScriptSHA256,
 		"verdict":       string(result.Verdict),
 		"review":        false,
-		"related_cve":   firstCVE(module),
+		"related_cve":   relatedCVE,
 	}
 	if evidence != "" {
 		meta["evidence"] = evidence
