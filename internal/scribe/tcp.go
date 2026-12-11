@@ -63,6 +63,17 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 	if target.Protocol != "tcp" || target.Port == 0 {
 		return nil, fmt.Errorf("explicit TCP endpoint required")
 	}
+	// Typed exchanges use a fixed request on the same bounded endpoint
+	// transport. Keep them separate from arbitrary multi-step sessions.
+	redisHello := false
+	if len(args) == 1 {
+		if options, ok := args[0].(map[string]any); ok {
+			if len(options) != 1 || options["frame"] != "redis_hello" {
+				return nil, fmt.Errorf("unrecognized TCP exchange frame")
+			}
+			redisHello = true
+		}
+	}
 	steps := [][]any{args}
 	isSequence := false
 	if len(args) == 1 {
@@ -81,9 +92,11 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 			}
 		}
 	}
-	for _, step := range steps {
-		if _, err := tcpStep(nil, step); err != nil {
-			return nil, err
+	if !redisHello {
+		for _, step := range steps {
+			if _, err := tcpStep(nil, step); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -124,6 +137,23 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 			}
 		}
 		stream = secure
+	}
+
+	if redisHello {
+		if _, err := io.WriteString(stream, redisHelloRequest); err != nil {
+			return nil, err
+		}
+		greeting, err := readRedisHello(stream)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for key, value := range greeting {
+			result[key] = value
+		}
+		return result, nil
 	}
 
 	buffered := struct {
