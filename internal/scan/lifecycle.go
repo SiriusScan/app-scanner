@@ -262,6 +262,7 @@ func (sm *ScanManager) forHostPorts(portList string) *ScanManager {
 	run := sm.executionSnapshot(sm.ctx, sm.currentScanID, options)
 	run.cancel = sm.cancel
 	run.coordinator = sm.coordinator
+	run.observations = sm.observations
 	return run
 }
 

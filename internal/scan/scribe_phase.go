@@ -112,6 +112,13 @@ func logModuleSelection(scanID string, plan admittedScanPlan) {
 		"dropped_scribe", plan.droppedScribe)
 }
 
+func (sm *ScanManager) hostScribeSelection() []string {
+	if sm.observations != nil {
+		return sm.observations.hostIDs
+	}
+	return sm.scribeSelection
+}
+
 // runScribePhase runs the selected Scribe modules for one host after nmap
 // and records their findings under the "scribe" source. Nothing here can fail
 // or cancel the scan: errors are logged and the phase is skipped.
@@ -120,10 +127,11 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 		return
 	}
 	// The selection was resolved once at admission (defaults included).
-	if len(sm.scribeSelection) == 0 || ctx.Err() != nil {
+	ids := sm.hostScribeSelection()
+	if len(ids) == 0 || ctx.Err() != nil {
 		return
 	}
-	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...)}
+	selection := scribe.Selection{IDs: ids}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
 	facts.HostInputs = nmap.MeasuredHostInputs(ctx)
 	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.

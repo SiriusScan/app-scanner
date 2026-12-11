@@ -113,7 +113,8 @@ type ScanManager struct {
 	modulesOnce sync.Once
 
 	// Scribe module catalog and engine, shared by run snapshots; nil disables Scribe.
-	scribe *scribeRuntime
+	scribe       *scribeRuntime
+	observations *scanObservations
 
 	// targetHostnames maps resolved IPs back to their original DNS target names
 	// so Scribe sends proper HTTP Host headers and TLS SNI.
@@ -546,6 +547,8 @@ func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 }
 
 func (sm *ScanManager) scheduleTargets(targetIPs []string) {
+	targetIPs, observations := sm.prepareScanObservations(targetIPs)
+	var observing, networkCompleted bool
 	if err := sm.scanUpdater.UpdateForScan(sm.ctx, sm.currentScanID, func(scan *store.ScanResult) error {
 		if scanIsTerminal(scan.Status) || scan.Status == "cancelling" {
 			return fmt.Errorf("scan is not active")
@@ -554,9 +557,16 @@ func (sm *ScanManager) scheduleTargets(targetIPs []string) {
 			scan.SubScans = make(map[string]store.SubScan)
 		}
 		netScan := scan.SubScans["network"]
+		networkCompleted = observations != nil && netScan.Status == "completed"
+		if networkCompleted {
+			// A replay while another subscan is still running must preserve
+			// the completed network execution and its observations.
+			return nil
+		}
 		netScan.Type, netScan.Enabled, netScan.Status = "network", true, "running"
 		netScan.Progress.Total, netScan.Progress.Completed = len(targetIPs), 0
 		projectInventoryReports(&netScan, inventoryReportTally{}, inventoryAccountingStart)
+		observing = startScanObservations(&netScan, observations)
 		scan.SubScans["network"] = netScan
 		scan.HostsCompleted = 0
 		if scan.StartTime == "" {
@@ -567,6 +577,14 @@ func (sm *ScanManager) scheduleTargets(targetIPs []string) {
 		slog.Warn("Cannot schedule scan", "scan_id", sm.currentScanID, "error", err)
 		sm.finishKeyedRun()
 		return
+	}
+	if networkCompleted {
+		sm.finishKeyedRun()
+		return
+	}
+	sm.observations = nil
+	if observing {
+		sm.observations = observations
 	}
 	sm.logger.LogScanStarted(sm.currentScanID, targetIPs, map[string]interface{}{
 		"scan_types": append([]string(nil), sm.currentScanOptions.ScanTypes...),
@@ -596,6 +614,9 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		slog.Debug("Cancelled before scanning", "ip", ip)
 		return
 	}
+
+	// A retried pipeline may skip Nmap or fail before getting to it.
+	sm.observations.record(ctx, ip, "", nil)
 
 	// Validate if this is a single IP before proceeding
 	if net.ParseIP(ip) == nil {
@@ -764,8 +785,24 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 
 // markHostComplete accounts for one scheduled network target.
 func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally) error {
+	ctx := context.Background()
+	o := sm.observations
+	var id int
+	if o != nil {
+		ctx = sm.ctx
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		id = o.ordinals[scanObservationAddr(ip)]
+		if id == 0 || o.completed[id] || ctx.Err() != nil {
+			return nil
+		}
+		if o.finished+1 == len(o.ordinals) {
+			o.reduce(ctx, sm.scribe.runner, sm.currentScanID)
+		}
+	}
+
 	var updated *store.ScanResult
-	err := sm.scanUpdater.UpdateForScan(context.Background(), sm.currentScanID, func(scan *store.ScanResult) error {
+	err := sm.scanUpdater.UpdateForScan(ctx, sm.currentScanID, func(scan *store.ScanResult) error {
 		updated = nil
 		if scanIsTerminal(scan.Status) || scan.Status == "cancelling" {
 			return nil
@@ -774,8 +811,11 @@ func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally)
 		if !ok || scanIsTerminal(netScan.Status) || netScan.Progress.Total <= 0 {
 			return nil
 		}
-		if scan.HostsCompleted >= netScan.Progress.Total {
+		if scan.HostsCompleted >= netScan.Progress.Total || !scanObservationsMatch(netScan, o) {
 			return nil
+		}
+		if o != nil && (scan.HostsCompleted != o.finished || netScan.Progress.Total != len(o.ordinals)) {
+			return fmt.Errorf("network progress no longer matches the scheduled scan observations")
 		}
 		scan.HostsCompleted++
 		netScan.Progress.Completed = scan.HostsCompleted
@@ -783,6 +823,9 @@ func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally)
 		if scan.HostsCompleted == netScan.Progress.Total {
 			netScan.Status = "completed"
 			accounting = inventoryAccountingFinal
+			if o != nil {
+				o.publish(&netScan)
+			}
 		}
 		projectInventoryReports(&netScan, reports, accounting)
 		scan.SubScans["network"] = netScan
@@ -794,6 +837,10 @@ func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally)
 		return err
 	}
 	if updated != nil {
+		if o != nil {
+			o.completed[id] = true
+			o.finished++
+		}
 		sm.logger.LogScanEvent(sm.currentScanID, "host_completed", "Host scan completed", map[string]interface{}{
 			"host_ip": ip, "hosts_completed": updated.HostsCompleted, "total_hosts": len(updated.Hosts),
 		})
@@ -932,16 +979,19 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	// The port details (TLS tunnel, CPEs) of this one nmap call reach the
 	// Scribe phase through a sink scoped to the call, never a shared table.
 	nmapCtx, detailSink := nmap.WithPortDetailSink(ctx)
+	var inputs []string
+	if sm.observations != nil {
+		inputs = append(inputs, sm.observations.inputNames...)
+	}
 	if sm.scribe != nil && sm.scribe.catalog != nil {
-		var inputs []string
-		for _, id := range sm.scribeSelection {
+		for _, id := range sm.hostScribeSelection() {
 			if m, ok := sm.scribe.catalog.Lookup(id); ok && m.TargetScope == "host" {
 				inputs = append(inputs, m.HostInput)
 			}
 		}
-		if len(inputs) > 0 {
-			nmapCtx = nmap.WithHostInputCapture(nmapCtx, inputs)
-		}
+	}
+	if len(inputs) > 0 {
+		nmapCtx = nmap.WithHostInputCapture(nmapCtx, inputs)
 	}
 	vulnStrategy := sm.vulnerabilityStrategy()
 	vulnResults, err := vulnStrategy.ExecuteWithContext(nmapCtx, ip)
@@ -949,11 +999,16 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 	portDetails := detailSink.Details()
 
 	if err != nil {
+		sm.observations.record(ctx, ip, "", nil)
 		sm.logger.LogToolExecution(sm.currentScanID, ip, "nmap", duration, false, map[string]interface{}{
 			"error": err.Error(),
 		})
 		sm.runScribePhase(ctx, ip, sirius.Host{}, nil, enumerated, reports)
 		return fmt.Errorf("vulnerability scan failed for %s: %w", ip, err)
+	}
+
+	if sm.observations != nil {
+		sm.observations.record(ctx, ip, vulnResults.IP, nmap.MeasuredHostInputs(nmapCtx))
 	}
 
 	slog.Debug("Found vulnerabilities for host", "ip", ip, "count", len(vulnResults.Vulnerabilities))

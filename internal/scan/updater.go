@@ -140,6 +140,9 @@ func (su *ScanUpdater) update(ctx context.Context, scanID string, modifier func(
 			return err
 		}
 		encoded := base64.StdEncoding.EncodeToString(updatedJSON)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if atomic {
 			swapped, err := cas.CompareAndSetValue(ctx, key, val.Message.Value, encoded)
 			if err != nil {
