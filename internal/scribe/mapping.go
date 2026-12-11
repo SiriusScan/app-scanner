@@ -64,7 +64,10 @@ const maxDescriptionLen = 2000
 
 // MapResult converts one engine result into vulnerability records:
 //
-//	a) each finding of a completed result becomes one record;
+//	a) each finding of a completed result becomes one record; findings on an
+//	   unknown verdict marked as review or affected_release evidence map to
+//	   distinct informational SIRIUS-REVIEW records (risk 0, empty CVEID,
+//	   review=true, tag patch-review) rather than canonical CVE rows;
 //	b) verdict vulnerable without findings becomes one record from the manifest;
 //	c) verdict unknown without findings, when the module flags a patch-review
 //	   candidate (data.patch_review_candidate == true, or the manifest review
@@ -155,7 +158,89 @@ func numericValue(value any) (float64, bool) {
 	}
 }
 
+func findingEvidenceClass(meta map[string]any) string {
+	if meta == nil {
+		return ""
+	}
+	raw, ok := meta["evidence_class"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func isReviewFinding(verdict sdk.Verdict, finding sdk.Finding) bool {
+	if verdict != sdk.Unknown || len(finding.Metadata) == 0 {
+		return false
+	}
+	if findingEvidenceClass(finding.Metadata) == "affected_release" {
+		return true
+	}
+	flag, ok := finding.Metadata["review"].(bool)
+	return ok && flag
+}
+
+func relatedCVEForFinding(findingID string, meta map[string]any) string {
+	if cvePattern.MatchString(findingID) {
+		return strings.ToUpper(findingID)
+	}
+	for _, key := range []string{"related_cve", "advisory_id"} {
+		if raw, ok := meta[key].(string); ok {
+			trimmed := strings.TrimSpace(raw)
+			if cvePattern.MatchString(trimmed) {
+				return strings.ToUpper(trimmed)
+			}
+		}
+	}
+	if upper := strings.ToUpper(findingID); strings.HasPrefix(upper, "REVIEW-") {
+		suffix := strings.TrimPrefix(upper, "REVIEW-")
+		if cvePattern.MatchString(suffix) {
+			return suffix
+		}
+	}
+	return ""
+}
+
+func mapReviewFinding(module Module, result sdk.Result, finding sdk.Finding, runData any) sirius.Vulnerability {
+	findingID := strings.TrimSpace(finding.ID)
+	relatedCVE := relatedCVEForFinding(findingID, finding.Metadata)
+	vid := "SIRIUS-REVIEW-" + strings.ToUpper(module.ID+"-"+findingID)
+	if relatedCVE != "" {
+		vid = "SIRIUS-REVIEW-" + relatedCVE
+	}
+	title := strings.TrimSpace(finding.Title)
+	if title == "" {
+		title = vid + ": needs review"
+	}
+	refs := finding.References
+	if len(refs) == 0 {
+		refs = module.References
+	}
+	meta := baseMetadata(module, result, bounded(finding.Evidence), refs, runData, relatedCVE)
+	meta["review"] = true
+	if ec := findingEvidenceClass(finding.Metadata); ec != "" {
+		meta["evidence_class"] = ec
+	}
+	if len(finding.Metadata) > 0 {
+		meta["finding_metadata"] = boundedData(finding.Metadata)
+	}
+	return sirius.Vulnerability{
+		VID:         vid,
+		Title:       title,
+		Description: capDescription(describe(module, title)),
+		RiskScore:   0,
+		CVSSScore:   0,
+		Severity:    severityLabel(0),
+		Confidence:  confidenceReview,
+		Tags:        []string{"scribe", "patch-review"},
+		Metadata:    meta,
+	}
+}
+
 func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidence float64, runData any) sirius.Vulnerability {
+	if isReviewFinding(result.Verdict, finding) {
+		return mapReviewFinding(module, result, finding, runData)
+	}
 	findingID := strings.TrimSpace(finding.ID)
 	vid, cve := "", ""
 	if cvePattern.MatchString(findingID) {
@@ -174,6 +259,9 @@ func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidenc
 		refs = module.References
 	}
 	meta := baseMetadata(module, result, bounded(finding.Evidence), refs, runData, cve)
+	if ec := findingEvidenceClass(finding.Metadata); ec != "" {
+		meta["evidence_class"] = ec
+	}
 	if len(finding.Metadata) > 0 {
 		meta["finding_metadata"] = boundedData(finding.Metadata)
 	}

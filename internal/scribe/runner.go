@@ -22,7 +22,7 @@ const (
 	scribeModulePath = "github.com/SiriusScan/scribe"
 	// fallbackEngineVersion is the pinned go.mod version, used when build
 	// info is unavailable (for example in some test binaries).
-	fallbackEngineVersion = "v1.140.0"
+	fallbackEngineVersion = "v1.140.1-0.20261211154440-3f7096026a88"
 	maxReportedFailures   = 16
 )
 

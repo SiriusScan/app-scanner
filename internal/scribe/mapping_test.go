@@ -176,22 +176,47 @@ func TestMultiCVEProductFamilyFindingAttribution(t *testing.T) {
 		CVE:         []string{"CVE-2021-41773", "CVE-2021-42013", "CVE-2022-22720"},
 		References:  []string{"https://httpd.apache.org/security/vulnerabilities_24.html"},
 	}}
+	// Affected-release signals on an unknown verdict MUST map to distinct
+	// zero-risk SIRIUS-REVIEW records (never canonical CVE rows), preserving
+	// verified order, endpoint context, related_cve, and evidence_class.
 	result := completed(sdk.Unknown, map[string]any{"product": "Apache HTTP Server", "release": "2.4.49"},
-		sdk.Finding{ID: "CVE-2021-41773", Title: "Affected release for CVE-2021-41773", Severity: "critical", Metadata: map[string]any{"evidence_class": "affected_release", "exploitation_verified": false}},
-		sdk.Finding{ID: "CVE-2022-22720", Title: "Affected release for CVE-2022-22720", Severity: "high", Metadata: map[string]any{"evidence_class": "affected_release", "exploitation_verified": false}},
-		sdk.Finding{ID: "apache-http-server-eol", Title: "Apache HTTP Server EOL", Severity: "medium", Metadata: map[string]any{"evidence_class": "lifecycle"}},
+		sdk.Finding{ID: "review-cve-2021-41773", Title: "Affected release for CVE-2021-41773: needs review", Severity: "info", Metadata: map[string]any{"evidence_class": "affected_release", "review": true, "related_cve": "CVE-2021-41773", "advisory_id": "CVE-2021-41773", "exploitation_verified": false}},
+		sdk.Finding{ID: "CVE-2022-22720", Title: "Affected release for CVE-2022-22720: needs review", Severity: "high", Metadata: map[string]any{"evidence_class": "affected_release", "advisory_id": "CVE-2022-22720", "exploitation_verified": false}},
+		sdk.Finding{ID: "apache-http-server-eol", Title: "Apache HTTP Server release has reached upstream end of security support", Severity: "info", Metadata: map[string]any{"evidence_class": "lifecycle", "support_tier": "upstream_eol"}},
 	)
 	records := MapResult(module, result)
 	if len(records) != 3 {
 		t.Fatalf("records = %d, want 3", len(records))
 	}
-	if records[0].VID != "CVE-2021-41773" || records[0].CVEID != "CVE-2021-41773" || records[0].Metadata["related_cve"] != "CVE-2021-41773" || records[0].Confidence != 0.5 {
-		t.Fatalf("first = %+v", records[0])
+	for i, want := range []struct {
+		vid        string
+		relatedCVE string
+	}{
+		{"SIRIUS-REVIEW-CVE-2021-41773", "CVE-2021-41773"},
+		{"SIRIUS-REVIEW-CVE-2022-22720", "CVE-2022-22720"},
+	} {
+		r := records[i]
+		if r.VID != want.vid || r.CVEID != "" || r.RiskScore != 0 || r.CVSSScore != 0 || r.Severity != "informational" || r.Confidence != 0.3 {
+			t.Fatalf("review record %d = %+v", i, r)
+		}
+		if len(r.Tags) != 2 || r.Tags[0] != "scribe" || r.Tags[1] != "patch-review" {
+			t.Fatalf("review record %d tags = %v", i, r.Tags)
+		}
+		if r.Metadata["review"] != true || r.Metadata["related_cve"] != want.relatedCVE || r.Metadata["evidence_class"] != "affected_release" ||
+			r.Metadata["port"] != 443 || r.Metadata["protocol"] != "tcp" || r.Metadata["service"] != "https" {
+			t.Fatalf("review record %d metadata = %#v", i, r.Metadata)
+		}
 	}
-	if records[1].VID != "CVE-2022-22720" || records[1].CVEID != "CVE-2022-22720" || records[1].Metadata["related_cve"] != "CVE-2022-22720" || records[1].Confidence != 0.5 {
-		t.Fatalf("second = %+v", records[1])
+	// Canonical CVE VIDs must be completely absent for affected-release signals.
+	for _, r := range records {
+		if r.VID == "CVE-2021-41773" || r.VID == "CVE-2022-22720" || r.CVEID != "" {
+			t.Fatalf("unexpected canonical CVE emitted: %+v", r)
+		}
 	}
-	if records[2].VID != "SCRIBE-HTTP-SERVER-RELEASE-APACHE-HTTP-SERVER-EOL" || records[2].CVEID != "" || records[2].Metadata["related_cve"] != "" || records[2].Confidence != 0.5 {
-		t.Fatalf("third = %+v", records[2])
+	// Upstream lifecycle record preserves its exact catalog non-CVE VID.
+	eol := records[2]
+	if eol.VID != "SCRIBE-HTTP-SERVER-RELEASE-APACHE-HTTP-SERVER-EOL" || eol.CVEID != "" || eol.RiskScore != 0 ||
+		eol.Metadata["review"] != false || eol.Metadata["related_cve"] != "" || eol.Metadata["evidence_class"] != "lifecycle" {
+		t.Fatalf("eol = %+v", eol)
 	}
 }
