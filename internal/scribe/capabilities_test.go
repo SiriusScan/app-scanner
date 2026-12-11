@@ -265,7 +265,7 @@ func TestRegistryAndGrants(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	wantAll := []string{"http.get", "http.head", "http.patch", "http.post", "http.put", "tcp.exchange", "udp.exchange"}
+	wantAll := []string{"dns.query", "http.get", "http.head", "http.patch", "http.post", "http.put", "ldap.rootdse", "tcp.exchange", "udp.exchange"}
 	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}
@@ -358,6 +358,7 @@ func TestHTTPDefaultUserAgentAndSchemeFallback(t *testing.T) {
 func ExampleFunctions() {
 	client, _ := NewHTTPClient(HTTPOptions{})
 	defer client.Close()
-	fmt.Println(len(Functions(client)))
-	// Output: 7
+	_, available := Functions(client)["http.get"]
+	fmt.Println(available)
+	// Output: true
 }

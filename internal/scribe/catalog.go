@@ -70,8 +70,9 @@ type ManifestEntry struct {
 	ScanInput        string   `json:"scan_input,omitempty"`
 	// EndpointObservation names one boolean field from assessment.observations
 	// to publish alongside a completed endpoint assessment's outcome.
-	EndpointObservation string         `json:"endpoint_observation,omitempty"`
-	TargetHints         map[string]any `json:"target_hints,omitempty"`
+	EndpointObservation string                   `json:"endpoint_observation,omitempty"`
+	TargetHints         map[string]any           `json:"target_hints,omitempty"`
+	PolicyArgs          map[string]PolicyArgRule `json:"policy_args,omitempty"`
 	// Review is the optional manifest-driven patch-review rule. It is parsed
 	// separately: an invalid rule is ignored with a warning and never rejects
 	// the module.
@@ -572,10 +573,12 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	if entry.SHA256 == "" || len(entry.SHA256) != sha256.Size*2 {
 		slog.Warn("Scribe module missing or malformed sha256; loading with computed digest", "id", key, "computed_sha256", actualSHA)
 		entry.SHA256 = actualSHA
+		entry.PolicyArgs = nil
 	} else if entry.SHA256 != actualSHA {
 		slog.Warn("Scribe module sha256 mismatch; loading anyway with computed digest",
 			"id", key, "manifest_sha256", entry.SHA256, "actual_sha256", actualSHA)
 		entry.SHA256 = actualSHA
+		entry.PolicyArgs = nil
 	}
 	compact := new(bytes.Buffer)
 	if err := json.Compact(compact, raw); err != nil {

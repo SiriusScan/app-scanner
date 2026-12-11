@@ -2,6 +2,8 @@ package scan
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -135,6 +137,40 @@ func (rt *scribeRuntime) resolveScribeSelection(explicit []string, includeDefaul
 
 // logModuleSelection writes the one structured line per scan that lists
 // what admission selected and dropped.
+type scribePolicyArgsResolver interface {
+	admitScribePolicyArgs(selected []string, profile scribe.ProfilePolicyArgs) (scribe.ProfilePolicyArgs, error)
+}
+
+func (rt *scribeRuntime) admitScribePolicyArgs(selected []string, profile scribe.ProfilePolicyArgs) (scribe.ProfilePolicyArgs, error) {
+	if len(profile) > 32 {
+		return nil, fmt.Errorf("Scribe policy arguments support at most 32 modules")
+	}
+	admitted := make(scribe.ProfilePolicyArgs, len(profile))
+	for id, args := range profile {
+		module, found := rt.catalog.Lookup(id)
+		if !found || !slices.Contains(selected, id) {
+			return nil, fmt.Errorf("Scribe policy arguments require a selected catalog module")
+		}
+		validated, err := module.ValidatePolicyArgs(args)
+		if err != nil {
+			return nil, err
+		}
+		if len(validated) == 0 {
+			return nil, fmt.Errorf("Scribe policy arguments for module %q must contain settings", id)
+		}
+		// Keep the digest and eventual SDK values independent of the template.
+		canonical := make(map[string]json.RawMessage, len(validated))
+		for key, value := range validated {
+			canonical[key], err = json.Marshal(value)
+			if err != nil {
+				return nil, fmt.Errorf("encode Scribe policy argument %q for module %q: %w", key, id, err)
+			}
+		}
+		admitted[id] = canonical
+	}
+	return admitted, nil
+}
+
 func logModuleSelection(scanID string, plan admittedScanPlan) {
 	level := slog.LevelInfo
 	if len(plan.droppedNSE) > 0 || len(plan.droppedScribe) > 0 {
@@ -180,7 +216,7 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	if len(ids) == 0 || ctx.Err() != nil {
 		return
 	}
-	selection := scribe.Selection{IDs: ids}
+	selection := scribe.Selection{IDs: ids, PolicyArgs: sm.scribePolicyArgs}
 	var hostInputs map[string]any
 	scheduled := scanObservationAddr(ip)
 	if scheduled.IsValid() && scanObservationAddr(nmapHost.IP) == scheduled {
