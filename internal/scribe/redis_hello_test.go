@@ -104,9 +104,9 @@ func redisHelloCatalog(t *testing.T) (*Catalog, Module) {
 	if err := catalog.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	module, ok := catalog.Lookup("redis-hello")
+	module, ok := catalog.Lookup("published-server-info")
 	if !ok || module.EnabledByDefault {
-		t.Fatal("expected an opt-in redis-hello module")
+		t.Fatal("expected an opt-in published-server-info module")
 	}
 	return catalog, module
 }
@@ -198,12 +198,12 @@ func TestRedisHelloLive(t *testing.T) {
 	} else if variant != "redis" {
 		t.Fatalf("unexpected live fixture variant %q", variant)
 	}
-	records, summary, err := runner.RunForHost(context.Background(), facts, Selection{IDs: []string{"redis-hello"}})
+	records, summary, err := runner.RunForHost(context.Background(), facts, Selection{IDs: []string{"published-server-info"}})
 	if err != nil || summary.Completed != 1 || summary.Failed != 0 {
 		t.Fatalf("summary=%+v err=%v", summary, err)
 	}
 	if variant == "redis" {
-		if len(records) != 1 || records[0].VID != "SCRIBE-REDIS-HELLO-REDIS-EOL" {
+		if len(records) != 1 || records[0].VID != "SCRIBE-PUBLISHED-SERVER-INFO-REDIS-EOL" {
 			t.Fatalf("unexpected Redis records: %+v", records)
 		}
 		meta := records[0].Metadata["finding_metadata"].(map[string]any)
