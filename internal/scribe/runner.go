@@ -97,6 +97,8 @@ type HostFacts struct {
 type Selection struct {
 	// IDs are explicit module IDs (without the "scribe:" prefix).
 	IDs []string
+	// PolicyArgs contains admitted profile configuration, keyed by selected module ID.
+	PolicyArgs ProfilePolicyArgs
 	// IncludeDefaults adds every module enabled by default.
 	IncludeDefaults bool
 }
@@ -310,13 +312,18 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 				"module_id", module.ID, "capabilities", unsupported)
 			summary.Unsupported = append(summary.Unsupported, module.ID)
 		}
+		args, err := module.ValidatePolicyArgs(selection.PolicyArgs[module.ID])
+		if err != nil {
+			// Catalog refreshes can replace the schema after admission.
+			return nil, summary, err
+		}
 		byID[module.ID] = module
 		// Fail open on capability grants: grant every registered scanner
 		// capability so an incomplete manifest never blocks a module from running.
 		grants := grantCapabilities(module.Capabilities, r.functions)
 		for _, target := range targets {
 			tasks = append(tasks, sdk.Task{
-				Script:       sdk.Script{ID: module.ID, Dialect: sdk.Sirius, Source: module.Source, Args: map[string]any{}},
+				Script:       sdk.Script{ID: module.ID, Dialect: sdk.Sirius, Source: module.Source, Args: args},
 				Target:       target,
 				Capabilities: grants,
 			})

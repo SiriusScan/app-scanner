@@ -1,0 +1,95 @@
+package scribe
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
+)
+
+// ProfilePolicyArgs is saved profile configuration, keyed by bare Scribe module ID.
+type ProfilePolicyArgs map[string]map[string]json.RawMessage
+
+// PolicyArgRule is an opt-in declaration from the module catalog. Keep settings
+// narrowly typed so saved profiles cannot supply observations or target facts.
+type PolicyArgRule struct {
+	Type   string   `json:"type"`
+	Values []string `json:"values,omitempty"`
+	Min    *int64   `json:"min,omitempty"`
+	Max    *int64   `json:"max,omitempty"`
+}
+
+var (
+	policyArgName    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	policyIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+	policyHost       = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+)
+
+// ValidatePolicyArgs returns only values declared in this module's catalog schema.
+func (m Module) ValidatePolicyArgs(raw map[string]json.RawMessage) (map[string]any, error) {
+	if len(raw) > 16 {
+		return nil, fmt.Errorf("Scribe module %q accepts at most 16 policy arguments", m.ID)
+	}
+	args := make(map[string]any, len(raw))
+	for key, input := range raw {
+		rule, allowed := m.PolicyArgs[key]
+		if !allowed || !policyArgName.MatchString(key) {
+			return nil, fmt.Errorf("Scribe module %q received an undeclared policy argument", m.ID)
+		}
+		value, ok := rule.decode(input)
+		if !ok {
+			return nil, fmt.Errorf("Scribe module %q has an invalid value for policy argument %q", m.ID, key)
+		}
+		args[key] = value
+	}
+	return args, nil
+}
+
+func (r PolicyArgRule) decode(raw json.RawMessage) (any, bool) {
+	if len(raw) == 0 || len(raw) > 8192 {
+		return nil, false
+	}
+	switch r.Type {
+	case "boolean":
+		var value *bool
+		if json.Unmarshal(raw, &value) == nil && value != nil {
+			return *value, true
+		}
+	case "integer":
+		var value *int64
+		if r.Min != nil && r.Max != nil && json.Unmarshal(raw, &value) == nil && value != nil &&
+			*value >= *r.Min && *value <= *r.Max && *value >= -2147483648 && *value <= 2147483647 {
+			return *value, true
+		}
+	case "identifier", "enum", "host", "path":
+		var value string
+		if json.Unmarshal(raw, &value) == nil && value != "" && len(value) <= 1024 &&
+			strings.IndexFunc(value, unicode.IsControl) < 0 && r.validString(value) {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
+func (r PolicyArgRule) validString(value string) bool {
+	switch r.Type {
+	case "identifier":
+		return policyIdentifier.MatchString(value)
+	case "enum":
+		return policyIdentifier.MatchString(value) && slices.Contains(r.Values, value)
+	case "host":
+		return net.ParseIP(value) != nil || (len(value) <= 253 && policyHost.MatchString(value))
+	case "path":
+		if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") ||
+			strings.ContainsAny(value, "?#\\") || strings.IndexFunc(value, unicode.IsSpace) >= 0 {
+			return false
+		}
+		_, err := url.ParseRequestURI(value)
+		return err == nil
+	}
+	return false
+}
