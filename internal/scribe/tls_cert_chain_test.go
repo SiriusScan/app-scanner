@@ -6,9 +6,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"math/big"
 	"net"
 	"strconv"
@@ -268,5 +270,120 @@ func TestTLSCertificateChainAdapterRejectsInvalidOptions(t *testing.T) {
 	}
 	if conns.Load() != 0 {
 		t.Fatalf("connections = %d, want 0", conns.Load())
+	}
+}
+
+func TestRunnerHostOwnedKnownSharedKeyLeafOnlyAndControls(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Intermediate Shared Key CA"},
+		NotBefore:             now.Add(-24 * time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "leaf-only.example.test"},
+		DNSNames:     []string{"leaf-only.example.test"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafCert, _ := x509.ParseCertificate(leafDER)
+
+	caSPKISum := sha256.Sum256(caCert.RawSubjectPublicKeyInfo)
+	leafSPKISum := sha256.Sum256(leafCert.RawSubjectPublicKeyInfo)
+	caSPKI := hex.EncodeToString(caSPKISum[:])
+	leafSPKI := hex.EncodeToString(leafSPKISum[:])
+
+	ip, port, _ := startCertTestTLSServer(t, &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER, caDER}, PrivateKey: leafKey}},
+	})
+
+	const mod = `return {
+  api_version = 1,
+  action = function(target, args)
+    local obs = sirius.call("tls.certificate_chain", { trust_store_mode = "none" })
+    local k = obs.known_shared_key
+    if k and k.evaluated and k.matched then
+      return {
+        verdict = "vulnerable",
+        findings = {{
+          id = "known-shared-key",
+          title = "Vendor default TLS certificate has a publicly documented shared key",
+          severity = "high",
+          metadata = {
+            record_id = k.record_id,
+            provenance_source = k.provenance_source,
+            list_revision = k.list_revision,
+            matched_digest = k.matched_digest,
+            match_target = k.match_target,
+          },
+        }},
+      }
+    end
+    return { verdict = "unknown", data = { ksk_status = k and k.status or "missing" } }
+  end,
+}`
+	repo := newFixtureRepo(t)
+	repo.add("certificate-chain", mod, map[string]any{"capabilities": []string{CapTLSCertificateChain}})
+	facts := HostFacts{
+		IP:       ip,
+		Hostname: "leaf-only.example.test",
+		Ports:    []PortFact{{Port: int(port), Protocol: "tcp", State: "open", Service: "https", TLS: true}},
+	}
+
+	// 1. Only non-leaf CA cert matches host record -> MUST produce 0 findings.
+	caOnlyRunner := newTestRunner(t, repo.catalog(nil), Options{
+		TLSCertOptions: tlscap.Options{
+			Timeout: 2 * time.Second,
+			KnownSharedKeys: []tlscap.SharedKeyRecord{{
+				RecordID:     "ca-only",
+				Source:       "vendor-advisory-ca",
+				ListRevision: "curated-2026-01",
+				SPKISHA256:   caSPKI,
+			}},
+		},
+	})
+	records, summary, err := caOnlyRunner.RunForHost(context.Background(), facts, Selection{IDs: []string{"certificate-chain"}})
+	if err != nil || summary.Completed != 1 || len(records) != 0 {
+		t.Fatalf("non-leaf CA record should yield 0 findings; err=%v summary=%+v records=%v", err, summary, records)
+	}
+
+	// 2. Exact leaf SPKI matches host record -> 1 finding with bound host provenance.
+	leafRunner := newTestRunner(t, repo.catalog(nil), Options{
+		TLSCertOptions: tlscap.Options{
+			Timeout: 2 * time.Second,
+			KnownSharedKeys: []tlscap.SharedKeyRecord{{
+				RecordID:     "vendor-leaf-spki-1",
+				Source:       "vendor-advisory-leaf",
+				ListRevision: "curated-2026-01",
+				SPKISHA256:   leafSPKI,
+			}},
+		},
+	})
+	records, summary, err = leafRunner.RunForHost(context.Background(), facts, Selection{IDs: []string{"certificate-chain"}})
+	if err != nil || summary.Completed != 1 || len(records) != 1 || records[0].VID != "SCRIBE-CERTIFICATE-CHAIN-KNOWN-SHARED-KEY" {
+		t.Fatalf("leaf record match failed; err=%v summary=%+v records=%+v", err, summary, records)
+	}
+	fm, _ := records[0].Metadata["finding_metadata"].(map[string]any)
+	if fm["record_id"] != "vendor-leaf-spki-1" || fm["provenance_source"] != "vendor-advisory-leaf" || fm["match_target"] != "leaf_spki_sha256" {
+		t.Fatalf("unexpected finding_metadata = %#v", fm)
 	}
 }

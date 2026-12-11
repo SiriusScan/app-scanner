@@ -7,7 +7,7 @@ toolchain go1.24.1
 require (
 	github.com/SiriusScan/go-api v0.0.36
 	github.com/SiriusScan/pingpp v0.0.0-20261125012228-a6e4289ccaf4
-	github.com/SiriusScan/scribe v1.140.1-0.20261211155410-c288b6908c6b
+	github.com/SiriusScan/scribe v1.140.1-0.20261211160833-6dc08deea8a4
 	github.com/lair-framework/go-nmap v0.0.0-20191202052157-3507e0b03523
 	github.com/projectdiscovery/goflags v0.1.68
 	github.com/projectdiscovery/naabu/v2 v2.3.4
