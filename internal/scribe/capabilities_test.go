@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
@@ -395,11 +396,17 @@ func TestHTTPGetSelectedOrigin(t *testing.T) {
 				target := sdk.Target{Host: host, IP: ip, Port: port, Protocol: "tcp", TLS: secure}
 				client := newTestClient(t)
 				for i := 0; i < 2; i++ {
+					before := time.Now()
 					resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", "selected-origin"}))
 					origin, ok := resp["origin"].(map[string]any)
 					if resp["status"] != int64(http.StatusFound) || !ok || origin["scheme"] != scheme ||
 						origin["host_class"] != hostClass || origin["headers_complete"] != true {
 						t.Fatalf("response status=%v origin=%#v", resp["status"], resp["origin"])
+					}
+					stamp, _ := origin["observed_at"].(string)
+					observed, err := time.Parse(time.RFC3339Nano, stamp)
+					if err != nil || observed.Location() != time.UTC || observed.Before(before) || observed.After(time.Now()) {
+						t.Fatalf("expected local UTC observation time, got %q (%v)", stamp, err)
 					}
 				}
 				if requests.Load() != 2 || connections.Load() != 2 {
