@@ -26,6 +26,7 @@ type PolicyArgRule struct {
 var (
 	policyArgName    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	policyIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+	policyCookieName = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 	policyHost       = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
 )
 
@@ -65,7 +66,7 @@ func (r PolicyArgRule) decode(raw json.RawMessage) (any, bool) {
 			*value >= *r.Min && *value <= *r.Max && *value >= -2147483648 && *value <= 2147483647 {
 			return *value, true
 		}
-	case "identifier", "enum", "host", "path":
+	case "identifier", "cookie-name", "enum", "host", "path":
 		var value string
 		if json.Unmarshal(raw, &value) == nil && value != "" && len(value) <= 1024 &&
 			strings.IndexFunc(value, unicode.IsControl) < 0 && r.validString(value) {
@@ -79,6 +80,8 @@ func (r PolicyArgRule) validString(value string) bool {
 	switch r.Type {
 	case "identifier":
 		return policyIdentifier.MatchString(value)
+	case "cookie-name":
+		return policyCookieName.MatchString(value)
 	case "enum":
 		return policyIdentifier.MatchString(value) && slices.Contains(r.Values, value)
 	case "host":
