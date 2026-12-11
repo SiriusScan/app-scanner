@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -295,6 +296,7 @@ func Targets(facts HostFacts) []sdk.Target {
 func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Selection) ([]sirius.Vulnerability, Summary, error) {
 	var summary Summary
 	modules, missing := r.Resolve(selection)
+	modules = slices.DeleteFunc(modules, func(m Module) bool { return m.TargetScope == "scan" })
 	summary.Modules, summary.Missing = len(modules), missing
 	for _, id := range missing {
 		slog.Warn("Selected Scribe module is not in the catalog", "module_id", id)
@@ -397,4 +399,39 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 	}
 	summary.Records = len(records)
 	return records, summary, nil
+}
+
+// RunForScan reduces measurements from one completed network scan. Modules
+// are pinned at scheduling, and the synthetic target has no network grants.
+func (r *Runner) RunForScan(ctx context.Context, modules []Module, inputs map[string]any) (map[string]any, error) {
+	tasks := make([]sdk.Task, 0, len(modules))
+	for _, m := range modules {
+		if m.TargetScope != "scan" || len(m.Capabilities) != 0 {
+			return nil, fmt.Errorf("invalid scan observation %q", m.ID)
+		}
+		args := make(map[string]any)
+		if v, ok := inputs[m.ScanInput]; ok {
+			args[m.ScanInput] = v
+		}
+		tasks = append(tasks, sdk.Task{
+			Script: sdk.Script{ID: m.ID, Dialect: sdk.Sirius, Source: m.Source, Args: args},
+			Target: sdk.Target{Host: "scan"}, Capabilities: []string{},
+		})
+	}
+	select {
+	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	results := make(map[string]any, len(tasks))
+	err := r.engine.Run(ctx, tasks, func(result sdk.Result) error {
+		if result.Status == sdk.Completed && result.Output.Data != nil {
+			results[result.ScriptID] = result.Output.Data
+		} else {
+			results[result.ScriptID] = map[string]any{"status": string(result.Status)}
+		}
+		return nil
+	})
+	return results, err
 }

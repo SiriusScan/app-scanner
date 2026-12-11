@@ -42,15 +42,32 @@ func captureHostInputs(ctx context.Context, xml string, host gonmap.Host) {
 		return
 	}
 	inputs := make(map[string]any)
-	if slices.Contains(capture.requested, "port_states") {
+	wantStates := slices.Contains(capture.requested, "port_states")
+	wantIndex := slices.Contains(capture.requested, "port_index")
+	if wantStates || wantIndex {
 		// go-nmap omits the named ports in compressed extrareasons.
 		if states := parsePortStates(xml); states != nil {
-			inputs["port_states"] = states
+			if wantStates {
+				inputs["port_states"] = states
+			}
+			if wantIndex {
+				inputs["port_index"] = indexMembership(states)
+			}
 		}
 	}
 	if slices.Contains(capture.requested, "clock_samples") {
 		if samples := measuredClockSamples(host); samples != nil {
 			inputs["clock_samples"] = samples
+		}
+	}
+	if slices.Contains(capture.requested, "smb_uptime") {
+		if times := measuredSMBUptime(host); times != nil {
+			inputs["smb_uptime"] = times
+		}
+	}
+	if slices.Contains(capture.requested, "mac_groups") {
+		if mac := measuredMAC(host); mac != "" {
+			inputs["mac_groups"] = mac
 		}
 	}
 	capture.mu.Lock()

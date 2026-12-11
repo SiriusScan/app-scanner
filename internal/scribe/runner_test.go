@@ -251,3 +251,37 @@ func TestHostObservationsHaveNoCapabilityGrants(t *testing.T) {
 		t.Fatalf("expected capability denial before HTTP argument processing, got %+v, %v", summary, err)
 	}
 }
+
+func TestScanScopeSeparatesInputsAndDeniesCapabilities(t *testing.T) {
+	repo := newFixtureRepo(t)
+	const scanSource = `return {api_version=1, action=function(t,a)
+		assert(t.host=="scan" and t.port==0 and a.port_index and not a.mac_groups)
+		return {verdict="unknown", data={count=a.port_index.count}}
+	end}`
+	const blocked = `return {api_version=1, action=function() sirius.call("http.head") end}`
+	entry := func(input string) map[string]any {
+		return map[string]any{"target_scope": "scan", "capabilities": []string{}, "scan_input": input}
+	}
+	repo.add("scan-index", scanSource, entry("port_index"))
+	repo.add("scan-denied", blocked, entry("mac_groups"))
+	repo.add("bad-scan-input", scanSource, entry("unknown"))
+	repo.add("bad-scan-cap", blocked, map[string]any{"target_scope": "scan", "scan_input": "port_index", "capabilities": []string{"http.head"}})
+	c := repo.catalog(nil)
+	for _, id := range []string{"bad-scan-input", "bad-scan-cap"} {
+		if _, ok := c.Lookup(id); ok {
+			t.Fatalf("accepted %s", id)
+		}
+	}
+	r := newTestRunner(t, c, Options{})
+	selection := Selection{IDs: []string{"scan-index", "scan-denied"}}
+	if _, summary, err := r.RunForHost(context.Background(), HostFacts{IP: "192.0.2.1", Ports: []PortFact{{Port: 80}}}, selection); err != nil || summary.Tasks != 0 {
+		t.Fatalf("scan module dispatched per host: %+v, %v", summary, err)
+	}
+	modules, _ := r.Resolve(selection)
+	got, err := r.RunForScan(context.Background(), modules, map[string]any{"port_index": map[string]any{"count": 3}, "mac_groups": map[string]any{}})
+	counter, _ := got["scan-index"].(map[string]any)
+	denied, _ := got["scan-denied"].(map[string]any)
+	if err == nil || counter["count"] != int64(3) || denied["status"] != "error" {
+		t.Fatalf("scan results %+v, error %v", got, err)
+	}
+}

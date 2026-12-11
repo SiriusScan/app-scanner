@@ -89,6 +89,19 @@ Selecting the host module adds no NSE scripts.
 The Scribe tool-execution metadata exposes the module's returned data under
 `host_observations[<module id>]`.
 
+The `smb_uptime` host input requires a paired current and boot time from an
+existing `smb2-time` result. The module returns elapsed seconds. Missing and
+unavailable boot times yield an inconclusive observation.
+
+### Scan-wide observations
+
+Manifest entries with `"target_scope": "scan"` declare an empty capability
+list and select one `scan_input`. The runner executes these modules at network
+completion with an offline target named `scan`. The `port_index` input groups
+measured TCP and UDP open or open|filtered membership by scan-local host
+ordinal. The `mac_groups` input compares individual link-layer addresses
+measured within the same run, supplying opaque group ordinals to Lua.
+
 ## Capabilities
 
 Every task gets an explicit allow-list: the module's manifest `capabilities`

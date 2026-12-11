@@ -67,6 +67,7 @@ type ManifestEntry struct {
 	References       []string       `json:"references,omitempty"`
 	TargetScope      string         `json:"target_scope,omitempty"`
 	HostInput        string         `json:"host_input,omitempty"`
+	ScanInput        string         `json:"scan_input,omitempty"`
 	TargetHints      map[string]any `json:"target_hints,omitempty"`
 	// Review is the optional manifest-driven patch-review rule. It is parsed
 	// separately: an invalid rule is ignored with a warning and never rejects
@@ -505,23 +506,30 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 			entry.Review = rule
 		}
 	}
-	if entry.TargetScope != "" && entry.TargetScope != "endpoint" && entry.TargetScope != "host" {
+	if entry.TargetScope != "" && entry.TargetScope != "endpoint" && entry.TargetScope != "host" && entry.TargetScope != "scan" {
 		return nil, "unsupported target_scope"
 	}
-	if entry.TargetScope == "host" && len(entry.Capabilities) != 0 {
-		return nil, "host observations require an empty capability list"
+	if (entry.TargetScope == "host" || entry.TargetScope == "scan") && len(entry.Capabilities) != 0 {
+		return nil, "offline observations require an empty capability list"
 	}
 	if entry.TargetScope == "host" {
 		switch entry.HostInput {
 		case "":
 			// The first host manifest format supplied port membership implicitly.
 			entry.HostInput = "port_states"
-		case "port_states", "clock_samples":
+		case "port_states", "clock_samples", "smb_uptime":
 		default:
 			return nil, "unsupported host_input"
 		}
 	} else if entry.HostInput != "" {
 		return nil, "host_input requires host scope"
+	}
+	if entry.TargetScope == "scan" {
+		if entry.ScanInput != "port_index" && entry.ScanInput != "mac_groups" {
+			return nil, "unsupported scan_input"
+		}
+	} else if entry.ScanInput != "" {
+		return nil, "scan_input requires scan scope"
 	}
 	if entry.Dialect == "" {
 		entry.Dialect = dialectSirius
