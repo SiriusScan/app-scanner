@@ -220,3 +220,63 @@ func TestMultiCVEProductFamilyFindingAttribution(t *testing.T) {
 		t.Fatalf("eol = %+v", eol)
 	}
 }
+
+func TestMixedVerdictVulnerableWithPerFindingReviewAndObservedFindings(t *testing.T) {
+	module := Module{ManifestEntry: ManifestEntry{
+		ID:          "ssh-algorithms",
+		Title:       "SSH Transport Algorithms Observer",
+		Description: "Evaluates negotiated SSH algorithms and protocol prerequisites.",
+		CVE:         []string{"CVE-2023-48795"},
+		References:  []string{"https://terrapin-attack.com/"},
+	}}
+	// A single run with verdict=vulnerable emitting both an affirmative
+	// observed weakness AND a per-finding CVE prerequisite review signal.
+	result := completed(sdk.Vulnerable, map[string]any{"strict_kex": false},
+		sdk.Finding{
+			ID:       "cbc",
+			Title:    "SSH CBC cipher offered",
+			Severity: "medium",
+			Evidence: "aes128-cbc offered in server-to-client encryption list.",
+			Metadata: map[string]any{"evidence_class": "observed", "direction": "server_to_client"},
+		},
+		sdk.Finding{
+			ID:       "review-cve-2023-48795",
+			Title:    "SSH transport meets Terrapin prefix-truncation prerequisite: needs review",
+			Severity: "info",
+			Evidence: "CBC + EtM offered without strict kex; exploitability depends on peer negotiation.",
+			Metadata: map[string]any{
+				"evidence_class":  "prerequisite",
+				"review":          true,
+				"related_cve":     "CVE-2023-48795",
+				"prerequisite_met": true,
+				"impact_verified":  false,
+			},
+		},
+	)
+	records := MapResult(module, result)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want 2", len(records))
+	}
+
+	// 1) Affirmative observed finding keeps normal vulnerable confidence and risk.
+	obs := records[0]
+	if obs.VID != "SCRIBE-SSH-ALGORITHMS-CBC" || obs.CVEID != "" || obs.RiskScore != 5.0 || obs.Confidence != 0.9 ||
+		obs.Metadata["review"] != false || obs.Metadata["evidence_class"] != "observed" || obs.Metadata["related_cve"] != "" {
+		t.Fatalf("observed record = %+v", obs)
+	}
+
+	// 2) Per-finding review signal maps to zero-risk SIRIUS-REVIEW even when run verdict=vulnerable.
+	rev := records[1]
+	if rev.VID != "SIRIUS-REVIEW-CVE-2023-48795" || rev.CVEID != "" || rev.RiskScore != 0 || rev.CVSSScore != 0 ||
+		rev.Severity != "informational" || rev.Confidence != 0.3 {
+		t.Fatalf("prerequisite review record = %+v", rev)
+	}
+	if len(rev.Tags) != 2 || rev.Tags[0] != "scribe" || rev.Tags[1] != "patch-review" {
+		t.Fatalf("prerequisite review tags = %v", rev.Tags)
+	}
+	if rev.Metadata["review"] != true || rev.Metadata["related_cve"] != "CVE-2023-48795" ||
+		rev.Metadata["evidence_class"] != "prerequisite" || rev.Metadata["verdict"] != "vulnerable" ||
+		rev.Metadata["port"] != 443 || rev.Metadata["protocol"] != "tcp" {
+		t.Fatalf("prerequisite review metadata = %#v", rev.Metadata)
+	}
+}

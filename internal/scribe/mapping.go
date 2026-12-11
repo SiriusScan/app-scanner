@@ -64,10 +64,13 @@ const maxDescriptionLen = 2000
 
 // MapResult converts one engine result into vulnerability records:
 //
-//	a) each finding of a completed result becomes one record; findings on an
-//	   unknown verdict marked as review or affected_release evidence map to
-//	   distinct informational SIRIUS-REVIEW records (risk 0, empty CVEID,
-//	   review=true, tag patch-review) rather than canonical CVE rows;
+//	a) each finding of a completed result becomes one record; any finding marked
+//	   per-finding for review (metadata.review == true or
+//	   metadata.evidence_class == "affected_release"), regardless of whether
+//	   the run verdict is unknown or vulnerable, maps to a distinct
+//	   informational SIRIUS-REVIEW record (risk 0, empty CVEID, review=true,
+//	   tag patch-review, explicit metadata.evidence_class) rather than a
+//	   canonical CVE row;
 //	b) verdict vulnerable without findings becomes one record from the manifest;
 //	c) verdict unknown without findings, when the module flags a patch-review
 //	   candidate (data.patch_review_candidate == true, or the manifest review
@@ -169,8 +172,13 @@ func findingEvidenceClass(meta map[string]any) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
-func isReviewFinding(verdict sdk.Verdict, finding sdk.Finding) bool {
-	if verdict != sdk.Unknown || len(finding.Metadata) == 0 {
+// isReviewFinding decides per finding whether a completed Scribe finding maps
+// to a zero-risk SIRIUS-REVIEW record rather than a canonical vulnerability.
+// This is evaluated per finding (independent of result.Verdict) so a single
+// module run with verdict=vulnerable can emit both affirmative observed
+// findings and CVE prerequisite / affected-release review signals together.
+func isReviewFinding(finding sdk.Finding) bool {
+	if len(finding.Metadata) == 0 {
 		return false
 	}
 	if findingEvidenceClass(finding.Metadata) == "affected_release" {
@@ -238,7 +246,7 @@ func mapReviewFinding(module Module, result sdk.Result, finding sdk.Finding, run
 }
 
 func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidence float64, runData any) sirius.Vulnerability {
-	if isReviewFinding(result.Verdict, finding) {
+	if isReviewFinding(finding) {
 		return mapReviewFinding(module, result, finding, runData)
 	}
 	findingID := strings.TrimSpace(finding.ID)
