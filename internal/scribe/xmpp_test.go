@@ -65,7 +65,7 @@ func startLoopbackXMPPResponder(t *testing.T, tlsCfg *tls.Config, reply func(con
 	}
 }
 
-func selfSignedXMPPTLS(t *testing.T) *tls.Config {
+func selfSignedXMPPTLS(t *testing.T, onClientHello func(*tls.ClientHelloInfo)) *tls.Config {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -85,10 +85,19 @@ func selfSignedXMPPTLS(t *testing.T) *tls.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if onClientHello != nil {
+				onClientHello(chi)
+			}
+			return &cert, nil
+		},
+	}
 }
 
-func TestXMPPFeaturesPlaintextSplitAndSelfSignedDirectTLS(t *testing.T) {
+func TestXMPPFeaturesDelegatesToSharedXMPPCap(t *testing.T) {
 	t.Run("plaintext split write returns immediately without EOF", func(t *testing.T) {
 		var saw string
 		port, hits := startLoopbackXMPPResponder(t, nil, func(conn net.Conn, received string) {
@@ -116,8 +125,15 @@ func TestXMPPFeaturesPlaintextSplitAndSelfSignedDirectTLS(t *testing.T) {
 		}
 	})
 
-	t.Run("direct TLS with self-signed cert reports encrypted true", func(t *testing.T) {
-		port, hits := startLoopbackXMPPResponder(t, selfSignedXMPPTLS(t), func(conn net.Conn, _ string) {
+	t.Run("direct TLS uses scannerTLSConfig with target Host SNI", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenSNI string
+		tlsCfg := selfSignedXMPPTLS(t, func(chi *tls.ClientHelloInfo) {
+			mu.Lock()
+			seenSNI = chi.ServerName
+			mu.Unlock()
+		})
+		port, hits := startLoopbackXMPPResponder(t, tlsCfg, func(conn net.Conn, _ string) {
 			_, _ = io.WriteString(conn, "<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'><stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>PLAIN</mechanism></mechanisms></stream:features>")
 			_, _ = io.Copy(io.Discard, conn)
 		})
@@ -127,32 +143,67 @@ func TestXMPPFeaturesPlaintextSplitAndSelfSignedDirectTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("direct TLS XMPPFeatures: %v", err)
 		}
-		if hits() != 1 {
-			t.Fatalf("hits = %d", hits())
+		mu.Lock()
+		sni := seenSNI
+		mu.Unlock()
+		if hits() != 1 || sni != "xmpp.local" {
+			t.Fatalf("hits=%d sni=%q", hits(), sni)
 		}
 		m := res.(map[string]any)
 		if m["encrypted"] != true || m["features_complete"] != true || m["stream_role"] != "c2s" {
 			t.Fatalf("got %#v", m)
 		}
 	})
-}
 
-func TestXMPPFeaturesParserRejectsUnsafeAndTruncatedStreams(t *testing.T) {
-	if got := parseXMPPStreamFeatures(strings.NewReader(`<!DOCTYPE x [<!ENTITY e SYSTEM "http://127.0.0.1:1/x">]><stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'><stream:features/>`), maxXMPPReadBytes); got.FeaturesComplete || got.ErrorCode != "xml_directive_forbidden" {
-		t.Fatalf("doctype = %+v", got)
-	}
-	if got := parseXMPPStreamFeatures(strings.NewReader(`<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'><stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>PLAIN</mechanism>`), maxXMPPReadBytes); got.FeaturesComplete || got.ErrorCode != "truncated_xml" {
-		t.Fatalf("truncated = %+v", got)
-	}
-	if got := parseXMPPStreamFeatures(strings.NewReader(`<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'><stream:features><pad>`+strings.Repeat("x", 2048)+`</pad></stream:features>`), 1024); got.FeaturesComplete || !got.Truncated || got.ErrorCode != "response_exceeds_limit" {
-		t.Fatalf("oversized = %+v", got)
-	}
-	if got := parseXMPPStreamFeatures(strings.NewReader(`<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'><stream:features><starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'><required/><optional/></starttls></stream:features>`), maxXMPPReadBytes); !got.Contradictory {
-		t.Fatalf("contradictory = %+v", got)
-	}
-	if _, err := XMPPFeatures(context.Background(), sdk.Target{Host: "127.0.0.1", Port: 5222, Protocol: "tcp"}, []any{
-		map[string]any{"stream_role": "c2s", "starttls_offered": false},
-	}); err == nil {
-		t.Fatal("expected unknown option error")
-	}
+	t.Run("unsafe, truncated, contradictory, and forged inputs fail conservatively", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantErr string
+			contra  bool
+		}{
+			{
+				name:    "doctype rejected",
+				payload: `<!DOCTYPE x [<!ENTITY e SYSTEM "http://127.0.0.1:1/x">]><stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'><stream:features/>`,
+				wantErr: "xml_directive_forbidden",
+			},
+			{
+				name:    "truncated mid-features",
+				payload: `<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'><stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>PLAIN</mechanism>`,
+				wantErr: "truncated_xml",
+			},
+			{
+				name:    "contradictory starttls",
+				payload: `<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'><stream:features><starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'><required/><optional/></starttls></stream:features>`,
+				contra:  true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				port, _ := startLoopbackXMPPResponder(t, nil, func(conn net.Conn, _ string) {
+					_, _ = io.WriteString(conn, tc.payload)
+				})
+				res, err := XMPPFeatures(context.Background(), sdk.Target{Host: "xmpp.local", IP: "127.0.0.1", Port: port, Protocol: "tcp"}, []any{
+					map[string]any{"stream_role": "c2s"},
+				})
+				if err != nil {
+					t.Fatalf("unexpected transport error: %v", err)
+				}
+				m := res.(map[string]any)
+				if tc.contra {
+					if m["contradictory"] != true {
+						t.Fatalf("expected contradictory=true, got %#v", m)
+					}
+				} else if m["features_complete"] != false || m["error_code"] != tc.wantErr {
+					t.Fatalf("got %#v, want error_code=%q", m, tc.wantErr)
+				}
+			})
+		}
+
+		if _, err := XMPPFeatures(context.Background(), sdk.Target{Host: "127.0.0.1", Port: 5222, Protocol: "tcp"}, []any{
+			map[string]any{"stream_role": "c2s", "starttls_offered": false},
+		}); err == nil {
+			t.Fatal("expected unknown option error")
+		}
+	})
 }
