@@ -38,6 +38,7 @@ const (
 	CapHTTPPatch   = "http.patch"
 	CapLDAPRootDSE = "ldap.rootdse"
 	CapTCPExchange = "tcp.exchange"
+	CapTDSPrelogin = "tds.prelogin"
 	CapUDPExchange = "udp.exchange"
 	CapDNSQuery    = "dns.query"
 )
@@ -514,6 +515,7 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapHTTPPatch:   httpClient.Patch,
 		CapLDAPRootDSE: ldapRootDSE,
 		CapTCPExchange: TCPExchange,
+		CapTDSPrelogin: TDSPrelogin,
 		CapUDPExchange: udpcap.Function,
 		CapDNSQuery:    DNSQuery,
 	}
