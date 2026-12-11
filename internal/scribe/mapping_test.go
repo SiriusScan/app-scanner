@@ -145,3 +145,25 @@ func TestBoundedKeepsWholeUTF8Runes(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiFindingDataBounds(t *testing.T) {
+	large := strings.Repeat("x", maxDataBytes)
+	result := completed(sdk.Vulnerable, map[string]any{"text": large},
+		sdk.Finding{ID: "a", Metadata: map[string]any{"text": large}},
+		sdk.Finding{ID: "b", Metadata: map[string]any{"days": int64(7)}})
+	records := MapResult(fixtureModule(), result)
+	if len(records) != 2 {
+		t.Fatalf("record count = %d", len(records))
+	}
+	first := records[0].Metadata["data"].(map[string]any)
+	second := records[1].Metadata["data"].(map[string]any)
+	if first["omitted"] != true || second["omitted"] != true ||
+		records[0].Metadata["finding_metadata"].(map[string]any)["omitted"] != true ||
+		records[1].Metadata["finding_metadata"].(map[string]any)["days"] != int64(7) {
+		t.Fatalf("unexpected bounds: %#v, %#v", records[0].Metadata, records[1].Metadata)
+	}
+	delete(first, "reason")
+	if second["reason"] != "size limit" {
+		t.Fatal("one omission marker changed another record")
+	}
+}

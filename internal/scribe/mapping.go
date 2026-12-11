@@ -3,6 +3,7 @@ package scribe
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"strings"
@@ -80,8 +81,13 @@ func MapResult(module Module, result sdk.Result) []sirius.Vulnerability {
 			confidence = confidenceVulnerable
 		}
 		records := make([]sirius.Vulnerability, 0, len(result.Output.Findings))
+		omission := dataOmission(result.Output.Data)
 		for _, finding := range result.Output.Findings {
-			records = append(records, mapFinding(module, result, finding, confidence))
+			runData := result.Output.Data
+			if omission != nil {
+				runData = maps.Clone(omission)
+			}
+			records = append(records, mapFinding(module, result, finding, confidence, runData))
 		}
 		return records
 	}
@@ -149,7 +155,7 @@ func numericValue(value any) (float64, bool) {
 	}
 }
 
-func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidence float64) sirius.Vulnerability {
+func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidence float64, runData any) sirius.Vulnerability {
 	findingID := strings.TrimSpace(finding.ID)
 	vid, cve := "", ""
 	if cvePattern.MatchString(findingID) {
@@ -167,7 +173,7 @@ func mapFinding(module Module, result sdk.Result, finding sdk.Finding, confidenc
 	if len(refs) == 0 {
 		refs = module.References
 	}
-	meta := baseMetadata(module, result, bounded(finding.Evidence), refs)
+	meta := baseMetadata(module, result, bounded(finding.Evidence), refs, runData)
 	if len(finding.Metadata) > 0 {
 		meta["finding_metadata"] = boundedData(finding.Metadata)
 	}
@@ -206,7 +212,7 @@ func mapVulnerableVerdict(module Module, result sdk.Result, data map[string]any)
 		Severity:    severityLabel(score),
 		Confidence:  confidenceVulnerable,
 		Tags:        []string{"scribe"},
-		Metadata:    baseMetadata(module, result, bounded(evidence), module.References),
+		Metadata:    baseMetadata(module, result, bounded(evidence), module.References, boundedData(result.Output.Data)),
 	}
 }
 
@@ -222,7 +228,7 @@ func mapReviewCandidate(module Module, result sdk.Result, data map[string]any) s
 		title = module.ID
 	}
 	evidence, _ := data["evidence"].(string)
-	meta := baseMetadata(module, result, bounded(evidence), module.References)
+	meta := baseMetadata(module, result, bounded(evidence), module.References, boundedData(result.Output.Data))
 	meta["review"] = true
 	return sirius.Vulnerability{
 		VID:         "SIRIUS-REVIEW-" + subject,
@@ -269,7 +275,7 @@ func capDescription(text string) string {
 
 // baseMetadata uses the nmap finding keys (evidence, references, port,
 // protocol, service, service_info) plus the Scribe provenance fields.
-func baseMetadata(module Module, result sdk.Result, evidence string, refs []string) map[string]interface{} {
+func baseMetadata(module Module, result sdk.Result, evidence string, refs []string, runData any) map[string]interface{} {
 	target := result.Target
 	meta := map[string]interface{}{
 		"engine":        "scribe",
@@ -298,8 +304,8 @@ func baseMetadata(module Module, result sdk.Result, evidence string, refs []stri
 	if info := serviceInfo(target); info != "" {
 		meta["service_info"] = info
 	}
-	if result.Output.Data != nil {
-		meta["data"] = boundedData(result.Output.Data)
+	if runData != nil {
+		meta["data"] = runData
 	}
 	return meta
 }
@@ -341,6 +347,16 @@ func bounded(s string) string {
 // boundedData keeps structured module data when its JSON form is small and
 // replaces it with a size marker otherwise.
 func boundedData(value any) any {
+	if marker := dataOmission(value); marker != nil {
+		return marker
+	}
+	return value
+}
+
+func dataOmission(value any) map[string]any {
+	if value == nil {
+		return nil
+	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return map[string]any{"omitted": true, "reason": "not JSON encodable"}
@@ -348,5 +364,5 @@ func boundedData(value any) any {
 	if len(encoded) > maxDataBytes {
 		return map[string]any{"omitted": true, "reason": "size limit", "bytes": len(encoded)}
 	}
-	return value
+	return nil
 }
