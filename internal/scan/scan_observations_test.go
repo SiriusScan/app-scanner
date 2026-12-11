@@ -23,7 +23,7 @@ func scanObservationTestRuntime(t *testing.T) (*scribeRuntime, admittedScanPlan)
 	t.Helper()
 	base := useModuleRepo(t)
 	modules := make(map[string]scribeFixtureModule)
-	for id, input := range map[string]string{"test-index": "port_index", "test-mac": "mac_groups"} {
+	for id, input := range map[string]string{"test-index": "port_index", "test-mac": "mac_groups", "test-xml": "xml_address_counts"} {
 		modules[id] = scribeFixtureModule{
 			source: fmt.Sprintf(`return {api_version=1, action=function(target,args)
 				assert(target.host=="scan")
@@ -56,6 +56,35 @@ type scanObservationTestLogger struct {
 func (l *scanObservationTestLogger) LogToolExecution(_, _, tool string, _ time.Duration, _ bool, _ map[string]any) {
 	if tool == scribe.SourceName {
 		l.hostScribeCalls++
+	}
+}
+
+func TestSavedReportKeepsPreparedWorklist(t *testing.T) {
+	rt, plan := scanObservationTestRuntime(t)
+	sm, kv, _ := testManager(t, activeTestScan("test", 0))
+	sm.scribe, sm.admittedScanPlan = rt, plan
+	sm.scribeSelection = []string{"test-xml"}
+	sm.scribe.savedReport = &scribe.XMLAddressCounts{IPv4: 7}
+	targets := []string{"192.0.2.77", "::ffff:192.0.2.77", "2001:db8::1", "2001:0db8::1"}
+	sm.scheduleTargets(targets)
+	if len(sm.workerPool.tasks) != len(targets) {
+		t.Fatalf("scheduled %d of %d prepared targets", len(sm.workerPool.tasks), len(targets))
+	}
+	for i, ip := range targets {
+		task := <-sm.workerPool.tasks
+		if task.IP != ip {
+			t.Fatalf("target %d = %q, want %q", i, task.IP, ip)
+		}
+		if err := task.run.markHostComplete(task.IP, inventoryReportTally{}); err != nil {
+			t.Fatal(err)
+		}
+		state := readTestScan(t, kv)
+		if state.HostsCompleted != i+1 {
+			t.Fatalf("host progress = %d, want %d", state.HostsCompleted, i+1)
+		}
+		if i+1 == len(targets) {
+			assertScanObservations(t, scanObservationMetadataForTest(t, state), `{"test-xml":{"ipv4":7,"ipv6":0}}`)
+		}
 	}
 }
 

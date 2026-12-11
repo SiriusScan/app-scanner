@@ -82,10 +82,28 @@ type xmlReportReader struct {
 	*bufio.Reader
 	outsideRoot bool
 	nonSpace    bool
+	quote       byte
+	afterValue  bool
+	noSeparator bool
 }
 
 func (r *xmlReportReader) ReadByte() (byte, error) {
 	b, err := r.Reader.ReadByte()
+	if err == nil {
+		switch {
+		case r.quote != 0:
+			if b == r.quote {
+				r.quote, r.afterValue = 0, true
+			}
+		case r.afterValue:
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '/' && b != '>' {
+				r.noSeparator = true
+			}
+			r.afterValue = false
+		case b == '\'' || b == '"':
+			r.quote = b
+		}
+	}
 	if r.outsideRoot && err == nil {
 		// A leading '<' belongs to markup or the decoder's one-byte
 		// lookahead. Other characters distinguish literal whitespace
@@ -108,11 +126,13 @@ func parseXMLAddressCounts(reader io.Reader) (*XMLAddressCounts, error) {
 		_, _ = buffered.Discard(3)
 	}
 	source := &xmlReportReader{Reader: buffered}
-	decoder := xml.NewDecoder(source)
+	raw := xml.NewDecoder(source)
+	decoder := xml.NewTokenDecoder(&xmlNamespaceTokens{decoder: raw, prefixes: map[string]int{"xml": 1}})
 	var inventory xmlReportInventory
 	for tokens := 0; ; tokens++ {
 		source.outsideRoot, source.nonSpace = inventory.depth == 0, false
-		offset := decoder.InputOffset()
+		source.quote, source.afterValue, source.noSeparator = 0, false, false
+		offset := raw.InputOffset()
 		token, err := decoder.Token()
 		if limited.N == 0 {
 			return nil, errXMLReportSize
@@ -130,6 +150,10 @@ func parseXMLAddressCounts(reader io.Reader) (*XMLAddressCounts, error) {
 			return nil, errXMLReportLimit
 		}
 		if _, text := token.(xml.CharData); text && source.nonSpace {
+			return nil, errXMLReportXML
+		}
+		// encoding/xml accepts attributes with no whitespace between them.
+		if _, start := token.(xml.StartElement); start && source.noSeparator {
 			return nil, errXMLReportXML
 		}
 		if err := inventory.consume(token, offset); err != nil {
@@ -280,12 +304,10 @@ func xmlReportAttr(attrs []xml.Attr, name string) string {
 }
 
 func validXMLReportAttributes(attrs []xml.Attr) bool {
-	// Decoder.Token resolves namespaces, but accepts duplicate attributes and
-	// empty prefix bindings. Reject both, including attempts to alias an
-	// unqualified structural attribute using an empty prefix binding.
+	// Check for duplicates after the decoder resolves namespace aliases.
 	seen := make(map[xml.Name]struct{}, len(attrs))
 	for _, attr := range attrs {
-		if _, duplicate := seen[attr.Name]; duplicate || attr.Name.Space == "xmlns" && attr.Value == "" {
+		if _, duplicate := seen[attr.Name]; duplicate {
 			return false
 		}
 		seen[attr.Name] = struct{}{}

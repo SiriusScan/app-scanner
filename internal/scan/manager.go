@@ -843,7 +843,7 @@ func (sm *ScanManager) markHostComplete(ip string, reports inventoryReportTally)
 		ctx = sm.ctx
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		id = o.ordinals[scanObservationAddr(ip)]
+		id = o.ordinals[o.targetKey(ip)]
 		if id == 0 || o.completed[id] || ctx.Err() != nil {
 			return nil
 		}

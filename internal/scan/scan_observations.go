@@ -33,7 +33,7 @@ type scanObservations struct {
 	inputNames  []string // Measurements requested from each Nmap invocation.
 	savedReport *scribe.XMLAddressCounts
 	hostIDs     []string
-	ordinals    map[netip.Addr]int
+	ordinals    map[string]int
 
 	mu        sync.Mutex
 	completed []bool
@@ -78,12 +78,12 @@ func (sm *ScanManager) prepareScanObservations(targets []string) ([]string, *sca
 	rand.Read(token[:])
 	o.runID = hex.EncodeToString(token[:])
 	unique := make([]string, 0, len(targets))
-	o.ordinals = make(map[netip.Addr]int, len(targets))
+	o.ordinals = make(map[string]int, len(targets))
 	for _, ip := range targets {
-		addr := scanObservationAddr(ip)
-		if _, exists := o.ordinals[addr]; !exists {
+		key := o.targetKey(ip)
+		if _, exists := o.ordinals[key]; !exists {
 			unique = append(unique, ip)
-			o.ordinals[addr] = len(unique)
+			o.ordinals[key] = len(unique)
 		}
 	}
 	o.completed = make([]bool, len(unique)+1)
@@ -103,14 +103,23 @@ func scanObservationAddr(ip string) netip.Addr {
 	return addr.Unmap()
 }
 
+func (o *scanObservations) targetKey(ip string) string {
+	if len(o.inputNames) == 0 {
+		// An external report uses the worklist from normal target preparation.
+		// Distinct scheduled spellings must keep distinct completion slots.
+		return ip
+	}
+	return scanObservationAddr(ip).String()
+}
+
 // record replaces any previous uncommitted measurement for this host. A
 // retry that fails or measures a different address clears those facts.
 func (o *scanObservations) record(ctx context.Context, scheduled, measured string, inputs map[string]any) {
-	if o == nil || ctx.Err() != nil {
+	if o == nil || len(o.inputNames) == 0 || ctx.Err() != nil {
 		return
 	}
 	scheduledAddr := scanObservationAddr(scheduled)
-	id := o.ordinals[scheduledAddr]
+	id := o.ordinals[o.targetKey(scheduled)]
 	if id == 0 {
 		return
 	}

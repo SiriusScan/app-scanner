@@ -119,6 +119,11 @@ func TestParseXMLAddressCountsWithholdsPairOnInvalidReport(t *testing.T) {
 	}{
 		{"empty", "", errXMLReportXML},
 		{"wrong root", "<example>" + knownGoodHost + "</example>", errXMLReportXML},
+		{"missing separators", "<nmaprun>" + knownGoodHost + `<host><status state="up"/><address addrtype="ipv4"addr="192.0.2.1"/></host></nmaprun>`, errXMLReportXML},
+		{"undeclared element prefix", "<nmaprun>" + knownGoodHost + "<p:host/></nmaprun>", errXMLReportXML},
+		{"undeclared attribute prefix", "<nmaprun>" + knownGoodHost + `<extra p:host="x"/></nmaprun>`, errXMLReportXML},
+		{"prefix outside its scope", "<nmaprun>" + knownGoodHost + `<foo xmlns:p="urn:test"><p:x/></foo><p:x/></nmaprun>`, errXMLReportXML},
+		{"invalid reserved binding", `<nmaprun xmlns:xml="urn:test">` + knownGoodHost + "</nmaprun>", errXMLReportXML},
 		{"namespaced root", `<nmaprun xmlns="urn:example"/>`, errXMLReportXML},
 		{"prefixed empty namespace", `<p:nmaprun xmlns:p=""/>`, errXMLReportXML},
 		{"second root", "<nmaprun>" + knownGoodHost + "</nmaprun><nmaprun/>", errXMLReportXML},
