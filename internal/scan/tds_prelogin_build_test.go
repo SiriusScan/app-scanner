@@ -99,18 +99,19 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 	_, module := tdsPreloginCatalog(t)
 
 	type calendarCase struct {
-		name              string
-		host              string
-		reply             map[string]any
-		wantCalls         int
-		wantOutcome       string
-		wantReason        string
-		wantFinding       bool
-		wantEndDate       string
-		wantSupportTier   string
-		wantESUAvailable  bool
-		wantESUActive     bool
+		name               string
+		host               string
+		reply              map[string]any
+		wantCalls          int
+		wantOutcome        string
+		wantReason         string
+		wantFinding        bool
+		wantEndDate        string
+		wantSupportTier    string
+		wantESUAvailable   bool
+		wantESUActive      bool
 		wantLifecyclePhase string
+		checkObsESU        bool
 	}
 
 	reply := func(major, minor, build int64, observedAt string) map[string]any {
@@ -132,15 +133,67 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 
 	cases := []calendarCase{
 		{
-			name:               "SQL Server 2016 SP3 final second of Extended Support",
-			reply:              reply(13, 0, 6500, "2026-07-15T06:59:59Z"),
+			name:               "SQL Server 2016 SP3 13.0.6300 during ordinary Extended Support (before ESU start)",
+			reply:              reply(13, 0, 6300, "2025-01-15T12:00:00Z"),
 			wantCalls:          1,
 			wantOutcome:        "not_matched",
 			wantReason:         "extended_support_active",
 			wantLifecyclePhase: "extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      false,
+			checkObsESU:        true,
 		},
 		{
-			name:               "SQL Server 2016 SP3 first second past Extended Support",
+			name:               "SQL Server 2016 SP3 13.0.6300 final second of Extended Support (before ESU start)",
+			reply:              reply(13, 0, 6300, "2026-07-15T06:59:59Z"),
+			wantCalls:          1,
+			wantOutcome:        "not_matched",
+			wantReason:         "extended_support_active",
+			wantLifecyclePhase: "extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      false,
+			checkObsESU:        true,
+		},
+		{
+			name:               "SQL Server 2016 SP3 13.0.6300 exact ESU start (first second past Extended Support)",
+			reply:              reply(13, 0, 6300, "2026-07-15T07:00:00Z"),
+			wantCalls:          1,
+			wantOutcome:        "matched",
+			wantReason:         "upstream_end_of_support_reached",
+			wantFinding:        true,
+			wantEndDate:        "2026-07-14",
+			wantSupportTier:    "microsoft_fixed_lifecycle_extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      true,
+			wantLifecyclePhase: "end_of_support",
+		},
+		{
+			name:        "SQL Server 2016 SP3 13.0.6500 observed before build publication date (2026-07-14)",
+			reply:       reply(13, 0, 6500, "2026-07-13T23:59:59Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "observation_precedes_build_publication",
+		},
+		{
+			name:               "SQL Server 2016 SP3 13.0.6500 on publication day (Extended Support active, ESU not active)",
+			reply:              reply(13, 0, 6500, "2026-07-14T00:00:00Z"),
+			wantCalls:          1,
+			wantOutcome:        "not_matched",
+			wantReason:         "extended_support_active",
+			wantLifecyclePhase: "extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      false,
+			checkObsESU:        true,
+		},
+		{
+			name:        "SQL Server 2016 SP3 13.0.6460 observed before build publication date (2025-07-08)",
+			reply:       reply(13, 0, 6460, "2025-07-07T23:59:59Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "observation_precedes_build_publication",
+		},
+		{
+			name:               "SQL Server 2016 SP3 13.0.6500 first second past Extended Support",
 			reply:              reply(13, 0, 6500, "2026-07-15T07:00:00Z"),
 			wantCalls:          1,
 			wantOutcome:        "matched",
@@ -179,7 +232,31 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 			wantLifecyclePhase: "end_of_support",
 		},
 		{
-			name:               "SQL Server 2014 SP3 past Extended Support with active paid ESU",
+			name:               "SQL Server 2014 SP3 12.0.6024 before ESU start (Extended Support active)",
+			reply:              reply(12, 0, 6024, "2024-07-10T06:59:59Z"),
+			wantCalls:          1,
+			wantOutcome:        "not_matched",
+			wantReason:         "extended_support_active",
+			wantLifecyclePhase: "extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      false,
+			checkObsESU:        true,
+		},
+		{
+			name:               "SQL Server 2014 SP3 12.0.6024 on ESU start",
+			reply:              reply(12, 0, 6024, "2024-07-10T07:00:00Z"),
+			wantCalls:          1,
+			wantOutcome:        "matched",
+			wantReason:         "upstream_end_of_support_reached",
+			wantFinding:        true,
+			wantEndDate:        "2024-07-09",
+			wantSupportTier:    "microsoft_fixed_lifecycle_extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      true,
+			wantLifecyclePhase: "end_of_support",
+		},
+		{
+			name:               "SQL Server 2014 SP3 12.0.6449 past Extended Support with active paid ESU",
 			reply:              reply(12, 0, 6449, "2026-12-11T00:00:00Z"),
 			wantCalls:          1,
 			wantOutcome:        "matched",
@@ -192,8 +269,21 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 			wantLifecyclePhase: "end_of_support",
 		},
 		{
-			name:               "SQL Server 2012 SP4 past both Extended Support and paid ESU",
-			reply:              reply(11, 0, 7512, "2026-12-11T00:00:00Z"),
+			name:               "SQL Server 2012 SP4 11.0.7001 final second of ESU Year 3 (ESU active)",
+			reply:              reply(11, 0, 7001, "2025-07-09T06:59:59Z"),
+			wantCalls:          1,
+			wantOutcome:        "matched",
+			wantReason:         "upstream_end_of_support_reached",
+			wantFinding:        true,
+			wantEndDate:        "2022-07-12",
+			wantSupportTier:    "microsoft_fixed_lifecycle_extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      true,
+			wantLifecyclePhase: "end_of_support",
+		},
+		{
+			name:               "SQL Server 2012 SP4 11.0.7001 first second after ESU Year 3 ended",
+			reply:              reply(11, 0, 7001, "2025-07-09T07:00:00Z"),
 			wantCalls:          1,
 			wantOutcome:        "matched",
 			wantReason:         "upstream_end_of_support_reached",
@@ -235,6 +325,62 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 			wantOutcome:        "not_matched",
 			wantReason:         "mainstream_support_active",
 			wantLifecyclePhase: "mainstream_support",
+		},
+		{
+			name:        "Unlisted gap build 13.0.6301 inside SQL Server 2016 SP3 range yields inconclusive",
+			reply:       reply(13, 0, 6301, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "build_outside_published_catalog",
+		},
+		{
+			name:        "Unlisted gap build 13.0.7001 inside SQL Server 2016 SP3 ACP range yields inconclusive",
+			reply:       reply(13, 0, 7001, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "build_outside_published_catalog",
+		},
+		{
+			name:        "Unlisted gap build 12.0.6025 inside SQL Server 2014 SP3 range yields inconclusive",
+			reply:       reply(12, 0, 6025, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "build_outside_published_catalog",
+		},
+		{
+			name:        "Unlisted gap build 11.0.7002 inside SQL Server 2012 SP4 range yields inconclusive",
+			reply:       reply(11, 0, 7002, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "build_outside_published_catalog",
+		},
+		{
+			name:        "Ambiguous catalog track 13.0.4202 yields inconclusive",
+			reply:       reply(13, 0, 4202, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "ambiguous_track_in_catalog",
+		},
+		{
+			name:        "Ambiguous catalog track 10.50.2550 yields inconclusive",
+			reply:       reply(10, 50, 2550, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "ambiguous_track_in_catalog",
+		},
+		{
+			name:        "Ambiguous catalog track 9.0.3077 yields inconclusive",
+			reply:       reply(9, 0, 3077, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "ambiguous_track_in_catalog",
+		},
+		{
+			name:        "Uncorroborated SQL Server 2000 8.0.2039 yields inconclusive",
+			reply:       reply(8, 0, 2039, "2026-12-11T00:00:00Z"),
+			wantCalls:   1,
+			wantOutcome: "inconclusive",
+			wantReason:  "build_outside_published_catalog",
 		},
 		{
 			name:        "Azure SQL Database / Managed Instance 12.0.2000 collision",
@@ -365,6 +511,13 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 					if obs["lifecycle_phase"] != tc.wantLifecyclePhase {
 						t.Fatalf("lifecycle_phase=%v want=%q", obs["lifecycle_phase"], tc.wantLifecyclePhase)
 					}
+					if tc.checkObsESU {
+						if obs["paid_esu_available"] != tc.wantESUAvailable ||
+							obs["paid_esu_program_active"] != tc.wantESUActive ||
+							obs["paid_esu_entitlement_verified"] != false {
+							t.Fatalf("ESU flags mismatch: %#v", obs)
+						}
+					}
 				}
 				return
 			}
@@ -376,7 +529,8 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 				meta["end_of_support_date"] != tc.wantEndDate || meta["support_tier"] != tc.wantSupportTier ||
 				meta["paid_esu_available"] != tc.wantESUAvailable || meta["paid_esu_program_active"] != tc.wantESUActive ||
 				meta["paid_esu_entitlement_verified"] != false || meta["edition"] != "unknown" ||
-				meta["deployment_support_verified"] != false || meta["lifecycle_phase"] != tc.wantLifecyclePhase {
+				meta["deployment_support_verified"] != false || meta["lifecycle_phase"] != tc.wantLifecyclePhase ||
+				meta["build_published_on"] == "" {
 				t.Fatalf("unexpected finding metadata: %+v", out.Findings[0])
 			}
 		})
@@ -427,16 +581,16 @@ func TestTDSPreloginBuildCommunityLoopbackAndSourcePayload(t *testing.T) {
 	sm.scribeSelection = plan.scribeSelection
 
 	type wireCase struct {
-		name           string
-		reply          []byte
-		useTLS         bool
-		hostname       string
-		service        string
-		expectDial     bool
-		expectFinding  bool
-		wantRelease    string
-		wantEndDate    string
-		wantESUActive  bool
+		name          string
+		reply         []byte
+		useTLS        bool
+		hostname      string
+		service       string
+		expectDial    bool
+		expectFinding bool
+		wantRelease   string
+		wantEndDate   string
+		wantESUActive bool
 	}
 
 	cases := []wireCase{
@@ -495,6 +649,18 @@ func TestTDSPreloginBuildCommunityLoopbackAndSourcePayload(t *testing.T) {
 				token uint8
 				data  []byte
 			}{0x06, []byte{0x01}}),
+			service:    "ms-sql-s",
+			expectDial: true,
+		},
+		{
+			name:       "inconclusive unlisted gap build 13.0.6301 inside SQL Server 2016 SP3",
+			reply:      makeTDSPreloginWire(13, 0, 6301, 0, 0x03),
+			service:    "ms-sql-s",
+			expectDial: true,
+		},
+		{
+			name:       "inconclusive ambiguous catalog track 13.0.4202",
+			reply:      makeTDSPreloginWire(13, 0, 4202, 0, 0x00),
 			service:    "ms-sql-s",
 			expectDial: true,
 		},
@@ -652,6 +818,8 @@ func TestTDSPreloginBuildCommunityLoopbackAndSourcePayload(t *testing.T) {
 					meta["product"] != "Microsoft SQL Server" ||
 					meta["release"] != tc.wantRelease ||
 					meta["end_of_support_date"] != tc.wantEndDate ||
+					meta["build_published_on"] == "" ||
+					meta["paid_esu_start_date"] == "" ||
 					meta["paid_esu_program_active"] != tc.wantESUActive ||
 					meta["paid_esu_entitlement_verified"] != false ||
 					meta["edition"] != "unknown" ||
