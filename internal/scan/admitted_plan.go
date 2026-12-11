@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
+	"github.com/SiriusScan/app-scanner/internal/scribe"
 )
 
 const (
@@ -48,7 +49,8 @@ type admittedScanPlan struct {
 	// scribeSelection holds the Scribe module ids this scan runs: the
 	// template's valid scribe: entries that exist in the catalog followed, with
 	// includeDefaultModules, by the catalog's enabled_by_default modules.
-	scribeSelection []string
+	scribeSelection  []string
+	scribePolicyArgs scribe.ProfilePolicyArgs
 	// includeDefaultModules is true when the template is a system template or
 	// lists "*" or sirius:defaults: default-flagged modules then run in
 	// addition to its list.
@@ -138,8 +140,19 @@ func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup
 				} else {
 					plan.scribeSelection = split.scribe
 				}
+				if len(template.ScribePolicyArgs) > 0 {
+					resolver, ok := scribeModules.(scribePolicyArgsResolver)
+					if !ok {
+						err = fmt.Errorf("Scribe policy arguments require a loaded catalog")
+						return
+					}
+					plan.scribePolicyArgs, err = resolver.admitScribePolicyArgs(plan.scribeSelection, template.ScribePolicyArgs)
+				}
 			}()
-			if err := ctx.Err(); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return admittedScanPlan{}, ctxErr
+			}
+			if err != nil {
 				return admittedScanPlan{}, err
 			}
 		}
@@ -151,12 +164,13 @@ func resolveScanPlanWithModules(ctx context.Context, options ScanOptions, lookup
 	// Both module lists are the resolved selections (defaults added, unknown
 	// entries dropped), so the digest identifies what this scan actually runs.
 	encoded, err := json.Marshal(struct {
-		Options         ScanOptions `json:"options"`
-		Scripts         []string    `json:"scripts"`
-		AgentOnly       bool        `json:"agent_only"`
-		Scribe          []string    `json:"scribe,omitempty"`
-		IncludeDefaults bool        `json:"include_defaults,omitempty"`
-	}{plan.currentScanOptions, plan.scriptSelection, plan.agentOnly, plan.scribeSelection, plan.includeDefaultModules})
+		Options          ScanOptions              `json:"options"`
+		Scripts          []string                 `json:"scripts"`
+		AgentOnly        bool                     `json:"agent_only"`
+		Scribe           []string                 `json:"scribe,omitempty"`
+		IncludeDefaults  bool                     `json:"include_defaults,omitempty"`
+		ScribePolicyArgs scribe.ProfilePolicyArgs `json:"scribe_policy_args,omitempty"`
+	}{plan.currentScanOptions, plan.scriptSelection, plan.agentOnly, plan.scribeSelection, plan.includeDefaultModules, plan.scribePolicyArgs})
 	if err != nil {
 		return admittedScanPlan{}, fmt.Errorf("encode admitted scan plan: %w", err)
 	}

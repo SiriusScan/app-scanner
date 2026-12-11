@@ -1,6 +1,10 @@
 package scan
 
-import "time"
+import (
+	"time"
+
+	"github.com/SiriusScan/app-scanner/internal/scribe"
+)
 
 // TemplateType represents whether a template is system-defined or user-created
 type TemplateType string
@@ -12,14 +16,15 @@ const (
 
 // Template represents a scan configuration template
 type Template struct {
-	ID             string          `json:"id"`
-	Name           string          `json:"name"`
-	Description    string          `json:"description"`
-	Type           TemplateType    `json:"type"`
-	EnabledScripts []string        `json:"enabled_scripts"`
-	ScanOptions    TemplateOptions `json:"scan_options"`
-	CreatedAt      time.Time       `json:"created_at"`
-	UpdatedAt      time.Time       `json:"updated_at"`
+	ID               string                   `json:"id"`
+	Name             string                   `json:"name"`
+	Description      string                   `json:"description"`
+	Type             TemplateType             `json:"type"`
+	EnabledScripts   []string                 `json:"enabled_scripts"`
+	ScribePolicyArgs scribe.ProfilePolicyArgs `json:"scribe_policy_args,omitempty"`
+	ScanOptions      TemplateOptions          `json:"scan_options"`
+	CreatedAt        time.Time                `json:"created_at"`
+	UpdatedAt        time.Time                `json:"updated_at"`
 }
 
 // AgentScanConfig defines agent-based scan settings within a template
