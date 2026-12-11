@@ -3,6 +3,9 @@ package scan
 import (
 	"context"
 	"log/slog"
+	"maps"
+	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -32,7 +35,7 @@ func newScribeRuntime(kvStore store.KVStore) *scribeRuntime {
 	if err := catalog.Refresh(ctx); err != nil {
 		slog.Warn("Initial Scribe catalog refresh failed", "error", err)
 	}
-	runner, err := scribe.NewRunner(catalog, scribe.Options{})
+	runner, err := scribe.NewRunner(catalog, scribe.Options{CountryDBPath: os.Getenv("SIRIUS_GEOIP_COUNTRY_DB")})
 	if err != nil {
 		slog.Error("Scribe runtime unavailable; Scribe modules will not run", "error", err)
 		return &scribeRuntime{catalog: catalog}
@@ -134,6 +137,15 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	selection := scribe.Selection{IDs: ids}
 	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
 	facts.HostInputs = nmap.MeasuredHostInputs(ctx)
+	if len(sm.targetDNSOtherAddresses) > 0 {
+		if count, ok := sm.targetDNSOtherAddresses[net.ParseIP(ip).String()]; ok {
+			// Nmap's host inputs may be shared with other consumers.
+			inputs := make(map[string]any, len(facts.HostInputs)+1)
+			maps.Copy(inputs, facts.HostInputs)
+			inputs["dns_resolution"] = map[string]any{"other_address_count": count}
+			facts.HostInputs = inputs
+		}
+	}
 	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.
 	if sm.targetHostnames != nil && sm.targetHostnames[ip] != "" {
 		facts.Hostname = sm.targetHostnames[ip]

@@ -93,6 +93,26 @@ The `smb_uptime` host input requires a paired current and boot time from an
 existing `smb2-time` result. The module returns elapsed seconds. Missing and
 unavailable boot times yield an inconclusive observation.
 
+### MaxMind country database
+
+To use `scribe:ip-geolocation-maxmind`, supply a GeoIP2-Country or
+GeoLite2-Country MMDB v2 file and set `SIRIUS_GEOIP_COUNTRY_DB` to its readable
+path in the scanner process or container. Select the module explicitly in the
+scan template. The operator supplies, licenses and updates the database. The
+scanner performs no automatic downloads or DNS lookup for this measurement.
+
+The scanner reads one in-memory snapshot at startup from a regular file up to
+64 MiB. Restart the scanner after changing the path or replacing the file. An
+unset or empty value disables country lookups. If the scanner rejects the
+file at startup, it logs a warning and continues running the other modules.
+
+A host module declaring `"host_input": "ip_country"` receives
+`args.ip_country.country_iso_code` from the literal target IP's
+`country.iso_code` record. If the record is uncovered, registered-country-only
+or unavailable, the scanner omits the argument and the observation is
+inconclusive. This attribution describes the address in the operator's
+database.
+
 ### Scan-wide observations
 
 Manifest entries with `"target_scope": "scan"` declare an empty capability

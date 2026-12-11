@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -119,6 +120,9 @@ type ScanManager struct {
 	// targetHostnames maps resolved IPs back to their original DNS target names
 	// so Scribe sends proper HTTP Host headers and TLS SNI.
 	targetHostnames map[string]string
+
+	// targetDNSOtherAddresses holds one aggregate per DNS-derived IP in this run.
+	targetDNSOtherAddresses map[string]int
 }
 
 // SourcedHostRequest represents the request structure for source-aware API submissions
@@ -507,20 +511,28 @@ func (sm *ScanManager) validateScanMessage(msg *ScanMessage) error {
 // target resolution failures are logged as warnings so valid targets still scan;
 // an error is returned only when zero target IPs could be resolved.
 func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
+	return sm.prepareScanTargetsWithLookup(targets, net.LookupIP)
+}
+
+func (sm *ScanManager) prepareScanTargetsWithLookup(targets []Target, lookupIP func(string) ([]net.IP, error)) ([]string, error) {
 	seen := make(map[string]bool)
 	hostnames := make(map[string]string)
+	dnsCounts := make(map[string]int)
 	var ips []string
 	var lastErr error
 	for _, target := range targets {
 		if err := sm.ctx.Err(); err != nil {
 			return nil, err
 		}
-		expanded, err := sm.prepareTarget(target)
+		expanded, err := sm.prepareTarget(target, lookupIP)
 		if err != nil {
 			slog.Warn("Skipping target that could not be resolved; continuing with remaining targets",
 				"target", target.Value, "type", target.Type, "error", err)
 			lastErr = fmt.Errorf("target %q: %w", target.Value, err)
 			continue
+		}
+		if target.Type == DNSName && net.ParseIP(strings.TrimSpace(target.Value)) == nil {
+			recordDNSOtherAddresses(dnsCounts, expanded)
 		}
 		for _, ip := range expanded {
 			if target.Type == DNSName {
@@ -540,10 +552,43 @@ func (sm *ScanManager) prepareScanTargets(targets []Target) ([]string, error) {
 		}
 		return nil, fmt.Errorf("no target IPs resolved")
 	}
-	if len(hostnames) > 0 {
-		sm.targetHostnames = hostnames
-	}
+	sm.targetHostnames = hostnames
+	sm.targetDNSOtherAddresses = dnsCounts
 	return ips, nil
+}
+
+// Lookup results were converted with net.IP.String, which already canonicalizes
+// IPv4-mapped addresses. Count each address once within its family and retain
+// just the first hostname's result for each address, including zero.
+func recordDNSOtherAddresses(counts map[string]int, expanded []string) {
+	unique := make(map[string]bool)
+	var ipv4, ipv6 int
+	for _, ip := range expanded {
+		if _, exists := unique[ip]; exists {
+			continue
+		}
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			continue
+		}
+		isIPv6 := addr.Is6()
+		unique[ip] = isIPv6
+		if isIPv6 {
+			ipv6++
+		} else {
+			ipv4++
+		}
+	}
+	for ip, isIPv6 := range unique {
+		if _, exists := counts[ip]; exists {
+			continue
+		}
+		if isIPv6 {
+			counts[ip] = ipv6 - 1
+		} else {
+			counts[ip] = ipv4 - 1
+		}
+	}
 }
 
 func (sm *ScanManager) scheduleTargets(targetIPs []string) {
@@ -1099,7 +1144,7 @@ func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.
 }
 
 // prepareTarget converts the target into the appropriate format based on its type
-func (sm *ScanManager) prepareTarget(target Target) ([]string, error) {
+func (sm *ScanManager) prepareTarget(target Target, lookupIP func(string) ([]net.IP, error)) ([]string, error) {
 	switch target.Type {
 	case SingleIP:
 		if !validateIP(target.Value) {
@@ -1117,7 +1162,7 @@ func (sm *ScanManager) prepareTarget(target Target) ([]string, error) {
 		return expandCIDR(target.Value)
 
 	case DNSName:
-		ips, err := net.LookupIP(target.Value)
+		ips, err := lookupIP(target.Value)
 		if err != nil {
 			return nil, fmt.Errorf("DNS lookup failed: %w", err)
 		}
@@ -1156,6 +1201,9 @@ func (sm *ScanManager) Shutdown() {
 	sm.cancel()
 	sm.moduleState().waitForShutdown()
 	sm.workerPool.Stop()
+	if sm.scribe != nil && sm.scribe.runner != nil {
+		sm.scribe.runner.Close()
+	}
 }
 
 // SetScanOptions configures the scan options.

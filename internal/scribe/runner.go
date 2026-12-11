@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -43,6 +44,9 @@ type Options struct {
 	// process-wide limit (DefaultMaxParallelHosts, shared by every runner in
 	// the process), which caps total VMs at that limit times Concurrency.
 	MaxParallelHosts int
+	// CountryDBPath is the operator-provided Country MMDB snapshot to load at startup.
+	// An empty path disables country lookups.
+	CountryDBPath string
 }
 
 // DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
@@ -130,6 +134,7 @@ type Runner struct {
 	functions map[string]sdk.Function
 	slots     chan struct{}
 	version   string
+	countryDB *countryDB
 }
 
 // NewRunner builds the engine and capability registry once.
@@ -168,15 +173,21 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 	if options.MaxParallelHosts > 0 {
 		slots = make(chan struct{}, options.MaxParallelHosts)
 	}
+	countryDB, err := newCountryDB(options.CountryDBPath)
+	if err != nil {
+		slog.Warn("Scribe country lookup unavailable", "error", err)
+	}
 	return &Runner{
 		catalog: catalog, engine: engine, http: httpClient, functions: functions,
-		slots: slots, version: EngineVersion(),
+		slots: slots, version: EngineVersion(), countryDB: countryDB,
 	}, nil
 }
 
-// Close releases idle HTTP connections. Runs started afterwards fail their
-// HTTP calls but never panic.
-func (r *Runner) Close() { r.http.Close() }
+// Close releases idle HTTP connections and the country database snapshot.
+func (r *Runner) Close() {
+	r.http.Close()
+	_ = r.countryDB.Close()
+}
 
 // Catalog returns the runner's module catalog.
 func (r *Runner) Catalog() *Catalog { return r.catalog }
@@ -302,13 +313,16 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		slog.Warn("Selected Scribe module is not in the catalog", "module_id", id)
 	}
 	ip := strings.TrimSpace(facts.IP)
-	if net.ParseIP(ip) == nil {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
 		return nil, summary, nil
 	}
 	hostModules := 0
+	wantsCountry := false
 	for _, module := range modules {
 		if module.TargetScope == "host" {
 			hostModules++
+			wantsCountry = wantsCountry || module.HostInput == "ip_country"
 		}
 	}
 	var targets []sdk.Target
@@ -323,13 +337,21 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 	if taskCount == 0 {
 		return nil, summary, nil
 	}
+	var country string
+	if wantsCountry && r.countryDB != nil {
+		country, _ = r.countryDB.lookup(addr)
+	}
 	byID := make(map[string]Module, len(modules))
 	tasks := make([]sdk.Task, 0, taskCount)
 	for _, module := range modules {
 		byID[module.ID] = module
 		if module.TargetScope == "host" {
 			args := map[string]any{}
-			if input, ok := facts.HostInputs[module.HostInput]; ok {
+			if module.HostInput == "ip_country" {
+				if country != "" {
+					args["ip_country"] = map[string]any{"country_iso_code": country}
+				}
+			} else if input, ok := facts.HostInputs[module.HostInput]; ok {
 				args[module.HostInput] = input
 			}
 			tasks = append(tasks, sdk.Task{
