@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" version="7.991" xmloutputversion="1.05">
+  <scaninfo type="syn" protocol="tcp" numservices="1" services="50000"/>
+  <scaninfo type="udp" protocol="udp" numservices="1" services="523"/>
+  <verbose level="0"/>
+  <debugging level="0"/>
+  <host>
+    <status state="up" reason="user-set" reason_ttl="0"/>
+    <address addr="192.0.2.42" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="inventory.example" type="user"/>
+    </hostnames>
+    <ports>
+      <port protocol="tcp" portid="50000">
+        <state state="open" reason="syn-ack" reason_ttl="64"/>
+        <service name="ibm-db2" product="IBM DB2 Database Server" version="8.01.0" ostype="Linux" method="probed" conf="10">
+          <cpe>cpe:/a:ibm:db2:8.01.0</cpe>
+        </service>
+      </port>
+      <port protocol="udp" portid="523">
+        <state state="open" reason="udp-response" reason_ttl="64"/>
+        <service name="ibm-db2" product="IBM DB2 Database Server" version="9.07.0" extrainfo="Hostname: DISCOVERY-EXAMPLE" method="probed" conf="10">
+          <cpe>cpe:/a:ibm:db2:9.07.0</cpe>
+        </service>
+      </port>
+    </ports>
+  </host>
+  <runstats>
+    <finished time="1796960000" elapsed="1.00" summary="Nmap done" exit="success"/>
+    <hosts up="1" down="0" total="1"/>
+  </runstats>
+</nmaprun>

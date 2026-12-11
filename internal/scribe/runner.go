@@ -110,6 +110,11 @@ type HostFacts struct {
 	// CRTShSubdomainCount is a successful, scope-checked lookup made by the
 	// scan phase using the hostname supplied during target preparation.
 	CRTShSubdomainCount *int
+	// RDAPDomainDates comes from the scope-checked snapshot lookup for the
+	// hostname supplied during target preparation.
+	RDAPDomainDates map[string]any
+	// SOATimers comes from the scope-checked snapshot lookup for the scheduled IP.
+	SOATimers map[string]any
 }
 
 // Selection names the modules to run for a scan.
@@ -398,6 +403,14 @@ func (r *Runner) hostMeasurement(name string, addr netip.Addr, facts HostFacts) 
 	case "crtsh_snapshot":
 		if facts.CRTShSubdomainCount != nil {
 			return map[string]any{"subdomain_count": int64(*facts.CRTShSubdomainCount)}
+		}
+	case "rdap_domain":
+		if facts.RDAPDomainDates != nil {
+			return facts.RDAPDomainDates
+		}
+	case "soa_timers":
+		if facts.SOATimers != nil {
+			return facts.SOATimers
 		}
 	case "tor_consensus":
 		if listed, ok := r.torConsensus.lookup(addr, time.Now()); ok {

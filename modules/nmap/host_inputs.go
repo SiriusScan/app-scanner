@@ -2,6 +2,7 @@ package nmap
 
 import (
 	"context"
+	"encoding/xml"
 	"slices"
 	"sync"
 )
@@ -41,14 +42,14 @@ func hostCaptureFrom(ctx context.Context) *hostInputCapture {
 	return capture
 }
 
-func (capture *hostInputCapture) collect(xml string, report nmapXMLHost) {
+func (capture *hostInputCapture) collect(rawXML string, report nmapXMLHost) {
 	host := report.Host
 	inputs := make(map[string]any)
 	wantStates := slices.Contains(capture.requested, "port_states")
 	wantIndex := slices.Contains(capture.requested, "port_index")
 	if wantStates || wantIndex {
 		// go-nmap omits the named ports in compressed extrareasons.
-		if members, complete := parsePortMembership(xml); members != nil {
+		if members, complete := parsePortMembership(rawXML); members != nil {
 			if wantStates {
 				if rows := members.rows(false); rows != nil {
 					inputs["port_states"] = map[string]any{"complete": complete, "rows": rows}
@@ -78,6 +79,16 @@ func (capture *hostInputCapture) collect(xml string, report nmapXMLHost) {
 			inputs["snmp_engine_boots"] = boots
 		}
 	}
+	if slices.Contains(capture.requested, "xdmcp_willingness") && hasUniquePortService(rawXML, "udp", 177) {
+		if willingness := measuredXDMCPWillingness(host); willingness != nil {
+			inputs["xdmcp_willingness"] = willingness
+		}
+	}
+	if slices.Contains(capture.requested, "db2_discovery") && hasUniquePortService(rawXML, "udp", 523) {
+		if discovery := measuredDB2Discovery(host); discovery != nil {
+			inputs["db2_discovery"] = discovery
+		}
+	}
 	if slices.Contains(capture.requested, "trace_hops") {
 		if trace := report.measuredTraceHops(); trace != nil {
 			inputs["trace_hops"] = trace
@@ -95,4 +106,30 @@ func (capture *hostInputCapture) replaceInputs(inputs map[string]any) {
 	capture.mu.Lock()
 	capture.inputs = inputs
 	capture.mu.Unlock()
+}
+
+func hasUniquePortService(rawXML, protocol string, portID int) bool {
+	var report struct {
+		Hosts []struct {
+			Ports []struct {
+				Protocol string     `xml:"protocol,attr"`
+				PortID   int        `xml:"portid,attr"`
+				States   []struct{} `xml:"state"`
+				Services []struct{} `xml:"service"`
+			} `xml:"ports>port"`
+		} `xml:"host"`
+	}
+	if xml.Unmarshal([]byte(rawXML), &report) != nil || len(report.Hosts) == 0 {
+		return false
+	}
+	matched := 0
+	for _, port := range report.Hosts[0].Ports {
+		if port.Protocol == protocol && port.PortID == portID {
+			matched++
+			if matched > 1 || len(port.States) != 1 || len(port.Services) != 1 {
+				return false
+			}
+		}
+	}
+	return matched == 1
 }

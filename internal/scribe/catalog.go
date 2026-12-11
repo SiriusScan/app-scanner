@@ -528,7 +528,8 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 		case "":
 			// The first host manifest format supplied port membership implicitly.
 			entry.HostInput = "port_states"
-		case "port_states", "clock_samples", "smb_uptime", "ip_country", "ip_asn", "tor_consensus", "dns_resolution", "trace_hops", "snmp_engine_boots", "rir_allocation", "crtsh_snapshot":
+		case "port_states", "clock_samples", "smb_uptime", "ip_country", "ip_asn", "tor_consensus", "dns_resolution", "trace_hops", "snmp_engine_boots", "rir_allocation", "crtsh_snapshot",
+			"xdmcp_willingness", "db2_discovery", "rdap_domain", "soa_timers":
 		default:
 			return nil, "unsupported host_input"
 		}

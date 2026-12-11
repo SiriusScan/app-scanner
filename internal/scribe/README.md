@@ -104,6 +104,49 @@ IP addresses and whether the recorded path to the destination has a response
 at every TTL. Stock Community scan settings do not collect UDP or traceroute
 evidence. Both inputs are available with qualifying saved XML.
 
+Select `scribe:broadcast-xdmcp-discover` or `scribe:broadcast-db2-discover`
+explicitly to report an existing UDP service measurement for the scheduled
+host. The scanner passes XDMCP willingness as `args.xdmcp_willingness.willing`
+and the DB2 DAS release as `args.db2_discovery.release`. The scanner requires
+probe-derived evidence on the matching host. A table-only service label or
+missing measurement yields an inconclusive result. Stock Community does not
+perform UDP service detection, so these observations require pre-existing
+measurements or supplied Nmap XML. Each result describes one server. The
+modules have no network capabilities and perform no segment discovery.
+
+### Saved RDAP domain response
+
+Select `scribe:whois-domain` explicitly. Before startup set
+`SIRIUS_RDAP_DOMAIN_FILE` to a local RDAP domain JSON response,
+`SIRIUS_RDAP_DOMAIN` to the exact domain, and `SIRIUS_RDAP_DOMAIN_SUBJECT` to
+the exact admitted resource owner subject ID. An empty subject binds the
+snapshot to global scans. The scanner looks up the hostname supplied during
+target preparation and passes available dates as
+`args.rdap_domain.registration_date` and
+`args.rdap_domain.registry_expiration_date`. Either date can be available
+independently. A missing snapshot, an unmatched subject or hostname, or an
+IP-only target yields an inconclusive result. Restart the scanner after
+replacing the response or changing the configuration.
+
+### Saved DNS SOA timers
+
+Select `scribe:dns-check-zone` explicitly. Before startup, set
+`SIRIUS_DNS_SOA_PCAP` to a readable local capture, `SIRIUS_DNS_SOA_ZONE` to
+the exact DNS zone, and `SIRIUS_DNS_SOA_SUBJECT` to the exact admitted owner
+subject ID. An empty subject binds the snapshot to global scans only. The
+scheduled target IP must match the captured DNS peer IP exactly. Missing,
+rejected, or mismatched measurements yield an inconclusive result. Restart
+the scanner to reload the snapshot after a file or configuration change.
+
+The scanner accepts uncompressed classic PCAP v2.4 with Ethernet link type 1,
+up to 16 MiB and 65,536 frames. It reads one unambiguous authoritative apex
+SOA exchange over unfragmented, global-unicast IPv4 UDP port 53 (including
+RFC 1918 private addresses; excluding loopback, link-local, unspecified,
+multicast, and limited broadcast). The module reports refresh,
+retry, and expire intervals in seconds, their legacy advisory checks, and the
+response timestamp when valid. The module performs no live DNS queries or
+packet captures.
+
 ### MaxMind country database
 
 To use `scribe:ip-geolocation-maxmind`, supply a GeoIP2-Country or

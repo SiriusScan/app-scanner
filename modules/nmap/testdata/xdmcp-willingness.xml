@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" version="7.991" xmloutputversion="1.05">
+  <scaninfo type="udp" protocol="udp" numservices="1" services="177"/>
+  <verbose level="0"/>
+  <debugging level="0"/>
+  <host>
+    <status state="up" reason="user-set" reason_ttl="0"/>
+    <address addr="192.0.2.42" addrtype="ipv4"/>
+    <ports>
+      <port protocol="udp" portid="177">
+        <state state="open" reason="udp-response" reason_ttl="64"/>
+        <service name="xdmcp" product="XDMCP" extrainfo="willing; status: private &amp; unwilling; status: denied" hostname="private.example" ostype="Unix" method="probed" conf="10"/>
+      </port>
+    </ports>
+  </host>
+  <host>
+    <status state="up" reason="user-set" reason_ttl="0"/>
+    <address addr="192.0.2.43" addrtype="ipv4"/>
+    <ports>
+      <port protocol="udp" portid="177">
+        <state state="open" reason="udp-response" reason_ttl="64"/>
+        <service name="xdmcp" product="XDMCP" extrainfo="unwilling; status: private &amp; willing; status: ready" hostname="private.example" ostype="Unix" method="probed" conf="10"/>
+      </port>
+    </ports>
+  </host>
+  <host>
+    <status state="up" reason="user-set" reason_ttl="0"/>
+    <address addr="192.0.2.44" addrtype="ipv4"/>
+    <ports>
+      <port protocol="udp" portid="177">
+        <state state="open" reason="udp-response" reason_ttl="64"/>
+        <service name="xdmcp" method="table" conf="3"/>
+      </port>
+    </ports>
+  </host>
+  <runstats>
+    <finished time="1733875200" elapsed="0.01" exit="success"/>
+    <hosts up="3" down="0" total="3"/>
+  </runstats>
+</nmaprun>

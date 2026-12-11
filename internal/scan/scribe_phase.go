@@ -28,6 +28,10 @@ type scribeRuntime struct {
 	savedReportSubject string
 	crtshSnapshot      *scribe.CRTShSnapshot
 	crtshSubject       string
+	rdapDomainSnapshot *scribe.RDAPDomainSnapshot
+	rdapDomainSubject  string
+	soaTimerSnapshot   *scribe.SOATimerSnapshot
+	soaTimerSubject    string
 }
 
 // newScribeRuntime creates the module catalog under the NSE checkout, loads
@@ -57,9 +61,19 @@ func newScribeRuntime(kvStore store.KVStore) *scribeRuntime {
 	if err != nil {
 		slog.Warn("Scribe saved crt.sh response unavailable", "error", err)
 	}
+	rdapDomain, err := scribe.LoadRDAPDomainSnapshot(os.Getenv("SIRIUS_RDAP_DOMAIN_FILE"), os.Getenv("SIRIUS_RDAP_DOMAIN"))
+	if err != nil {
+		slog.Warn("Scribe saved RDAP domain response unavailable", "error", err)
+	}
+	soaTimers, err := scribe.LoadSOATimerSnapshot(os.Getenv("SIRIUS_DNS_SOA_PCAP"), os.Getenv("SIRIUS_DNS_SOA_ZONE"))
+	if err != nil {
+		slog.Warn("Scribe saved SOA capture unavailable", "error", err)
+	}
 	return &scribeRuntime{
 		catalog: catalog, runner: runner, savedReport: counts,
 		crtshSnapshot: crtsh, crtshSubject: os.Getenv("SIRIUS_CRTSH_SUBJECT"),
+		rdapDomainSnapshot: rdapDomain, rdapDomainSubject: os.Getenv("SIRIUS_RDAP_DOMAIN_SUBJECT"),
+		soaTimerSnapshot: soaTimers, soaTimerSubject: os.Getenv("SIRIUS_DNS_SOA_SUBJECT"),
 		savedReportSubject: os.Getenv("SIRIUS_NMAP_XML_SUBJECT"),
 	}
 }
@@ -199,6 +213,14 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 				facts.CRTShSubdomainCount = &count
 			}
 		}
+		if sm.scribe.rdapDomainSnapshot != nil && sm.subjectID == sm.scribe.rdapDomainSubject &&
+			slices.Contains(sm.selectedHostInputs(nil), "rdap_domain") {
+			facts.RDAPDomainDates = sm.scribe.rdapDomainSnapshot.Lookup(hostname)
+		}
+	}
+	if scheduled.IsValid() && sm.scribe.soaTimerSnapshot != nil && sm.subjectID == sm.scribe.soaTimerSubject &&
+		slices.Contains(sm.selectedHostInputs(nil), "soa_timers") {
+		facts.SOATimers = sm.scribe.soaTimerSnapshot.Lookup(scheduled)
 	}
 	start := time.Now()
 	records, summary, err := sm.scribe.runner.RunForHost(ctx, facts, selection)
