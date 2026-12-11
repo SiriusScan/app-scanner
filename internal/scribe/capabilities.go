@@ -36,6 +36,7 @@ const (
 	CapHTTPPost    = "http.post"
 	CapHTTPPut     = "http.put"
 	CapHTTPPatch   = "http.patch"
+	CapLDAPRootDSE = "ldap.rootdse"
 	CapTCPExchange = "tcp.exchange"
 	CapUDPExchange = "udp.exchange"
 )
@@ -510,6 +511,7 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapHTTPPost:    httpClient.Post,
 		CapHTTPPut:     httpClient.Put,
 		CapHTTPPatch:   httpClient.Patch,
+		CapLDAPRootDSE: ldapRootDSE,
 		CapTCPExchange: TCPExchange,
 		CapUDPExchange: udpcap.Function,
 	}
