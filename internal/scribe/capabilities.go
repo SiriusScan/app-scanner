@@ -50,6 +50,7 @@ const (
 	CapTLSCertificateChain = tlscap.Name
 	CapTLSNegotiation      = tlsnegcap.Name
 	CapUDPExchange         = "udp.exchange"
+	CapVMwareAbout         = "vmware.about"
 	CapDNSQuery            = "dns.query"
 	CapXMPPFeatures        = "xmpp.features"
 )
@@ -551,6 +552,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapTLSCertificateChain: tlsFn,
 		CapTLSNegotiation:      tlsNegFn,
 		CapUDPExchange:         udpcap.Function,
+		CapVMwareAbout:         VMwareAbout,
 		CapDNSQuery:            DNSQuery,
 		CapXMPPFeatures:        XMPPFeatures,
 	}
