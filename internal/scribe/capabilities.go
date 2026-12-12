@@ -37,6 +37,7 @@ import (
 // Registered capability names exposed to Scribe modules.
 const (
 	CapAMQPNegotiate       = "amqp.negotiate"
+	CapClockMillis         = "clock.millis"
 	CapHTTPGet             = "http.get"
 	CapHTTPHead            = "http.head"
 	CapHTTPPost            = "http.post"
@@ -631,6 +632,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 	}
 	return map[string]sdk.Function{
 		CapAMQPNegotiate:       amqpcap.Function,
+		CapClockMillis:         ClockMillis,
 		CapHTTPGet:             httpClient.Get,
 		CapHTTPHead:            httpClient.Head,
 		CapHTTPPost:            httpClient.Post,

@@ -72,11 +72,12 @@ an empty service.
 
 Every task gets an explicit allow-list: the module's manifest `capabilities`
 intersected with the registered capabilities. An empty list denies every call.
-The engine registers 32 capabilities:
+The engine registers 33 capabilities:
 
 | Name | Behaviour |
 | --- | --- |
 | `amqp.negotiate` | Bounded AMQP protocol negotiation via Scribe's `amqpcap`. |
+| `clock.millis` | Monotonic elapsed milliseconds (sub-millisecond `float64`) from a process-local baseline for client-side latency deltas; takes no arguments, exposes no wall-clock epoch, and consecutive readings may be equal (`delta >= 0`, so guard ratio divisions). |
 | `dns.axfr_summary` | Bounded TCP zone transfer summary: record count and SOA serial checks, without returning zone contents. |
 | `dns.chaos_txt` | One non-recursive CHAOS TXT query for an allowlisted name. |
 | `dns.dane_smtp_check` | Checks SMTP STARTTLS certificate association against supplied TLSA data. |
