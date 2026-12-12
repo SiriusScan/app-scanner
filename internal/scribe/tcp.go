@@ -61,6 +61,8 @@ func scannerTLSConfig(serverName string) *tls.Config {
 // The response carries packet_hex so binary bytes survive the UTF-8 Lua bridge.
 // The standalone plaintext {frame = "mysql_greeting"} selector uses the same
 // frame reader, validates the initial handshake, and returns the version and UTC time.
+// A single {frame = "redis_hello"} argument sends a fixed Redis HELLO request
+// and returns typed server facts.
 func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context required")
@@ -71,13 +73,30 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 	if target.Protocol != "tcp" || target.Port == 0 {
 		return nil, fmt.Errorf("explicit TCP endpoint required")
 	}
-	steps, isSequence, binary, err := parseTCPPlan(args)
-	if err != nil {
-		return nil, err
+	// Typed exchanges use a fixed request on the same bounded endpoint
+	// transport. Keep them separate from arbitrary multi-step sessions.
+	redisHello := false
+	if len(args) == 1 {
+		if options, ok := args[0].(map[string]any); ok {
+			frame, _ := options["frame"].(string)
+			if len(options) != 1 || frame != "redis_hello" {
+				return nil, fmt.Errorf("unrecognized TCP exchange frame")
+			}
+			redisHello = true
+		}
 	}
-	for _, step := range steps {
-		if step.mysqlFrame == "mysql_greeting" && (isSequence || target.TLS) {
-			return nil, fmt.Errorf("MySQL greeting requires a standalone plaintext read")
+	var steps []tcpExchangeStep
+	var isSequence, binary bool
+	if !redisHello {
+		var err error
+		steps, isSequence, binary, err = parseTCPPlan(args)
+		if err != nil {
+			return nil, err
+		}
+		for _, step := range steps {
+			if step.mysqlFrame == "mysql_greeting" && (isSequence || target.TLS) {
+				return nil, fmt.Errorf("MySQL greeting requires a standalone plaintext read")
+			}
 		}
 	}
 
@@ -118,6 +137,27 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 			}
 		}
 		stream = secure
+	}
+
+	if redisHello {
+		n, err := io.WriteString(stream, redisHelloRequest)
+		if err != nil {
+			return nil, err
+		}
+		if n != len(redisHelloRequest) {
+			return nil, io.ErrShortWrite
+		}
+		greeting, err := readRedisHello(stream)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for key, value := range greeting {
+			result[key] = value
+		}
+		return result, nil
 	}
 
 	var reader io.Reader = stream
