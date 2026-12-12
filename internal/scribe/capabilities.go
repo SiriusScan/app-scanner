@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -152,7 +153,9 @@ func (c *HTTPClient) Close() {
 // Get implements "http.get": an origin-form path and optional string headers.
 // The result is {status, headers, body[, tls, truncated]}; header names are
 // lowercase and values are arrays. Non-2xx responses are evidence; redirects
-// are not followed.
+// are not followed. Pass "selected-origin" instead of a header map to send
+// a credential-free GET without connection reuse or scheme fallback. That
+// mode also returns origin = {scheme, host_class, headers_complete}.
 func (c *HTTPClient) Get(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	return c.requestBody(ctx, target, args, http.MethodGet, "")
 }
@@ -214,7 +217,8 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	}
 	headers := make(http.Header)
 	var hostOverride string
-	if len(args) == 2 {
+	selectedOrigin := method == http.MethodGet && len(args) == 2 && args[1] == "selected-origin"
+	if len(args) == 2 && !selectedOrigin {
 		values, isMap := args[1].(map[string]any)
 		if !isMap || len(values) > 64 {
 			return nil, fmt.Errorf("HTTP headers must be a map with at most 64 entries")
@@ -272,13 +276,17 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 		connectionHost = target.IP
 	}
 	ctx = context.WithValue(ctx, dialAddressKey{}, net.JoinHostPort(connectionHost, port))
-	attempt, err := c.attemptHTTP(ctx, method, *u, connectionHost, hostOverride, headers, requestBody)
-	if altScheme := fallbackScheme(ctx, u.Scheme, attempt.resp, attempt.body, err); altScheme != "" {
+	attempt, err := c.attemptHTTP(ctx, method, *u, connectionHost, hostOverride, headers, requestBody, selectedOrigin)
+	altScheme := ""
+	if !selectedOrigin {
+		altScheme = fallbackScheme(ctx, u.Scheme, attempt.resp, attempt.body, err)
+	}
+	if altScheme != "" {
 		slog.Warn("HTTP scheme mismatch detected; retrying once on alternate scheme",
 			"target", target.Host, "port", target.Port, "from", u.Scheme, "to", altScheme)
 		altURL := *u
 		altURL.Scheme = altScheme
-		if altAttempt, altErr := c.attemptHTTP(ctx, method, altURL, connectionHost, hostOverride, headers, requestBody); altErr == nil {
+		if altAttempt, altErr := c.attemptHTTP(ctx, method, altURL, connectionHost, hostOverride, headers, requestBody, false); altErr == nil {
 			attempt, err = altAttempt, nil
 		}
 	}
@@ -310,7 +318,45 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	if facts := tlsFacts(attempt.resp.TLS); facts != nil {
 		result["tls"] = facts
 	}
+	if selectedOrigin {
+		scheme := "http"
+		if attempt.resp.TLS != nil {
+			scheme = "https"
+		}
+		result["origin"] = map[string]any{
+			"scheme": scheme, "host_class": originHostClass(attempt.resp.Request.URL.Hostname()),
+			"headers_complete": true,
+		}
+	}
 	return result, nil
+}
+
+func originHostClass(host string) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "ip"
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if len(host) > 253 {
+		return "unknown"
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "unknown"
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return "unknown"
+			}
+		}
+	}
+	// Browsers can parse noncanonical IPv4 authorities with numeric final labels.
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" ||
+		(strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "") {
+		return "unknown"
+	}
+	return "dns"
 }
 
 type httpAttemptResult struct {
@@ -319,7 +365,7 @@ type httpAttemptResult struct {
 	truncated bool
 }
 
-func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string) (httpAttemptResult, error) {
+func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string, selectedOrigin bool) (httpAttemptResult, error) {
 	var bodyReader io.Reader = http.NoBody
 	if requestBody != "" {
 		bodyReader = strings.NewReader(requestBody)
@@ -332,7 +378,13 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
-	client, release, err := c.acquire(u.Scheme + "://" + u.Host + "/" + connectionHost)
+	key := u.Scheme + "://" + u.Host + "/" + connectionHost
+	if selectedOrigin {
+		// A separate pool and Connection: close prevent retries on a stale reused connection.
+		key = "selected-origin/" + key
+		req.Close = true
+	}
+	client, release, err := c.acquire(key)
 	if err != nil {
 		return httpAttemptResult{}, err
 	}
