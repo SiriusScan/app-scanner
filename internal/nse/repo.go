@@ -505,22 +505,17 @@ func (rm *RepoManager) ValidateRevision(ctx context.Context, commit string) erro
 	const scribeManifest = scribe.ModuleDir + "/" + scribe.ManifestFile
 	exists, err := rm.PathAtCommit(ctx, commit, scribeManifest)
 	if err != nil {
-		slog.Warn("Could not inspect Scribe manifest at fetched revision; continuing fail-open",
-			"path", scribeManifest, "commit", ShortCommit(commit), "error", err)
-		return nil
+		return fmt.Errorf("list %s at %s: %w", scribeManifest, ShortCommit(commit), err)
 	}
 	if !exists {
 		return nil
 	}
 	data, err = rm.FileAtCommit(ctx, commit, scribeManifest)
 	if err != nil {
-		slog.Warn("Could not read Scribe manifest at fetched revision; continuing fail-open",
-			"path", scribeManifest, "commit", ShortCommit(commit), "error", err)
-		return nil
+		return fmt.Errorf("read %s at %s: %w", scribeManifest, ShortCommit(commit), err)
 	}
-	if err := scribe.ValidateManifestBytes(data); err != nil {
-		slog.Warn("Scribe manifest validation warning at fetched revision; activating revision anyway",
-			"path", scribeManifest, "commit", ShortCommit(commit), "error", err)
+	if validateErr := scribe.ValidateManifestBytes(data); validateErr != nil {
+		return fmt.Errorf("parse %s at %s: %w", scribeManifest, ShortCommit(commit), validateErr)
 	}
 	return nil
 }

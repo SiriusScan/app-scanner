@@ -158,6 +158,40 @@ func TestInventoryReportRejectionKeepsLiveFindingAndProcessingCompletion(t *test
 	}
 }
 
+func TestRecordVulnerabilityResultsSkipsEmptyHostIP(t *testing.T) {
+	t.Setenv("SIRIUS_API_KEY_FILE", "")
+	t.Setenv("SIRIUS_API_KEY", "fixture-key")
+	for _, hostIP := range []string{"", "   "} {
+		t.Run("ip="+hostIP, func(t *testing.T) {
+			sm, kv, _ := testManager(t, trackedInventoryFixture("scan-empty", 1))
+			apiCalls := 0
+			sm.apiBaseURL = "http://inventory.invalid"
+			sm.apiHTTPClient = &http.Client{Transport: inventoryRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				apiCalls++
+				return nil, errors.New("API must not be called for empty host IP")
+			})}
+			var tally inventoryReportTally
+			err := sm.recordVulnerabilityResults("192.0.2.99", sirius.Host{IP: hostIP}, "nmap", &tally)
+			if err != nil {
+				t.Fatalf("recordVulnerabilityResults returned error: %v", err)
+			}
+			if apiCalls != 0 {
+				t.Fatalf("expected 0 API calls for empty host IP, got %d", apiCalls)
+			}
+			if tally != (inventoryReportTally{}) {
+				t.Fatalf("expected zero inventory report attempts, got %+v", tally)
+			}
+			scan := readTestScan(t, kv)
+			if len(scan.Hosts) != 0 {
+				t.Fatalf("expected no empty host inserted into scan.Hosts, got %+v", scan.Hosts)
+			}
+			if len(scan.Vulnerabilities) != 0 {
+				t.Fatalf("expected no vulnerabilities inserted, got %+v", scan.Vulnerabilities)
+			}
+		})
+	}
+}
+
 func TestInventoryReportDeltasSurviveCASRetryAndParallelCompletion(t *testing.T) {
 	sm, kv, _ := testManager(t, trackedInventoryFixture("scan-a", 3))
 	conflict := &contendedStore{fakeKVStore: kv, beforeCAS: func() {

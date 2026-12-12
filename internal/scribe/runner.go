@@ -22,7 +22,7 @@ const (
 	scribeModulePath = "github.com/SiriusScan/scribe"
 	// fallbackEngineVersion is the pinned go.mod version, used when build
 	// info is unavailable (for example in some test binaries).
-	fallbackEngineVersion = "v1.140.0"
+	fallbackEngineVersion = "v1.141.1"
 	maxReportedFailures   = 16
 )
 
@@ -318,8 +318,7 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 			return nil, summary, err
 		}
 		byID[module.ID] = module
-		// Fail open on capability grants: grant every registered scanner
-		// capability so an incomplete manifest never blocks a module from running.
+		// The allow-list is never nil: nil would grant every registered name.
 		grants := grantCapabilities(module.Capabilities, r.functions)
 		for _, target := range targets {
 			tasks = append(tasks, sdk.Task{

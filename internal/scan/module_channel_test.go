@@ -113,14 +113,12 @@ func TestModuleCycleValidatesBeforeActivating(t *testing.T) {
 	if body, _ := os.ReadFile(filepath.Join(f.clone, "scripts", "one.nse")); string(body) != "-- one v1\n" {
 		t.Fatalf("working tree changed: %q", body)
 	}
-	// A broken Scribe manifest warns and still activates the revision so NSE
-	// script updates are never blocked by Scribe catalog syntax issues.
+	// Nor is one whose Scribe manifest does not parse.
 	badScribe := f.commit(map[string]string{"manifest.json": validRootManifest, "scribe/manifest.json": "not json"})
-	_ = mc.runCycle(context.Background(), cyclePeriod)
-	if head() != badScribe {
-		t.Fatalf("broken scribe manifest should fail open and activate: head=%s want %s", head(), badScribe)
+	if err = mc.runCycle(context.Background(), cyclePeriod); err == nil || !strings.Contains(err.Error(), "scribe/manifest.json") || head() != first {
+		t.Fatalf("broken scribe manifest: err=%v head=%s", err, head())
 	}
-	// The next good revision also activates, with audit lines of full SHAs.
+	// The next good revision activates, with one audit line of full SHAs.
 	good := f.commit(map[string]string{"scribe/manifest.json": `{"schema_version":1,"modules":{}}`})
 	_ = mc.runCycle(context.Background(), cyclePeriod)
 	if head() != good {
@@ -130,12 +128,14 @@ func TestModuleCycleValidatesBeforeActivating(t *testing.T) {
 		t.Fatalf("ModuleRepoCommit = %s", full)
 	}
 	out := logs.String()
-	if strings.Count(out, "Module repository revision activated") != 2 ||
+	if strings.Count(out, "Module repository revision activated") != 1 ||
 		!strings.Contains(out, "old_commit="+first) || !strings.Contains(out, "new_commit="+good) {
-		t.Fatalf("audit line missing:\n%s", out)
+		t.Fatalf("audit line missing or repeated:\n%s", out)
 	}
-	if !strings.Contains(out, "fetched_commit="+broken) {
-		t.Fatalf("rejection of %s not logged", broken)
+	for _, rejected := range []string{broken, badScribe} {
+		if !strings.Contains(out, "fetched_commit="+rejected) {
+			t.Fatalf("rejection of %s not logged", rejected)
+		}
 	}
 }
 

@@ -269,15 +269,19 @@ func TestRegistryAndGrants(t *testing.T) {
 	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}
-	for _, requested := range [][]string{
-		nil,
-		{},
-		{"http.post", "udp.exchange"},
-		{"tcp.exchange", "http.get", "unknown.cap"},
+	for _, tc := range []struct {
+		requested []string
+		want      []string
+	}{
+		{nil, []string{}},
+		{[]string{}, []string{}},
+		{[]string{"unknown.cap", "exec.shell"}, []string{}},
+		{[]string{"http.post", "udp.exchange"}, []string{"http.post", "udp.exchange"}},
+		{[]string{" tcp.exchange ", "http.get", "http.get", "unknown.cap"}, []string{"http.get", "tcp.exchange"}},
 	} {
-		got := grantCapabilities(requested, functions)
-		if !slices.Equal(got, wantAll) {
-			t.Errorf("grant(%v) = %#v, want %v", requested, got, wantAll)
+		got := grantCapabilities(tc.requested, functions)
+		if got == nil || !slices.Equal(got, tc.want) {
+			t.Errorf("grant(%v) = %#v, want %#v", tc.requested, got, tc.want)
 		}
 	}
 }

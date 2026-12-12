@@ -519,13 +519,17 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 	}
 }
 
-// grantCapabilities returns all registered scanner capabilities so an
-// incomplete or missing manifest capabilities list never blocks a module from
-// running. Unregistered names are still reported via unsupportedCapabilities.
-func grantCapabilities(_ []string, registered map[string]sdk.Function) []string {
-	granted := make([]string, 0, len(registered))
-	for name := range registered {
-		granted = append(granted, name)
+// grantCapabilities intersects a module's declared capabilities with the
+// registry. The result is never nil: nil would grant every registered name.
+func grantCapabilities(requested []string, registered map[string]sdk.Function) []string {
+	granted := []string{}
+	seen := map[string]bool{}
+	for _, name := range requested {
+		name = strings.TrimSpace(name)
+		if _, ok := registered[name]; ok && !seen[name] {
+			seen[name] = true
+			granted = append(granted, name)
+		}
 	}
 	sort.Strings(granted)
 	return granted

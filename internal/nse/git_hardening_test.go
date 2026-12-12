@@ -195,12 +195,15 @@ func TestUppercaseCommitPinUsesLocalObject(t *testing.T) {
 	}
 }
 
-func TestUpdateWarnsAndActivatesOnScribeManifestIssues(t *testing.T) {
+func TestUpdateRejectsUnsupportedScribeManifest(t *testing.T) {
 	for _, tc := range []struct{ name, content string }{
+		{"corrupt_json", `{not json`},
 		{"schema", `{"schema_version":2,"modules":{}}`},
 		{"name", `{"schema_version":1,"name":17,"modules":{}}`},
+		{"version", `{"schema_version":1,"version":17,"modules":{}}`},
 		{"modules", `{"schema_version":1,"modules":[]}`},
 		{"object", `null`},
+		{"size", `{"schema_version":1,"modules":{}}` + strings.Repeat(" ", 8<<20)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGitFixture(t)
@@ -208,11 +211,12 @@ func TestUpdateWarnsAndActivatesOnScribeManifestIssues(t *testing.T) {
 				t.Fatal(err)
 			}
 			runGitT(t, f.upstream, "add", "-A")
-			runGitT(t, f.upstream, "commit", "-qm", "scribe catalog change")
+			runGitT(t, f.upstream, "commit", "-qm", "invalid catalog")
 			rm := f.manager(t)
 			result, err := rm.Update(context.Background())
-			if err != nil || !result.Changed {
-				t.Fatalf("Scribe manifest warning should fail open and activate revision: %+v, %v", result, err)
+			if err == nil || !strings.Contains(err.Error(), "scribe/manifest.json") || result.Changed ||
+				runGitT(t, f.clone, "rev-parse", "HEAD") != f.oldCommit {
+				t.Fatalf("invalid Scribe manifest activated: %+v, %v", result, err)
 			}
 		})
 	}

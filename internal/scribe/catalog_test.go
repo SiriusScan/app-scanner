@@ -33,16 +33,25 @@ func TestCatalogLoadsValidModules(t *testing.T) {
 	}
 }
 
-func TestCatalogFailsOpenOnMetadataWhileBlockingTraversal(t *testing.T) {
+func TestCatalogEnforcesSHA256AndPathSecurity(t *testing.T) {
 	repo := newFixtureRepo(t)
 	repo.add("good", neutralModule, nil)
 
-	// Fail-open metadata mismatches: warn and load anyway.
+	// Fail closed on missing, malformed, mismatched, or tampered sha256.
 	repo.add("badsha", neutralModule, map[string]any{"sha256": strings.Repeat("0", 64)})
+	repo.add("missingsha", neutralModule, map[string]any{"sha256": ""})
+	repo.add("shortsha", neutralModule, map[string]any{"sha256": "deadbeef"})
+	repo.add("nonhexsha", neutralModule, map[string]any{"sha256": strings.Repeat("z", 64)})
+	repo.add("tampered", neutralModule, nil)
+	if err := os.WriteFile(filepath.Join(repo.base, "scribe", "tampered.lua"), []byte(neutralModule+"\n-- modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-integrity metadata mismatches still warn and load when SHA-256 matches.
 	repo.add("mismatch", neutralModule, map[string]any{"id": "other"})
 	repo.add("nse-dialect", neutralModule, map[string]any{"dialect": "nse"})
 	repo.add("future-api", neutralModule, map[string]any{"min_api_version": 2})
-	// Symlinked module file: follow with warning.
+	// Symlinked module file: follow with warning when SHA-256 matches.
 	repo.add("linktarget", neutralModule, nil)
 	if err := os.Symlink(filepath.Join(repo.base, "scribe", "linktarget.lua"), filepath.Join(repo.base, "scribe", "symlinked.lua")); err != nil {
 		t.Fatal(err)
@@ -50,7 +59,7 @@ func TestCatalogFailsOpenOnMetadataWhileBlockingTraversal(t *testing.T) {
 	repo.add("symlinked-entry", neutralModule, map[string]any{"path": "scribe/symlinked.lua"})
 	delete(repo.entries, "linktarget")
 
-	// Traversal, missing files, bad IDs, and oversize files are still skipped individually.
+	// Traversal, missing files, bad IDs, and oversize files are skipped individually.
 	outside := filepath.Join(repo.base, "outside.lua")
 	if err := os.WriteFile(outside, []byte(neutralModule), 0o644); err != nil {
 		t.Fatal(err)
@@ -65,9 +74,14 @@ func TestCatalogFailsOpenOnMetadataWhileBlockingTraversal(t *testing.T) {
 	repo.add("missing", neutralModule, map[string]any{"path": "scribe/nope.lua"})
 
 	c := repo.catalog(nil)
-	want := []string{"badsha", "future-api", "good", "mismatch", "nse-dialect", "symlinked-entry"}
+	want := []string{"future-api", "good", "mismatch", "nse-dialect", "symlinked-entry"}
 	if got := moduleIDs(c); !slices.Equal(got, want) {
 		t.Fatalf("modules = %v, want %v", got, want)
+	}
+	for _, rejected := range []string{"badsha", "missingsha", "shortsha", "nonhexsha", "tampered"} {
+		if _, ok := c.Lookup(rejected); ok {
+			t.Fatalf("module %q with invalid or mismatched sha256 must not load", rejected)
+		}
 	}
 }
 
@@ -81,12 +95,12 @@ func TestCatalogDefaultDialectIsSirius(t *testing.T) {
 	}
 }
 
-func TestCatalogUnknownSchemaAndFallbackDirectoryScan(t *testing.T) {
+func TestCatalogUnknownSchemaMissingOrCorruptManifestLoadsNoModules(t *testing.T) {
 	repo := newFixtureRepo(t)
 	repo.add("alpha", neutralModule, nil)
 	repo.schema = 2
-	if got := moduleIDs(repo.catalog(nil)); !slices.Equal(got, []string{"alpha"}) {
-		t.Fatalf("unknown schema should fail open and load modules, got %v", got)
+	if got := moduleIDs(repo.catalog(nil)); len(got) != 0 {
+		t.Fatalf("unknown schema must fail closed and load no modules, got %v", got)
 	}
 
 	empty := NewCatalog(t.TempDir(), nil)
@@ -99,8 +113,8 @@ func TestCatalogUnknownSchemaAndFallbackDirectoryScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewCatalog(noManifest.base, nil)
-	if err := c.Refresh(context.Background()); err != nil || !slices.Equal(moduleIDs(c), []string{"direct"}) {
-		t.Fatalf("missing manifest should fall back to scanning scribe/*.lua: err=%v modules=%v", err, moduleIDs(c))
+	if err := c.Refresh(context.Background()); err != nil || len(c.Modules()) != 0 {
+		t.Fatalf("missing manifest must not load unmanifested lua files: err=%v modules=%v", err, moduleIDs(c))
 	}
 
 	corrupt := newFixtureRepo(t)
@@ -111,8 +125,8 @@ func TestCatalogUnknownSchemaAndFallbackDirectoryScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	c = NewCatalog(corrupt.base, nil)
-	if err := c.Refresh(context.Background()); err != nil || !slices.Equal(moduleIDs(c), []string{"rescued"}) {
-		t.Fatalf("corrupt manifest should fall back to scanning scribe/*.lua: err=%v modules=%v", err, moduleIDs(c))
+	if err := c.Refresh(context.Background()); err != nil || len(c.Modules()) != 0 {
+		t.Fatalf("corrupt manifest must fail closed and not load unmanifested lua files: err=%v modules=%v", err, moduleIDs(c))
 	}
 }
 

@@ -153,11 +153,11 @@ func TestRunForHostLimitsAndGrantsDoNotFailTheRun(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Fatalf("infinite loop was not cut off (%s)", elapsed)
 	}
-	if summary.Failed != 1 || summary.Completed != 2 || len(records) != 1 {
+	if summary.Failed != 2 || summary.Completed != 1 || len(records) != 1 {
 		t.Fatalf("summary=%+v records=%+v", summary, records)
 	}
 	joined := strings.Join(summary.Failures, "\n")
-	if !strings.Contains(joined, "loop-fixture") {
+	if !strings.Contains(joined, "loop-fixture") || !strings.Contains(joined, "undeclared-fixture") || !strings.Contains(joined, "denied") {
 		t.Fatalf("failures = %v", summary.Failures)
 	}
 }

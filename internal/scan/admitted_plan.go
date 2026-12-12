@@ -292,13 +292,31 @@ func resolveNSESelection(templateID string, entries []string, includeDefaults bo
 			dropped = append(dropped, entry)
 			continue
 		}
+		if blocked, reason := nse.IsBlacklisted(name); blocked {
+			if !seen[name] {
+				seen[name] = true
+				slog.Warn("dropping blacklisted NSE script from scan plan", "template_id", templateID, "script", name, "reason", reason)
+				dropped = append(dropped, name)
+			}
+			continue
+		}
 		if !seen[name] {
 			seen[name] = true
 			selection = append(selection, name)
 		}
 	}
 	if includeDefaults {
-		selection = nse.AppendUniqueScripts(selection, nse.LoadDefaultNSEScripts(basePath)...)
+		for _, name := range nse.LoadDefaultNSEScripts(basePath) {
+			if blocked, reason := nse.IsBlacklisted(name); blocked {
+				if !seen[name] {
+					seen[name] = true
+					slog.Warn("dropping blacklisted default NSE script from scan plan", "template_id", templateID, "script", name, "reason", reason)
+					dropped = append(dropped, name)
+				}
+				continue
+			}
+			selection = nse.AppendUniqueScripts(selection, name)
+		}
 	}
 	return selection, dropped
 }

@@ -1,9 +1,12 @@
 package nmap
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/SiriusScan/app-scanner/internal/nse"
 )
 
 // Fixture outputs follow the layout of nmap's vulns library; the CVE ids are
@@ -129,14 +132,22 @@ func TestScriptArgs(t *testing.T) {
 }
 
 func TestNmapScriptRulesKeepOnlySingleScriptNames(t *testing.T) {
-	nmapFixtureScripts(t, "fixture-a", "fixture-b", "fixture+c", "fixture..v2", "safe")
+	base := nmapFixtureScripts(t, "fixture-a", "fixture-b", "fixture+c", "fixture..v2", "safe", "ssh-hostkey")
+	scriptsDir := nse.ScriptsDir(base)
 	got := nmapScriptRules([]string{
 		"fixture-a", "scribe:module-one", " ", "SCRIBE:module-two", "fixture-b.nse", "sirius:defaults",
 		"a,b", "default and safe", "(vuln or auth)", "--script-args=x", "-oN", "../x", "dir/x", "x y",
-		strings.Repeat("a", 129), "fixture+c", "fixture..v2", "safe", "fixture-a.nse.nse", "fixture-absent",
+		strings.Repeat("a", 129), "fixture+c", "fixture..v2", "safe", "ssh-hostkey", "fixture-a.nse.nse", "fixture-absent",
 	})
-	if !slices.Equal(got, []string{"fixture-a.nse", "fixture-b.nse", "fixture+c.nse", "fixture..v2.nse", "safe.nse"}) {
-		t.Fatalf("nmapScriptRules = %q", got)
+	want := []string{
+		filepath.Join(scriptsDir, "fixture-a.nse"),
+		filepath.Join(scriptsDir, "fixture-b.nse"),
+		filepath.Join(scriptsDir, "fixture+c.nse"),
+		filepath.Join(scriptsDir, "fixture..v2.nse"),
+		filepath.Join(scriptsDir, "safe.nse"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("nmapScriptRules = %q, want %q", got, want)
 	}
 }
 

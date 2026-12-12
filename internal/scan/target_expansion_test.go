@@ -1,6 +1,9 @@
 package scan
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestExpandCIDRAddressLimit(t *testing.T) {
 	for _, cidr := range []string{
@@ -40,6 +43,32 @@ func TestExpandCIDRBoundedNetworks(t *testing.T) {
 			}
 			if ips[0] != tt.first || ips[len(ips)-1] != tt.last {
 				t.Fatalf("got endpoints %q and %q; want %q and %q", ips[0], ips[len(ips)-1], tt.first, tt.last)
+			}
+		})
+	}
+}
+
+func TestExpandCIDRSingleHostAndPointToPoint(t *testing.T) {
+	tests := []struct {
+		cidr string
+		want []string
+	}{
+		{"192.0.2.5/32", []string{"192.0.2.5"}},
+		{"192.0.2.4/31", []string{"192.0.2.4", "192.0.2.5"}},
+		{"192.0.2.5/31", []string{"192.0.2.4", "192.0.2.5"}},
+		{"192.0.2.4/30", []string{"192.0.2.5", "192.0.2.6"}},
+		{"2001:db8::1/128", []string{"2001:db8::1"}},
+		{"2001:db8::/127", []string{"2001:db8::", "2001:db8::1"}},
+		{"2001:db8::1/127", []string{"2001:db8::", "2001:db8::1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.cidr, func(t *testing.T) {
+			got, err := expandCIDR(tt.cidr)
+			if err != nil {
+				t.Fatalf("expandCIDR(%q) unexpected error: %v", tt.cidr, err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("expandCIDR(%q) = %v, want %v", tt.cidr, got, tt.want)
 			}
 		})
 	}

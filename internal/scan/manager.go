@@ -970,6 +970,16 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 }
 
 func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.Host, toolName string, reports *inventoryReportTally) error {
+	// Guard: skip persistence and host merging when the tool returned an empty
+	// host result (e.g., Nmap XML with no hosts for an unreachable target),
+	// matching runEnumeration.
+	if strings.TrimSpace(vulnResults.IP) == "" {
+		slog.Warn("Skipping vulnerability result persistence for empty host IP",
+			"scan_id", sm.currentScanID,
+			"target_ip", ip,
+			"tool", toolName)
+		return nil
+	}
 
 	// Submit host data using the new source-aware API. If submission fails
 	// we degrade gracefully and continue the rest of the scan; the KV-store

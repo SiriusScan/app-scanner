@@ -4,19 +4,30 @@ package nmap
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/xml"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/SiriusScan/app-scanner/internal/nse"
 	"github.com/SiriusScan/go-api/sirius"
 	"github.com/lair-framework/go-nmap"
+)
+
+//go:embed args/args.txt
+var embeddedArgsTxt []byte
+
+var (
+	embeddedArgsMu   sync.Mutex
+	embeddedArgsPath string
 )
 
 // ScanConfig holds configuration for the Nmap scan
@@ -102,29 +113,9 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	}
 	scriptFlag := strings.Join(nmapScriptRules(candidates), ",")
 
-	// Potential script args file locations
-	argsFilePaths := []string{
-		filepath.Join(nse.ScriptsDir(nse.NSEBasePath), "args.txt"), // sirius-scripts (nse/) or legacy (scripts/) layout
-		filepath.Join(nse.NSEBasePath, "nse", "args.txt"),          // explicit sirius-scripts layout
-		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"),      // legacy layout
-		"/app-scanner/modules/nmap/args/args.txt",                  // Docker app-scanner path (production)
-		"/app-scanner-src/modules/nmap/args/args.txt",              // Docker app-scanner-src path (development)
-		"modules/nmap/args/args.txt",                               // Local path (relative to working directory)
-	}
-
-	// Find the first args file that exists
 	var argsFilePath string
-	for _, path := range argsFilePaths {
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			// Nmap resolves relative script paths against its data directory,
-			// not necessarily the scanner's working directory.
-			argsFilePath, err = filepath.Abs(path)
-			if err != nil {
-				slog.Warn("could not resolve script arguments path; continuing without args file", "path", path, "error", err)
-				argsFilePath = ""
-			}
-			break
-		}
+	if strings.TrimSpace(scriptFlag) != "" {
+		argsFilePath = resolveArgsFilePath()
 	}
 
 	// Build Nmap command with dynamic script selection
@@ -132,6 +123,9 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 		"-T4", // Timing template (higher is faster)
 		"-sV", // Version detection
 		"-Pn", // Skip host discovery - never miss firewalled targets
+	}
+	if ip := net.ParseIP(strings.TrimSpace(config.Target)); ip != nil && ip.To4() == nil {
+		baseArgs = append(baseArgs, "-6")
 	}
 
 	if config.PortRange != "" {
@@ -212,6 +206,79 @@ func executeNmapWithConfig(config ScanConfig) (string, error) {
 	return stdoutStr, nil
 }
 
+// defaultArgsFilePaths returns the ordered on-disk locations searched for
+// Nmap's --script-args-file before falling back to the embedded args.txt.
+func defaultArgsFilePaths() []string {
+	return []string{
+		filepath.Join(nse.ScriptsDir(nse.NSEBasePath), "args.txt"), // sirius-scripts (nse/) or legacy (scripts/) layout
+		filepath.Join(nse.NSEBasePath, "nse", "args.txt"),          // explicit sirius-scripts layout
+		filepath.Join(nse.NSEBasePath, "scripts", "args.txt"),      // legacy layout
+		"/app-scanner/modules/nmap/args/args.txt",                  // Docker app-scanner path (production)
+		"/app-scanner-src/modules/nmap/args/args.txt",              // Docker app-scanner-src path (development)
+		"modules/nmap/args/args.txt",                               // Local path (relative to working directory)
+	}
+}
+
+func resolveArgsFilePath() string {
+	return resolveArgsFilePathFrom(defaultArgsFilePaths())
+}
+
+func resolveArgsFilePathFrom(candidates []string) string {
+	for _, path := range candidates {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			// Nmap resolves relative script paths against its data directory,
+			// not necessarily the scanner's working directory.
+			absPath, absErr := filepath.Abs(path)
+			if absErr != nil {
+				slog.Warn("could not resolve script arguments path; continuing without args file", "path", path, "error", absErr)
+				return ""
+			}
+			return absPath
+		}
+	}
+	fallback, err := materializeEmbeddedArgsFile()
+	if err != nil {
+		slog.Warn("could not materialize embedded script arguments file; continuing without args file", "error", err)
+		return ""
+	}
+	return fallback
+}
+
+func materializeEmbeddedArgsFile() (string, error) {
+	if len(embeddedArgsTxt) == 0 {
+		return "", nil
+	}
+	embeddedArgsMu.Lock()
+	defer embeddedArgsMu.Unlock()
+	if embeddedArgsPath != "" {
+		if info, statErr := os.Stat(embeddedArgsPath); statErr == nil && !info.IsDir() {
+			return embeddedArgsPath, nil
+		}
+		embeddedArgsPath = ""
+	}
+	f, err := os.CreateTemp("", "sirius-nmap-args-*.txt")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, writeErr := f.Write(embeddedArgsTxt); writeErr != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", writeErr
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		_ = os.Remove(name)
+		return "", closeErr
+	}
+	absPath, err := filepath.Abs(name)
+	if err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	embeddedArgsPath = absPath
+	return embeddedArgsPath, nil
+}
+
 // scriptArgs returns the NSE arguments for nmap. An empty rule list adds no
 // --script flag at all (service detection only); it never means every script.
 func scriptArgs(scriptFlag, argsFilePath string) []string {
@@ -225,14 +292,30 @@ func scriptArgs(scriptFlag, argsFilePath string) []string {
 	return args
 }
 
-// nmapScriptRules verifies each candidate against the current module tree.
-// The .nse suffix makes each name a filename in Nmap's rule parser.
+// nmapScriptRules verifies each candidate against the current module tree and
+// resolves it to the full script path under nse.ScriptsDir(nse.NSEBasePath)
+// when present so overriding NSE_BASE_PATH works without relying solely on
+// Nmap's default scripts directory symlink.
 func nmapScriptRules(list []string) []string {
+	scriptsDir := nse.ScriptsDir(nse.NSEBasePath)
 	rules := make([]string, 0, len(list))
 	for _, entry := range list {
 		name, err := nse.ResolveScriptEntry(nse.NSEBasePath, entry)
 		if err != nil {
 			slog.Warn("dropping NSE entry at execution", "entry", entry, "error", err)
+			continue
+		}
+		if blocked, reason := nse.IsBlacklisted(name); blocked {
+			slog.Warn("dropping blacklisted NSE script at execution", "script", name, "reason", reason)
+			continue
+		}
+		fullPath := filepath.Join(scriptsDir, name+".nse")
+		if info, statErr := os.Stat(fullPath); statErr == nil && info.Mode().IsRegular() {
+			if absPath, absErr := filepath.Abs(fullPath); absErr == nil {
+				rules = append(rules, absPath)
+				continue
+			}
+			rules = append(rules, fullPath)
 			continue
 		}
 		rules = append(rules, name+".nse")

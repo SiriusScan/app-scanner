@@ -300,3 +300,40 @@ func TestInitializeSystemTemplatesUpdatesExistingInstalls(t *testing.T) {
 		t.Fatal("DeleteTemplate removed a system template")
 	}
 }
+
+func TestResolveNSESelectionFiltersBlacklistedScripts(t *testing.T) {
+	base := useModuleRepo(t, "ssh-hostkey", "ssh-brute", "ssh-auth-methods", "sshv1", "http-brute", "http-title")
+	writeModuleDefaults(t, base, "ssh-hostkey", "http-title")
+
+	t.Run("explicit blacklisted script is dropped", func(t *testing.T) {
+		selected, dropped := resolveNSESelection("profile", []string{"ssh-hostkey", "sshv1"}, false, base)
+		if !slices.Equal(selected, []string{"sshv1"}) {
+			t.Fatalf("selected = %q, want [sshv1]", selected)
+		}
+		if !slices.Equal(dropped, []string{"ssh-hostkey"}) {
+			t.Fatalf("dropped = %q, want [ssh-hostkey]", dropped)
+		}
+	})
+
+	t.Run("glob expansion drops blacklisted matches", func(t *testing.T) {
+		selected, dropped := resolveNSESelection("profile", []string{"ssh-*"}, false, base)
+		if !slices.Equal(selected, []string{"ssh-auth-methods"}) {
+			t.Fatalf("selected = %q, want [ssh-auth-methods]", selected)
+		}
+		for _, blocked := range []string{"ssh-brute", "ssh-hostkey"} {
+			if !slices.Contains(dropped, blocked) {
+				t.Fatalf("expected %q in dropped, got %q", blocked, dropped)
+			}
+		}
+	})
+
+	t.Run("blacklisted default script is dropped", func(t *testing.T) {
+		selected, dropped := resolveNSESelection("profile", []string{"sshv1"}, true, base)
+		if !slices.Equal(selected, []string{"sshv1", "http-title"}) {
+			t.Fatalf("selected = %q, want [sshv1 http-title]", selected)
+		}
+		if !slices.Equal(dropped, []string{"ssh-hostkey"}) {
+			t.Fatalf("dropped = %q, want [ssh-hostkey]", dropped)
+		}
+	})
+}

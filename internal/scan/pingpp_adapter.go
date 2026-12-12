@@ -99,8 +99,8 @@ func (a *PingPlusPlusAdapter) FingerprintWithContext(ctx context.Context, target
 		return FingerprintResult{}, fmt.Errorf("fingerprint cancelled before starting: %w", ctx.Err())
 	}
 
-	// Call ping++ strategy
-	pingResult, err := a.strategy.Fingerprint(target)
+	// Call ping++ strategy with context so cancellation/deadlines propagate into probes.
+	pingResult, err := a.strategy.FingerprintWithContext(ctx, target)
 	if err != nil {
 		return FingerprintResult{}, err
 	}

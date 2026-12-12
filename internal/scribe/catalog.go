@@ -148,8 +148,7 @@ func parseManifest(data []byte) (manifestFile, error) {
 		return manifest, err
 	}
 	if manifest.SchemaVersion != ManifestSchemaVersion {
-		slog.Warn("Unexpected Scribe manifest schema_version; loading modules anyway",
-			"schema_version", manifest.SchemaVersion, "expected", ManifestSchemaVersion)
+		return manifest, fmt.Errorf("unsupported manifest schema version %d", manifest.SchemaVersion)
 	}
 	return manifest, nil
 }
@@ -399,28 +398,25 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 	}
 	manifestInfo, err := os.Stat(manifestPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		c.loadDirectoryFallback(dir, &snap)
+		slog.Warn("Scribe manifest is missing; no modules loaded", "path", manifestPath)
 		return snap, nil
 	}
 	if err != nil || !manifestInfo.Mode().IsRegular() {
-		slog.Warn("Scribe manifest is unreadable or not a regular file; falling back to directory scan", "path", manifestPath, "error", err)
-		c.loadDirectoryFallback(dir, &snap)
+		slog.Error("Scribe manifest is unreadable or not a regular file; no modules loaded", "path", manifestPath, "error", err)
 		return snap, nil
 	}
 	data, err := readBounded(manifestPath, maxManifestBytes)
 	if errors.Is(err, fs.ErrNotExist) {
-		c.loadDirectoryFallback(dir, &snap)
+		slog.Warn("Scribe manifest is missing; no modules loaded", "path", manifestPath)
 		return snap, nil
 	}
 	if err != nil {
-		slog.Warn("Scribe manifest unreadable; falling back to directory scan", "error", err)
-		c.loadDirectoryFallback(dir, &snap)
+		slog.Error("Scribe manifest unreadable; no modules loaded", "path", manifestPath, "error", err)
 		return snap, nil
 	}
 	manifest, err := parseManifest(data)
 	if err != nil {
-		slog.Warn("Invalid Scribe manifest; falling back to directory scan", "error", err)
-		c.loadDirectoryFallback(dir, &snap)
+		slog.Error("Invalid Scribe manifest; no modules loaded", "path", manifestPath, "error", err)
 		return snap, nil
 	}
 	snap.name, snap.version = manifest.Name, manifest.Version
@@ -435,47 +431,6 @@ func (c *Catalog) load() (catalogSnapshot, error) {
 	}
 	sort.Strings(snap.ids)
 	return snap, nil
-}
-
-// loadDirectoryFallback loads any scribe/*.lua files directly when manifest.json
-// is missing or corrupt so modules on disk are never silently lost.
-func (c *Catalog) loadDirectoryFallback(dir string, snap *catalogSnapshot) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, item := range entries {
-		name := item.Name()
-		if !strings.HasSuffix(name, ".lua") || name == ".lua" {
-			continue
-		}
-		id := strings.TrimSuffix(name, ".lua")
-		if !moduleIDPattern.MatchString(id) {
-			slog.Warn("Skipping unlisted Scribe file with non-standard name", "file", name)
-			continue
-		}
-		fullPath := filepath.Join(dir, name)
-		source, readErr := readModuleFile(fullPath)
-		if readErr != nil {
-			slog.Warn("Skipping unreadable Scribe module during fallback scan", "id", id, "error", readErr)
-			continue
-		}
-		sum := sha256.Sum256(source)
-		entry := ManifestEntry{
-			ID:      id,
-			Path:    ModuleDir + "/" + name,
-			SHA256:  hex.EncodeToString(sum[:]),
-			Dialect: dialectSirius,
-			Title:   id,
-		}
-		raw, _ := json.Marshal(entry)
-		snap.modules[id] = &Module{ManifestEntry: entry, Source: source, raw: raw}
-		snap.ids = append(snap.ids, id)
-	}
-	if len(snap.ids) > 0 {
-		slog.Warn("Loaded Scribe modules directly from directory without valid manifest", "count", len(snap.ids))
-	}
-	sort.Strings(snap.ids)
 }
 
 func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Module, reason string) {
@@ -527,18 +482,23 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	if err != nil {
 		return nil, err.Error()
 	}
+	entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+	if len(entry.SHA256) != sha256.Size*2 {
+		slog.Error("Rejecting Scribe module with missing or malformed sha256",
+			"id", key, "manifest_sha256", entry.SHA256)
+		return nil, "missing or malformed sha256"
+	}
+	if _, decErr := hex.DecodeString(entry.SHA256); decErr != nil {
+		slog.Error("Rejecting Scribe module with malformed sha256",
+			"id", key, "manifest_sha256", entry.SHA256)
+		return nil, "missing or malformed sha256"
+	}
 	sum := sha256.Sum256(source)
 	actualSHA := hex.EncodeToString(sum[:])
-	entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
-	if entry.SHA256 == "" || len(entry.SHA256) != sha256.Size*2 {
-		slog.Warn("Scribe module missing or malformed sha256; loading with computed digest", "id", key, "computed_sha256", actualSHA)
-		entry.SHA256 = actualSHA
-		entry.PolicyArgs = nil
-	} else if entry.SHA256 != actualSHA {
-		slog.Warn("Scribe module sha256 mismatch; loading anyway with computed digest",
+	if entry.SHA256 != actualSHA {
+		slog.Error("Rejecting Scribe module due to sha256 mismatch",
 			"id", key, "manifest_sha256", entry.SHA256, "actual_sha256", actualSHA)
-		entry.SHA256 = actualSHA
-		entry.PolicyArgs = nil
+		return nil, "sha256 mismatch"
 	}
 	compact := new(bytes.Buffer)
 	if err := json.Compact(compact, raw); err != nil {

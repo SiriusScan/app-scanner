@@ -135,8 +135,19 @@ func expandCIDR(cidr string) ([]string, error) {
 	// Check the host-bit count before shifting: large IPv6 networks can
 	// overflow an int and otherwise bypass the address limit entirely.
 	ones, bits := ipnet.Mask.Size()
-	if bits-ones > maxTargetHostBits {
+	hostBits := bits - ones
+	if hostBits > maxTargetHostBits {
 		return nil, fmt.Errorf("CIDR range too large: exceeds %d addresses", maxTargetAddresses)
+	}
+
+	// Single-host prefixes (/32 IPv4, /128 IPv6) contain only the host address.
+	if hostBits == 0 {
+		return []string{network.String()}, nil
+	}
+	// Point-to-point prefixes (/31 IPv4 per RFC 3021, /127 IPv6 per RFC 6164)
+	// use both addresses as valid hosts.
+	if hostBits == 1 {
+		return []string{network.String(), broadcast.String()}, nil
 	}
 
 	// Generate all IP addresses in the range

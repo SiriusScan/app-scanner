@@ -1,6 +1,8 @@
 package scan
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -171,5 +173,20 @@ func TestPingPlusPlusAdapter_DefaultsForEmptyOptions(t *testing.T) {
 	}
 	if opts.Timeout == 0 {
 		t.Errorf("Expected default timeout for empty options")
+	}
+}
+
+func TestPingPlusPlusAdapter_FingerprintWithContextCancelled(t *testing.T) {
+	adapter := NewPingPlusPlusAdapterWithOptions(FingerprintOptions{
+		ProbeTypes:  []string{"tcp"},
+		Timeout:     50 * time.Millisecond,
+		DisableICMP: true,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := adapter.FingerprintWithContext(ctx, "192.0.2.1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got %v", err)
 	}
 }
