@@ -12,6 +12,7 @@ import (
 
 	"github.com/SiriusScan/go-api/sirius"
 	sdk "github.com/SiriusScan/scribe"
+	"github.com/SiriusScan/scribe/capability/tlscap"
 	"github.com/SiriusScan/scribe/runtime/lua54"
 )
 
@@ -42,6 +43,10 @@ type Options struct {
 	// process-wide limit (DefaultMaxParallelHosts, shared by every runner in
 	// the process), which caps total VMs at that limit times Concurrency.
 	MaxParallelHosts int
+	// TLSCertOptions configures the shared tlscap.Client used for the
+	// tls.certificate_chain capability (trust roots, store label, clock, and
+	// handshake timeout). Zero Timeout inherits the runner's HTTP request budget.
+	TLSCertOptions tlscap.Options
 }
 
 // DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
@@ -144,7 +149,16 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	functions := Functions(httpClient)
+	tlsOpts := options.TLSCertOptions
+	if tlsOpts.Timeout == 0 {
+		tlsOpts.Timeout = httpTimeout
+	}
+	tlsClient, err := tlscap.New(tlsOpts)
+	if err != nil {
+		httpClient.Close()
+		return nil, fmt.Errorf("create scribe TLS certificate client: %w", err)
+	}
+	functions := FunctionsWithTLS(httpClient, tlsClient)
 	rt, err := lua54.NewNative(lua54.Options{
 		Limits:    lua54.Limits{CPU: options.CPU, Memory: options.Memory, Timeout: options.ScriptTimeout},
 		Functions: functions,
