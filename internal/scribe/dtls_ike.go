@@ -108,7 +108,13 @@ func DTLSWireProbe(ctx context.Context, target sdk.Target, args []any) (any, err
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	initialHello, err := dtlsWireBuildClientHello(0, 0, nil)
+	// RFC 6347 §4.2.1 requires the cookie retry to use the original random.
+	var clientRandom [32]byte
+	binary.BigEndian.PutUint32(clientRandom[:4], uint32(time.Now().Unix()))
+	if _, err := rand.Read(clientRandom[4:]); err != nil {
+		return nil, fmt.Errorf("dtls.wire_probe generate random: %w", err)
+	}
+	initialHello, err := dtlsWireBuildClientHello(0, 0, clientRandom, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +141,7 @@ func DTLSWireProbe(ctx context.Context, target sdk.Target, args []any) (any, err
 	cookieVerified := false
 
 	if parsed.hasHelloVerify && !parsed.hasServerHello && !parsed.hasAlert {
-		retryHello, err := dtlsWireBuildClientHello(1, 1, parsed.cookie)
+		retryHello, err := dtlsWireBuildClientHello(1, 1, clientRandom, parsed.cookie)
 		if err != nil {
 			return nil, err
 		}
@@ -235,15 +241,9 @@ func dtlsWireReadDatagram(ctx context.Context, conn net.Conn) ([]byte, bool, err
 	return buf[:n], false, nil
 }
 
-func dtlsWireBuildClientHello(recordSeq uint64, msgSeq uint16, cookie []byte) ([]byte, error) {
+func dtlsWireBuildClientHello(recordSeq uint64, msgSeq uint16, clientRandom [32]byte, cookie []byte) ([]byte, error) {
 	if len(cookie) > 255 {
 		return nil, fmt.Errorf("dtls.wire_probe cookie exceeds 255 bytes")
-	}
-
-	var randomBytes [32]byte
-	binary.BigEndian.PutUint32(randomBytes[0:4], uint32(time.Now().Unix()))
-	if _, err := rand.Read(randomBytes[4:]); err != nil {
-		return nil, fmt.Errorf("dtls.wire_probe generate random: %w", err)
 	}
 
 	// Extensions: supported_groups (secp256r1, secp384r1) + ec_point_formats (uncompressed).
@@ -290,7 +290,7 @@ func dtlsWireBuildClientHello(recordSeq uint64, msgSeq uint16, cookie []byte) ([
 	// ClientHello body (RFC 4347 §4.2).
 	binary.BigEndian.PutUint16(pkt[off:off+2], dtlsWireVersion10)
 	off += 2
-	copy(pkt[off:off+32], randomBytes[:])
+	copy(pkt[off:off+32], clientRandom[:])
 	off += 32
 	pkt[off] = 0 // session_id length = 0
 	off++

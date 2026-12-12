@@ -29,6 +29,7 @@ func TestRedisHelloWire(t *testing.T) {
 		want        bool
 	}{
 		{"fragmented", valid, true},
+		{"replica with slave role", strings.Replace(valid, "$6\r\nmaster\r\n", "$5\r\nslave\r\n", 1), true},
 		{"auth required", "-NOAUTH Authentication required.\r\n", false},
 		{"duplicate declaration", strings.Replace(valid, "$4\r\nrole\r\n", "$6\r\nserver\r\n", 1), false},
 		{"incomplete", valid[:len(valid)-1], false},

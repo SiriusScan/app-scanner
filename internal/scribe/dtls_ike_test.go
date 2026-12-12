@@ -91,19 +91,19 @@ func dtlsWireTestBuildHelloVerifyRequest(version uint16, cookie []byte) []byte {
 	return dtlsWireTestBuildRecord(dtlsWireRecordHandshake, version, 0, hs)
 }
 
-func dtlsWireTestExtractClientHelloCookie(pkt []byte) (recordVer uint16, recordSeq uint64, msgSeq uint16, clientVer uint16, cookie []byte, err error) {
+func dtlsWireTestExtractClientHello(pkt []byte) (recordVer uint16, recordSeq uint64, msgSeq uint16, clientVer uint16, random, cookie []byte, err error) {
 	if len(pkt) < dtlsWireRecordHeaderLen+dtlsWireHandshakeHeaderLen+36 {
-		return 0, 0, 0, 0, nil, fmt.Errorf("ClientHello too short: %d bytes", len(pkt))
+		return 0, 0, 0, 0, nil, nil, fmt.Errorf("ClientHello too short: %d bytes", len(pkt))
 	}
 	if pkt[0] != dtlsWireRecordHandshake {
-		return 0, 0, 0, 0, nil, fmt.Errorf("expected handshake record type 22, got %d", pkt[0])
+		return 0, 0, 0, 0, nil, nil, fmt.Errorf("expected handshake record type 22, got %d", pkt[0])
 	}
 	recordVer = binary.BigEndian.Uint16(pkt[1:3])
 	recordSeq = uint64(pkt[5])<<40 | uint64(pkt[6])<<32 | uint64(pkt[7])<<24 |
 		uint64(pkt[8])<<16 | uint64(pkt[9])<<8 | uint64(pkt[10])
 	hs := pkt[dtlsWireRecordHeaderLen:]
 	if hs[0] != dtlsWireHandshakeClientHello {
-		return 0, 0, 0, 0, nil, fmt.Errorf("expected ClientHello msg_type 1, got %d", hs[0])
+		return 0, 0, 0, 0, nil, nil, fmt.Errorf("expected ClientHello msg_type 1, got %d", hs[0])
 	}
 	msgSeq = binary.BigEndian.Uint16(hs[4:6])
 	body := hs[dtlsWireHandshakeHeaderLen:]
@@ -111,14 +111,16 @@ func dtlsWireTestExtractClientHelloCookie(pkt []byte) (recordVer uint16, recordS
 	sessLen := int(body[34])
 	cookieLenOff := 35 + sessLen
 	if cookieLenOff >= len(body) {
-		return 0, 0, 0, 0, nil, fmt.Errorf("ClientHello truncated before cookie length")
+		return 0, 0, 0, 0, nil, nil, fmt.Errorf("ClientHello truncated before cookie length")
 	}
 	cookieLen := int(body[cookieLenOff])
 	if cookieLenOff+1+cookieLen > len(body) {
-		return 0, 0, 0, 0, nil, fmt.Errorf("ClientHello truncated inside cookie")
+		return 0, 0, 0, 0, nil, nil, fmt.Errorf("ClientHello truncated inside cookie")
 	}
-	cookie = append([]byte(nil), body[cookieLenOff+1:cookieLenOff+1+cookieLen]...)
-	return recordVer, recordSeq, msgSeq, clientVer, cookie, nil
+	// Keep both fields independent of the buffer reused for the next datagram.
+	random = bytes.Clone(body[2:34])
+	cookie = bytes.Clone(body[cookieLenOff+1 : cookieLenOff+1+cookieLen])
+	return recordVer, recordSeq, msgSeq, clientVer, random, cookie, nil
 }
 
 func TestDTLSWireProbeDirectDTLS10ServerHello(t *testing.T) {
@@ -134,7 +136,7 @@ func TestDTLSWireProbeDirectDTLS10ServerHello(t *testing.T) {
 		if err != nil {
 			return
 		}
-		seenRecordVer, seenRecordSeq, seenMsgSeq, seenClientVer, seenCookie, parseErr = dtlsWireTestExtractClientHelloCookie(buf[:n])
+		seenRecordVer, seenRecordSeq, seenMsgSeq, seenClientVer, _, seenCookie, parseErr = dtlsWireTestExtractClientHello(buf[:n])
 		if parseErr != nil {
 			return
 		}
@@ -173,8 +175,9 @@ func TestDTLSWireProbeDirectDTLS10ServerHello(t *testing.T) {
 	}
 }
 
-func TestDTLSWireProbeHelloVerifyRequestRoundTrip(t *testing.T) {
-	expectedCookie := []byte("sirius-dtls-cookie-20")
+func TestDTLSWireProbePreservesClientHelloRandomOnRetry(t *testing.T) {
+	const alertIllegalParameter byte = 47
+	var initialRandom []byte
 	var retryRecordSeq uint64
 	var retryMsgSeq uint16
 	var retryCookie []byte
@@ -189,7 +192,7 @@ func TestDTLSWireProbeHelloVerifyRequestRoundTrip(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_, _, msgSeq1, _, cookie1, err := dtlsWireTestExtractClientHelloCookie(buf[:n])
+		_, _, msgSeq1, _, random, cookie1, err := dtlsWireTestExtractClientHello(buf[:n])
 		if err != nil {
 			parseErr = err
 			return
@@ -197,19 +200,24 @@ func TestDTLSWireProbeHelloVerifyRequestRoundTrip(t *testing.T) {
 		if msgSeq1 != 0 || len(cookie1) != 0 {
 			return
 		}
-		_, _ = pc.WriteTo(dtlsWireTestBuildHelloVerifyRequest(dtlsWireVersion10, expectedCookie), peer)
+		initialRandom = random
+		// The mock uses the initial ClientHello random as its cookie.
+		_, _ = pc.WriteTo(dtlsWireTestBuildHelloVerifyRequest(dtlsWireVersion10, initialRandom), peer)
 
 		// Flight 2: ClientHello with echoed cookie.
 		n, peer, err = pc.ReadFrom(buf)
 		if err != nil {
 			return
 		}
-		_, retryRecordSeq, retryMsgSeq, _, retryCookie, err = dtlsWireTestExtractClientHelloCookie(buf[:n])
+		var retryRandom []byte
+		_, retryRecordSeq, retryMsgSeq, _, retryRandom, retryCookie, err = dtlsWireTestExtractClientHello(buf[:n])
 		if err != nil {
 			parseErr = err
 			return
 		}
-		if !bytes.Equal(retryCookie, expectedCookie) {
+		if !bytes.Equal(retryRandom, initialRandom) || !bytes.Equal(retryCookie, initialRandom) {
+			alert := dtlsWireTestBuildRecord(dtlsWireRecordAlert, dtlsWireVersion10, 1, []byte{2, alertIllegalParameter})
+			_, _ = pc.WriteTo(alert, peer)
 			return
 		}
 		_, _ = pc.WriteTo(dtlsWireTestBuildServerHello(dtlsWireVersion10, 1, 1), peer)
@@ -229,8 +237,8 @@ func TestDTLSWireProbeHelloVerifyRequestRoundTrip(t *testing.T) {
 	if retryRecordSeq != 1 || retryMsgSeq != 1 {
 		t.Fatalf("expected retry recordSeq=1 msgSeq=1, got %d / %d", retryRecordSeq, retryMsgSeq)
 	}
-	if !bytes.Equal(retryCookie, expectedCookie) {
-		t.Fatalf("cookie mismatch: got %q want %q", retryCookie, expectedCookie)
+	if !bytes.Equal(retryCookie, initialRandom) {
+		t.Fatalf("cookie mismatch: got %x want %x", retryCookie, initialRandom)
 	}
 	if res["complete"] != true || res["accepted"] != true || res["cookie_verified"] != true {
 		t.Fatalf("expected complete=true accepted=true cookie_verified=true, got %#v", res)

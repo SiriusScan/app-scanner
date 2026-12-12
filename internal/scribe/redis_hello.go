@@ -85,7 +85,7 @@ func readRedisHello(stream io.Reader) (map[string]any, error) {
 	standardFields := seen["id"] && seen["mode"] && seen["modules"] &&
 		((len(seen) == 6 && mode == "sentinel") ||
 			(len(seen) == 7 && (mode == "standalone" || mode == "cluster") &&
-				(role == "master" || role == "replica")))
+				(role == "master" || role == "replica" || role == "slave")))
 	return map[string]any{
 		"server": product, "version": version, "standard_fields": standardFields,
 		"observed_at": time.Now().UTC().Format(time.RFC3339),
