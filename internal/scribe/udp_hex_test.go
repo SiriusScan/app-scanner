@@ -93,7 +93,7 @@ func TestRunnerUDPHexSingleAndSequenceExchange(t *testing.T) {
 		records, summary := runUDPRunnerFixture(t, port, "udp-hex-single-default", `
 local r = sirius.call("udp.exchange", "008082FF", nil, {encoding = "hex"})
 assert(r.data_hex == "ff828000" and r.data == nil)
-return {verdict = "unknown", data = {patch_review_candidate = true, reply_hex = r.data_hex}}
+return {verdict = "vulnerable", data = {reply_hex = r.data_hex}}
 `)
 		requireUDPFixtureCompletion(t, summary, done)
 		if len(records) != 1 {
@@ -179,7 +179,7 @@ for i, call in ipairs(cases) do
   assert(not ok and type(err) == "string" and err ~= "", "invalid UDP plan " .. i)
   checked = checked + 1
 end
-return {verdict = "unknown", data = {patch_review_candidate = true, checked = checked}}
+return {verdict = "vulnerable", data = {checked = checked}}
 `)
 	if summary.Completed != 1 || summary.Failed != 0 || len(records) != 1 {
 		t.Fatalf("summary = %+v, records = %d, want one completed task and one record", summary, len(records))

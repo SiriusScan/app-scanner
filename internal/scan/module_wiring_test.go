@@ -62,7 +62,7 @@ func writeScribeModules(t *testing.T, base string, modules map[string]scribeFixt
 
 func fixtureWidgetSource(t *testing.T) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "scribe", "testdata", "fixture-widget-review.lua"))
+	data, err := os.ReadFile(filepath.Join("..", "scribe", "testdata", "fixture-widget.lua"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestTemplateWithoutModulesNeverRunsEverything(t *testing.T) {
 // End to end: a template that lists only a Scribe module runs nmap as -sV
 // with no scripts, then the module. nmap reports the port as service "http"
 // with an ssl tunnel; the module's rule accepts it and its HTTPS request to a
-// self-signed server succeeds, so the review record is submitted.
+// self-signed server succeeds, so the confirmed record is submitted.
 func TestScribeOnlyTemplateRunsServiceDetectionThenScribeOverTLS(t *testing.T) {
 	t.Setenv("SIRIUS_API_KEY_FILE", "")
 	t.Setenv("SIRIUS_API_KEY", "test-key")
@@ -219,7 +219,7 @@ func TestScribeOnlyTemplateRunsServiceDetectionThenScribeOverTLS(t *testing.T) {
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probes.Store(r.URL.Path, r.TLS != nil)
 		w.Header().Set("X-Fixture-Widget-Channel", "legacy")
-		w.Header().Set("X-Fixture-Widget-Build", "7")
+		w.Header().Set("X-Fixture-Widget-Build", "broken-1")
 		_, _ = w.Write([]byte("<html>fixture-widget-console</html>"))
 	}))
 	defer target.Close()
@@ -242,7 +242,7 @@ func TestScribeOnlyTemplateRunsServiceDetectionThenScribeOverTLS(t *testing.T) {
 
 	base := useModuleRepo(t, "http-title")
 	writeScribeModules(t, base, map[string]scribeFixtureModule{"fixture-widget": {source: fixtureWidgetSource(t), extra: map[string]any{
-		"cve": []string{"CVE-2099-0042"}, "severity": "high", "review": map[string]any{"path": "confidence.stack.score", "min": 2},
+		"cve": []string{"CVE-2099-0042"}, "severity": "high",
 	}}})
 	catalog := scribe.NewCatalog(base, nil)
 	if err := catalog.Refresh(context.Background()); err != nil {
@@ -299,7 +299,7 @@ func TestScribeOnlyTemplateRunsServiceDetectionThenScribeOverTLS(t *testing.T) {
 		t.Fatalf("scribe submission = %+v (all %d)", scribeHost, len(submitted))
 	}
 	vuln := scribeHost.Host.Vulnerabilities[0]
-	if vuln.VID != "SIRIUS-REVIEW-CVE-2099-0042" || vuln.Metadata["service"] != "http" || vuln.Metadata["port"] != float64(port) {
+	if vuln.VID != "CVE-2099-0042" || vuln.Metadata["service"] != "http" || vuln.Metadata["port"] != float64(port) {
 		t.Fatalf("record = %+v", vuln)
 	}
 }
@@ -350,9 +350,7 @@ func TestHighRiskTemplateSelectsCuratedScriptsAndDefaultScribeModule(t *testing.
 	base := useModuleRepo(t, "rsa-vuln-roca", "smb2-security-mode", "sshv1", "ssl-dh-params", "ssl-poodle")
 	writeModuleDefaults(t, base)
 	writeScribeModules(t, base, map[string]scribeFixtureModule{
-		"cve-2026-142748": {source: idleScribeModule, defaults: true, extra: map[string]any{
-			"review": map[string]any{"path": "confidence.stack.score", "min": 1},
-		}},
+		"cve-2026-142748": {source: idleScribeModule, defaults: true},
 	})
 	catalog := scribe.NewCatalog(base, nil)
 	if err := catalog.Refresh(context.Background()); err != nil {
@@ -364,9 +362,6 @@ func TestHighRiskTemplateSelectsCuratedScriptsAndDefaultScribeModule(t *testing.
 	}
 	if !module.EnabledByDefault {
 		t.Fatal("cve-2026-142748 EnabledByDefault = false, want true")
-	}
-	if module.Review == nil || module.Review.Path != "confidence.stack.score" || module.Review.Min == nil || *module.Review.Min != 1 {
-		t.Fatalf("cve-2026-142748 Review = %+v, want Path=confidence.stack.score Min=1", module.Review)
 	}
 	plan := admit(t, Template{Type: SystemTemplate, EnabledScripts: []string{"*"}}, &scribeRuntime{catalog: catalog})
 	wantNSE := []string{"rsa-vuln-roca", "smb2-security-mode", "sshv1", "ssl-dh-params", "ssl-poodle"}

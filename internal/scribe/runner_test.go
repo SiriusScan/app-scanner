@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// reviewModule reports a patch-review candidate when the fixture build header
+// verdictModule reports a vulnerable verdict when the fixture build header
 // is present, and an inconclusive result otherwise.
-const reviewModule = `
+const verdictModule = `
 return {
   api_version = 1,
   rule = function(target, args)
@@ -22,7 +22,7 @@ return {
     local response = sirius.call("http.get", "/")
     local build = response.headers["x-fixture-build"]
     if build ~= nil then
-      return { verdict = "unknown", data = { patch_review_candidate = true, cve = "CVE-2099-0002", build = build[1], status = response.status } }
+      return { verdict = "vulnerable", data = { cve = "CVE-2099-0002", build = build[1], status = response.status } }
     end
     return { verdict = "unknown", data = { status = response.status } }
   end
@@ -70,7 +70,7 @@ func TestRunForHostEndToEnd(t *testing.T) {
 	ip, port := endpoint(t, server)
 
 	repo := newFixtureRepo(t)
-	repo.add("review-fixture", reviewModule, map[string]any{"title": "Review fixture", "cve": []string{"CVE-2099-0002"}, "enabled_by_default": true})
+	repo.add("verdict-fixture", verdictModule, map[string]any{"title": "Verdict fixture", "cve": []string{"CVE-2099-0002"}, "severity": "high", "enabled_by_default": true})
 	repo.add("finding-fixture", findingModule, map[string]any{"capabilities": []string{"http.get", "http.head"}})
 	repo.add("idle-fixture", neutralModule, nil)
 	runner := newTestRunner(t, repo.catalog(nil), Options{})
@@ -84,7 +84,7 @@ func TestRunForHostEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// finding-fixture has no rule so it attempts both TCP and UDP targets; review-fixture's rule skips UDP.
+	// finding-fixture has no rule so it attempts both TCP and UDP targets; verdict-fixture's rule skips UDP.
 	if summary.Modules != 2 || summary.Targets != 2 || summary.Tasks != 4 || summary.Completed != 2 || summary.Skipped != 1 || summary.Failed != 1 ||
 		!slices.Equal(summary.Missing, []string{"missing-fixture"}) || summary.Records != 2 {
 		t.Fatalf("summary = %+v", summary)
@@ -93,16 +93,16 @@ func TestRunForHostEndToEnd(t *testing.T) {
 	for i, r := range records {
 		byVID[r.VID] = i
 	}
-	review, ok := byVID["SIRIUS-REVIEW-CVE-2099-0002"]
+	verdictIdx, ok := byVID["CVE-2099-0002"]
 	if !ok {
-		t.Fatalf("no review record in %v", records)
+		t.Fatalf("no verdict record in %v", records)
 	}
-	rr := records[review]
-	if rr.RiskScore != 0 || rr.Confidence != 0.3 || rr.Title != "Review fixture: patch review candidate" || rr.Metadata["port"] != int(port) {
-		t.Fatalf("review record = %+v", rr)
+	vr := records[verdictIdx]
+	if vr.RiskScore != 7.5 || vr.Confidence != 0.9 || vr.Title != "Verdict fixture" || vr.Metadata["port"] != int(port) {
+		t.Fatalf("verdict record = %+v", vr)
 	}
-	if data, isMap := rr.Metadata["data"].(map[string]any); !isMap || data["build"] != "7.1" {
-		t.Fatalf("review data = %#v", rr.Metadata["data"])
+	if data, isMap := vr.Metadata["data"].(map[string]any); !isMap || data["build"] != "7.1" {
+		t.Fatalf("verdict data = %#v", vr.Metadata["data"])
 	}
 	finding, ok := byVID["SCRIBE-FINDING-FIXTURE-MARKER-EXPOSED"]
 	if !ok {
@@ -121,11 +121,11 @@ func TestRunForHostFallbackFactsUseModuleRules(t *testing.T) {
 	defer server.Close()
 	ip, port := endpoint(t, server)
 	repo := newFixtureRepo(t)
-	repo.add("review-fixture", reviewModule, nil)
+	repo.add("verdict-fixture", verdictModule, nil)
 	runner := newTestRunner(t, repo.catalog(nil), Options{})
 
 	// Enumeration-only facts: open port, no service identity.
-	records, summary, err := runner.RunForHost(context.Background(), HostFacts{IP: ip, Ports: []PortFact{{Port: int(port)}}}, Selection{IDs: []string{"scribe:review-fixture"}})
+	records, summary, err := runner.RunForHost(context.Background(), HostFacts{IP: ip, Ports: []PortFact{{Port: int(port)}}}, Selection{IDs: []string{"scribe:verdict-fixture"}})
 	if err != nil || summary.Completed != 1 || len(records) != 1 || records[0].Metadata["service"] != nil {
 		t.Fatalf("err=%v summary=%+v records=%+v", err, summary, records)
 	}
@@ -140,13 +140,13 @@ func TestRunForHostLimitsAndGrantsDoNotFailTheRun(t *testing.T) {
 	repo := newFixtureRepo(t)
 	repo.add("loop-fixture", loopModule, nil)
 	repo.add("undeclared-fixture", undeclaredCapabilityModule, map[string]any{"capabilities": []string{}})
-	repo.add("review-fixture", reviewModule, nil)
+	repo.add("verdict-fixture", verdictModule, nil)
 	runner := newTestRunner(t, repo.catalog(nil), Options{})
 
 	start := time.Now()
 	records, summary, err := runner.RunForHost(context.Background(),
 		HostFacts{IP: ip, Ports: []PortFact{{Port: int(port), Service: "http"}}},
-		Selection{IDs: []string{"loop-fixture", "undeclared-fixture", "review-fixture"}})
+		Selection{IDs: []string{"loop-fixture", "undeclared-fixture", "verdict-fixture"}})
 	if err != nil {
 		t.Fatalf("a failing module must not fail the run: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestRunForHostLimitsAndGrantsDoNotFailTheRun(t *testing.T) {
 
 func TestRunForHostWithoutSelectionOrFactsDoesNothing(t *testing.T) {
 	repo := newFixtureRepo(t)
-	repo.add("review-fixture", reviewModule, map[string]any{"enabled_by_default": true})
+	repo.add("verdict-fixture", verdictModule, map[string]any{"enabled_by_default": true})
 	runner := newTestRunner(t, repo.catalog(nil), Options{})
 	for _, tc := range []struct {
 		facts HostFacts
@@ -201,7 +201,7 @@ return {
     local ok1 = pcall(sirius.call, "http.get", "/slow")
     local ok2, r2 = pcall(sirius.call, "http.get", "/fast")
     if ok2 and r2.headers["x-fixture-build"] ~= nil then
-      return { verdict = "unknown", data = { patch_review_candidate = true, slow_ok = ok1, fast_status = r2.status } }
+      return { verdict = "vulnerable", data = { slow_ok = ok1, fast_status = r2.status } }
     end
     return { verdict = "unknown" }
   end

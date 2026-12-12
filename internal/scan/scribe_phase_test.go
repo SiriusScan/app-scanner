@@ -99,7 +99,7 @@ return {
   action = function(target, args)
     local response = sirius.call("http.get", "/")
     if response.headers["x-fixture-build"] ~= nil then
-      return { verdict = "unknown", data = { patch_review_candidate = true } }
+      return { verdict = "vulnerable" }
     end
     return { verdict = "unknown" }
   end
@@ -200,7 +200,7 @@ func TestRunScribePhaseSubmitsUnderScribeSource(t *testing.T) {
 		t.Fatalf("host = %+v", request.Host)
 	}
 	vuln := request.Host.Vulnerabilities[0]
-	if vuln.VID != "SIRIUS-REVIEW-CVE-2099-0003" || vuln.Metadata["engine"] != "scribe" || vuln.Metadata["review"] != true {
+	if vuln.VID != "CVE-2099-0003" || vuln.Metadata["engine"] != "scribe" || vuln.Metadata["verdict"] != "vulnerable" {
 		t.Fatalf("vulnerability = %+v", vuln)
 	}
 	var persisted store.ScanResult

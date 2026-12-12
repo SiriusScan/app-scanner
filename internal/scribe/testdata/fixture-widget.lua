@@ -1,6 +1,4 @@
--- Neutral test fixture. It mirrors the output shape of a manifest-driven
--- patch-review module: no findings and no patch_review_candidate flag, only
--- verdict plus data = {cve, checks, confidence = {detection, stack}, summary}.
+-- Neutral test fixture: verdict plus structured data without findings.
 -- Every name, header and marker is invented for tests.
 local HTTP_SERVICES = {
   ["http"] = true, ["https"] = true, ["http-alt"] = true,

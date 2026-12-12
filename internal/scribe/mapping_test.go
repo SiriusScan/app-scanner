@@ -46,15 +46,25 @@ func TestMapResultCases(t *testing.T) {
 		}
 		meta := first.Metadata
 		if meta["engine"] != "scribe" || meta["module_id"] != "fixture.mod" || meta["module_sha256"] != "abc123" ||
-			meta["verdict"] != "vulnerable" || meta["review"] != false || meta["port"] != 443 || meta["protocol"] != "tcp" ||
+			meta["verdict"] != "vulnerable" || meta["port"] != 443 || meta["protocol"] != "tcp" ||
 			meta["service"] != "https" || meta["service_info"] != "https (FixtureServer 1.2)" || meta["evidence"] != "seen" {
 			t.Fatalf("metadata = %v", meta)
+		}
+		if _, hasReview := meta["review"]; hasReview {
+			t.Fatalf("unexpected review key in metadata = %v", meta)
 		}
 		if refs, ok := meta["references"].([]string); !ok || refs[0] != "https://ref" {
 			t.Fatalf("references = %v", meta["references"])
 		}
-		if second.Metadata["finding_metadata"] == nil || second.Metadata["data"] == nil {
+		if second.Metadata["finding_metadata"] == nil || second.Metadata["data"] == nil || second.Metadata["related_cve"] != "CVE-2099-0001" {
 			t.Fatalf("second metadata = %v", second.Metadata)
+		}
+		if first.Metadata["related_cve"] != "CVE-2099-1234" {
+			t.Fatalf("first related_cve = %v", first.Metadata["related_cve"])
+		}
+		noCVERecords := MapResult(noCVE, completed(sdk.Vulnerable, nil, sdk.Finding{ID: "weak-config", Title: "Weak config", Severity: "low"}))
+		if len(noCVERecords) != 1 || noCVERecords[0].Metadata["related_cve"] != "" {
+			t.Fatalf("noCVE related_cve = %v", noCVERecords)
 		}
 		if first.Tags[0] != "scribe" {
 			t.Fatalf("tags = %v", first.Tags)
@@ -79,39 +89,15 @@ func TestMapResultCases(t *testing.T) {
 		}
 	})
 
-	t.Run("c: patch review candidate is one informational record", func(t *testing.T) {
-		records := MapResult(module, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true, "cve": "cve-2099-7777", "summary": "Build marker seen."}))
-		if len(records) != 1 {
-			t.Fatalf("records = %d", len(records))
-		}
-		r := records[0]
-		// The VID always comes from the manifest, never from module output.
-		if r.VID != "SIRIUS-REVIEW-CVE-2099-0001" || r.CVEID != "" || r.RiskScore != 0 || r.Severity != "informational" ||
-			r.Confidence != 0.3 || r.Title != "Fixture check: patch review candidate" ||
-			r.Description != "Neutral fixture.\n\nBuild marker seen." {
-			t.Fatalf("record = %+v", r)
-		}
-		if r.Metadata["review"] != true || r.Metadata["related_cve"] != "CVE-2099-0001" || r.Metadata["verdict"] != "unknown" {
-			t.Fatalf("metadata = %v", r.Metadata)
-		}
-		if len(r.Tags) != 2 || r.Tags[1] != "patch-review" {
-			t.Fatalf("tags = %v", r.Tags)
-		}
-		if got := MapResult(noCVE, completed(sdk.Unknown, map[string]any{"patch_review_candidate": true})); got[0].VID != "SIRIUS-REVIEW-FIXTURE.MOD" || got[0].Metadata["related_cve"] != "" || got[0].Description != "Neutral fixture." {
-			t.Fatalf("module fallback = %+v", got[0])
-		}
-	})
-
-	t.Run("d: everything else stores nothing", func(t *testing.T) {
+	t.Run("c: everything else stores nothing", func(t *testing.T) {
 		for name, result := range map[string]sdk.Result{
-			"unknown":           completed(sdk.Unknown, map[string]any{"status": int64(200)}),
-			"candidate false":   completed(sdk.Unknown, map[string]any{"patch_review_candidate": false}),
-			"candidate string":  completed(sdk.Unknown, map[string]any{"patch_review_candidate": "true"}),
-			"not vulnerable":    completed(sdk.NotVulnerable, map[string]any{"patch_review_candidate": true}),
-			"skipped":           {ScriptID: "fixture.mod", Status: sdk.Skipped, Verdict: sdk.Unknown},
-			"error":             {ScriptID: "fixture.mod", Status: sdk.Failed, Verdict: sdk.Unknown, Error: "boom"},
-			"cancelled":         {ScriptID: "fixture.mod", Status: sdk.Cancelled, Verdict: sdk.Unknown},
-			"failed w/findings": {ScriptID: "fixture.mod", Status: sdk.Failed, Output: sdk.Output{Findings: []sdk.Finding{{ID: "x"}}}},
+			"unknown":             completed(sdk.Unknown, map[string]any{"status": int64(200)}),
+			"unknown legacy flag": completed(sdk.Unknown, map[string]any{"patch_review_candidate": true, "summary": "Build marker seen."}),
+			"not vulnerable":      completed(sdk.NotVulnerable, map[string]any{"status": int64(200)}),
+			"skipped":             {ScriptID: "fixture.mod", Status: sdk.Skipped, Verdict: sdk.Unknown},
+			"error":               {ScriptID: "fixture.mod", Status: sdk.Failed, Verdict: sdk.Unknown, Error: "boom"},
+			"cancelled":           {ScriptID: "fixture.mod", Status: sdk.Cancelled, Verdict: sdk.Unknown},
+			"failed w/findings":   {ScriptID: "fixture.mod", Status: sdk.Failed, Output: sdk.Output{Findings: []sdk.Finding{{ID: "x"}}}},
 		} {
 			if records := MapResult(module, result); len(records) != 0 {
 				t.Errorf("%s produced %+v", name, records)
@@ -168,18 +154,16 @@ func TestMultiFindingDataBounds(t *testing.T) {
 	}
 }
 
-func TestPerFindingReviewMixedWithObservedSibling(t *testing.T) {
+func TestRetiredReviewFindingsAreDropped(t *testing.T) {
 	module := Module{ManifestEntry: ManifestEntry{
 		ID:          "ssh-algorithms",
 		Title:       "SSH Transport Algorithm and Host-Key Observation",
 		Description: "Evaluates live SSHv2 transport handshake offers and host key size.",
 		References:  []string{"https://terrapin-attack.com/"},
 	}}
-	// Mixed result: a confirmed observed CBC finding sets result.Verdict=vulnerable,
-	// while the Terrapin prerequisite-only finding declares review=true. The
-	// prerequisite record MUST stay a zero-risk SIRIUS-REVIEW record with
-	// confidence 0.3 and empty CVEID rather than inheriting vulnerable confidence
-	// or producing a canonical confirmed CVE-2023-48795 record.
+	// Mixed result: confirmed observed CBC finding is preserved, while retired
+	// review=true and evidence_class=affected_release findings are dropped so
+	// no synthetic SIRIUS-REVIEW or unconfirmed records are persisted.
 	mixed := completed(sdk.Vulnerable, map[string]any{"strict_kex": false},
 		sdk.Finding{
 			ID:       "cbc",
@@ -189,60 +173,55 @@ func TestPerFindingReviewMixedWithObservedSibling(t *testing.T) {
 		},
 		sdk.Finding{
 			ID:       "review-cve-2023-48795",
-			Title:    "SSH Terrapin transport prerequisites present (CVE-2023-48795): needs review",
+			Title:    "SSH Terrapin transport prerequisites present (CVE-2023-48795)",
 			Severity: "info",
 			Metadata: map[string]any{
-				"review":               true,
-				"evidence_class":       "prerequisite",
-				"related_cve":          "CVE-2023-48795",
-				"catalog_condition_id": "CVE-2023-48795",
-				"prerequisite_met":     true,
-				"impact_demonstrated":  false,
-				"strict_kex":           false,
+				"review":         true,
+				"evidence_class": "prerequisite",
+				"related_cve":    "CVE-2023-48795",
+			},
+		},
+		sdk.Finding{
+			ID:       "affected-release-example",
+			Title:    "Affected release banner match",
+			Severity: "info",
+			Metadata: map[string]any{
+				"evidence_class": "affected_release",
+				"related_cve":    "CVE-2099-0099",
 			},
 		},
 	)
 	records := MapResult(module, mixed)
-	if len(records) != 2 {
-		t.Fatalf("mixed records = %d, want 2", len(records))
+	if len(records) != 1 {
+		t.Fatalf("mixed records = %d, want 1: %+v", len(records), records)
 	}
 	cbc := records[0]
 	if cbc.VID != "SCRIBE-SSH-ALGORITHMS-CBC" || cbc.CVEID != "" || cbc.RiskScore != 2.0 || cbc.Severity != "low" || cbc.Confidence != 0.9 {
 		t.Fatalf("cbc = %+v", cbc)
 	}
-	if cbc.Metadata["review"] != false || cbc.Metadata["related_cve"] != "" || cbc.Metadata["evidence_class"] != "observed" || cbc.Metadata["verdict"] != "vulnerable" {
+	if _, hasReview := cbc.Metadata["review"]; hasReview {
+		t.Fatalf("unexpected review metadata on observed finding = %#v", cbc.Metadata)
+	}
+	if cbc.Metadata["related_cve"] != "" || cbc.Metadata["evidence_class"] != "observed" || cbc.Metadata["verdict"] != "vulnerable" {
 		t.Fatalf("cbc metadata = %#v", cbc.Metadata)
 	}
 
-	terrapin := records[1]
-	if terrapin.VID != "SIRIUS-REVIEW-CVE-2023-48795" || terrapin.CVEID != "" || terrapin.RiskScore != 0 || terrapin.CVSSScore != 0 || terrapin.Severity != "informational" || terrapin.Confidence != 0.3 {
-		t.Fatalf("terrapin = %+v", terrapin)
-	}
-	if len(terrapin.Tags) != 2 || terrapin.Tags[0] != "scribe" || terrapin.Tags[1] != "patch-review" {
-		t.Fatalf("terrapin tags = %v", terrapin.Tags)
-	}
-	if terrapin.Metadata["review"] != true || terrapin.Metadata["related_cve"] != "CVE-2023-48795" || terrapin.Metadata["evidence_class"] != "prerequisite" {
-		t.Fatalf("terrapin metadata = %#v", terrapin.Metadata)
-	}
-
-	// Solo prerequisite finding under verdict=unknown also maps to SIRIUS-REVIEW.
-	solo := completed(sdk.Unknown, map[string]any{"strict_kex": false},
-		sdk.Finding{
-			ID:       "review-cve-2023-48795",
-			Title:    "SSH Terrapin transport prerequisites present (CVE-2023-48795): needs review",
-			Severity: "info",
-			Metadata: map[string]any{
-				"review":               true,
-				"evidence_class":       "prerequisite",
-				"related_cve":          "CVE-2023-48795",
-				"catalog_condition_id": "CVE-2023-48795",
-				"prerequisite_met":     true,
-				"impact_demonstrated":  false,
+	// Solo review-only finding under verdict=unknown or verdict=vulnerable emits zero records.
+	for _, verdict := range []sdk.Verdict{sdk.Unknown, sdk.Vulnerable} {
+		solo := completed(verdict, map[string]any{"strict_kex": false},
+			sdk.Finding{
+				ID:       "review-cve-2023-48795",
+				Title:    "SSH Terrapin transport prerequisites present",
+				Severity: "info",
+				Metadata: map[string]any{
+					"review":         true,
+					"evidence_class": "prerequisite",
+					"related_cve":    "CVE-2023-48795",
+				},
 			},
-		},
-	)
-	soloRecords := MapResult(module, solo)
-	if len(soloRecords) != 1 || soloRecords[0].VID != "SIRIUS-REVIEW-CVE-2023-48795" || soloRecords[0].CVEID != "" || soloRecords[0].Confidence != 0.3 || soloRecords[0].RiskScore != 0 {
-		t.Fatalf("solo terrapin = %+v", soloRecords)
+		)
+		if soloRecords := MapResult(module, solo); len(soloRecords) != 0 {
+			t.Fatalf("verdict=%s solo review records = %+v, want 0", verdict, soloRecords)
+		}
 	}
 }
