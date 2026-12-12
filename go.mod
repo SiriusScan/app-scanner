@@ -7,7 +7,7 @@ toolchain go1.24.1
 require (
 	github.com/SiriusScan/go-api v0.0.39
 	github.com/SiriusScan/pingpp v0.0.0-20261212013259-dfde490ccca2
-	github.com/SiriusScan/scribe v1.141.1
+	github.com/SiriusScan/scribe v1.142.0
 	github.com/lair-framework/go-nmap v0.0.0-20191202052157-3507e0b03523
 	github.com/projectdiscovery/goflags v0.1.68
 	github.com/projectdiscovery/naabu/v2 v2.3.4
@@ -151,5 +151,3 @@ require (
 	gorm.io/driver/postgres v1.5.11 // indirect
 	gorm.io/gorm v1.25.12 // indirect
 )
-
-replace github.com/SiriusScan/scribe => ../scribe

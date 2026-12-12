@@ -1,7 +1,7 @@
 # Scribe modules
 
 This package embeds the [Scribe](https://github.com/SiriusScan/scribe) runtime
-(pinned in `go.mod`, currently v1.141.1) so network scans can run Lua
+(pinned in `go.mod`, currently v1.142.0) so network scans can run Lua
 "sirius"-dialect modules next to the nmap/NSE path. Modules check a service
 using facts the scan already collected; they never discover hosts or ports.
 
