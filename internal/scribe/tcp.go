@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 const (
 	defaultTCPTimeout = 10 * time.Second
 	maxTCPExchangeLen = 65536
+	maxTCPBinaryBytes = 448 << 10
 )
 
 // allCipherSuites returns every modern and legacy TLS cipher suite supported by
@@ -63,28 +65,9 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 	if target.Protocol != "tcp" || target.Port == 0 {
 		return nil, fmt.Errorf("explicit TCP endpoint required")
 	}
-	steps := [][]any{args}
-	isSequence := false
-	if len(args) == 1 {
-		if sequence, ok := args[0].([]any); ok {
-			isSequence = true
-			if len(sequence) == 0 || len(sequence) > 16 {
-				return nil, fmt.Errorf("session requires 1..16 exchanges")
-			}
-			steps = nil
-			for _, item := range sequence {
-				pair, isPair := item.([]any)
-				if !isPair {
-					return nil, fmt.Errorf("session exchanges must be arrays")
-				}
-				steps = append(steps, pair)
-			}
-		}
-	}
-	for _, step := range steps {
-		if _, err := tcpStep(nil, step); err != nil {
-			return nil, err
-		}
+	steps, isSequence, binary, err := parseTCPPlan(args)
+	if err != nil {
+		return nil, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, defaultTCPTimeout)
@@ -131,10 +114,18 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 		io.Writer
 	}{bufio.NewReaderSize(stream, 4096), stream}
 	replies := make([]any, 0, len(steps))
+	remaining := maxTCPBinaryBytes
 	for _, step := range steps {
-		reply, stepErr := tcpStep(buffered, step)
+		ceiling := maxTCPExchangeLen
+		if binary {
+			ceiling = min(ceiling, remaining)
+		}
+		reply, readLen, stepErr := step.run(buffered, ceiling, binary)
 		if stepErr != nil {
 			return nil, stepErr
+		}
+		if binary {
+			remaining -= readLen
 		}
 		replies = append(replies, reply)
 	}
@@ -153,77 +144,188 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 	return result, nil
 }
 
-func tcpStep(stream io.ReadWriter, args []any) (any, error) {
-	payload := ""
-	readBytes := 0
-	writeOnly := false
-	delimiter := ""
+type tcpExchangeStep struct {
+	payload   string
+	readBytes int
+	writeOnly bool
+	delimiter string
+}
+
+// parseTCPPlan validates every step and option before opening a socket.
+func parseTCPPlan(args []any) ([]tcpExchangeStep, bool, bool, error) {
+	binary := false
+	if len(args) >= 2 {
+		if opts, ok := args[len(args)-1].(map[string]any); ok {
+			_, session := args[0].([]any)
+			if len(args) == 3 && !session || len(args) == 2 && session {
+				encoding, ok := opts["encoding"].(string)
+				if len(opts) != 1 || !ok || encoding != "hex" {
+					return nil, false, false, fmt.Errorf("options must contain only encoding = \"hex\"")
+				}
+				binary = true
+				args = args[:len(args)-1]
+			}
+		}
+	}
+	raw := [][]any{args}
+	isSequence := false
+	if len(args) == 1 {
+		if sequence, ok := args[0].([]any); ok {
+			isSequence = true
+			if len(sequence) == 0 || len(sequence) > 16 {
+				return nil, false, false, fmt.Errorf("session requires 1..16 exchanges")
+			}
+			raw = make([][]any, 0, len(sequence))
+			for _, item := range sequence {
+				pair, isPair := item.([]any)
+				if !isPair {
+					return nil, false, false, fmt.Errorf("session exchanges must be arrays")
+				}
+				raw = append(raw, pair)
+			}
+		}
+	}
+	steps := make([]tcpExchangeStep, 0, len(raw))
+	outbound, exact := maxTCPBinaryBytes, maxTCPBinaryBytes
+	for _, stepArgs := range raw {
+		step, err := parseTCPStep(stepArgs, binary, outbound)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if binary {
+			outbound -= len(step.payload) + len(step.delimiter)
+			exact -= max(0, step.readBytes)
+			if exact < 0 {
+				return nil, false, false, fmt.Errorf("declared replies exceed 448 KiB")
+			}
+		}
+		steps = append(steps, step)
+	}
+	return steps, isSequence, binary, nil
+}
+
+func parseTCPStep(args []any, binary bool, outbound int) (tcpExchangeStep, error) {
+	var step tcpExchangeStep
 	if len(args) > 2 {
-		return nil, fmt.Errorf("tcp.exchange accepts a payload and optional byte count")
+		return step, fmt.Errorf("tcp.exchange accepts a payload and optional byte count")
+	}
+	if binary && len(args) == 0 {
+		return step, fmt.Errorf("binary exchange requires a hex payload")
 	}
 	if len(args) >= 1 {
 		var ok bool
-		payload, ok = args[0].(string)
+		step.payload, ok = args[0].(string)
 		if !ok {
-			return nil, fmt.Errorf("payload must be a string")
+			return step, fmt.Errorf("payload must be a string")
+		}
+		if binary {
+			var err error
+			step.payload, err = decodeTCPHex(step.payload, maxTCPExchangeLen, outbound)
+			if err != nil {
+				return step, fmt.Errorf("payload: %w", err)
+			}
 		}
 	}
-	if len(args) == 2 {
+	if len(args) == 2 && !(binary && args[1] == nil) {
 		switch v := args[1].(type) {
 		case int64:
 			if v < -1 || v > maxTCPExchangeLen {
-				return nil, fmt.Errorf("read byte count must be an integer from -1 to %d", maxTCPExchangeLen)
+				return step, fmt.Errorf("read byte count must be an integer from -1 to %d", maxTCPExchangeLen)
 			}
-			readBytes = int(v)
-			writeOnly = v == 0
+			step.readBytes = int(v)
+			step.writeOnly = v == 0
 		case string:
-			if v == "" || len(v) > 256 {
-				return nil, fmt.Errorf("read delimiter must contain 1 to 256 bytes")
+			step.delimiter = v
+			if binary {
+				var err error
+				step.delimiter, err = decodeTCPHex(v, 256, outbound-len(step.payload))
+				if err != nil {
+					return step, fmt.Errorf("read delimiter: %w", err)
+				}
 			}
-			delimiter = v
+			if step.delimiter == "" || len(step.delimiter) > 256 {
+				return step, fmt.Errorf("read delimiter must contain 1 to 256 bytes")
+			}
 		default:
-			return nil, fmt.Errorf("read selector must be an integer byte count or string delimiter")
+			return step, fmt.Errorf("read selector must be an integer byte count or string delimiter")
 		}
 	}
-	if len(payload) > maxTCPExchangeLen {
-		return nil, fmt.Errorf("payload exceeds 64 KiB")
+	if len(step.payload) > maxTCPExchangeLen {
+		return step, fmt.Errorf("payload exceeds 64 KiB")
 	}
-	if stream == nil {
-		return nil, nil
+	return step, nil
+}
+
+func decodeTCPHex(value string, limit, remaining int) (string, error) {
+	if len(value) > 2*limit {
+		return "", fmt.Errorf("hex value exceeds %d decoded bytes", limit)
 	}
-	for payload != "" {
+	if len(value) > 2*remaining {
+		return "", fmt.Errorf("outbound bytes exceed 448 KiB")
+	}
+	data, err := hex.DecodeString(value)
+	return string(data), err
+}
+
+func formatTCPReply(data []byte, eof, binary bool) map[string]any {
+	if binary {
+		return map[string]any{"data_hex": hex.EncodeToString(data), "eof": eof}
+	}
+	return map[string]any{"data": string(data), "eof": eof}
+}
+
+func tcpReplyOverflow(ceiling int) error {
+	if ceiling == maxTCPExchangeLen {
+		return fmt.Errorf("reply exceeds 64 KiB")
+	}
+	return fmt.Errorf("reply exceeds %d bytes", ceiling)
+}
+
+func (step tcpExchangeStep) run(stream io.ReadWriter, ceiling int, binary bool) (map[string]any, int, error) {
+	if step.readBytes > ceiling {
+		return nil, 0, fmt.Errorf("exact reply exceeds remaining binary reply budget")
+	}
+	for payload := step.payload; payload != ""; {
 		n, err := io.WriteString(stream, payload)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if n == 0 {
-			return nil, io.ErrShortWrite
+			return nil, 0, io.ErrShortWrite
 		}
 		payload = payload[n:]
 	}
-	if writeOnly {
-		return map[string]any{"data": "", "eof": false}, nil
+	if step.writeOnly {
+		return formatTCPReply(nil, false, binary), 0, nil
 	}
-	if readBytes == -1 {
-		data, err := io.ReadAll(io.LimitReader(stream, maxTCPExchangeLen+1))
+	if step.readBytes == -1 {
+		data, err := io.ReadAll(io.LimitReader(stream, int64(ceiling)+1))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		if len(data) > maxTCPExchangeLen {
+		if len(data) > ceiling {
+			if binary {
+				return nil, 0, tcpReplyOverflow(ceiling)
+			}
 			slog.Warn("TCP exchange reply exceeded 64 KiB; returning truncated data")
-			return map[string]any{"data": string(data[:maxTCPExchangeLen]), "eof": false, "truncated": true}, nil
+			return map[string]any{"data": string(data[:ceiling]), "eof": false, "truncated": true}, ceiling, nil
 		}
-		return map[string]any{"data": string(data), "eof": true}, nil
+		return formatTCPReply(data, true, binary), len(data), nil
 	}
-	bufferSize := maxTCPExchangeLen
-	if readBytes > 0 {
-		bufferSize = readBytes
+	bufferSize := ceiling
+	switch {
+	case step.readBytes > 0:
+		bufferSize = step.readBytes
+	case binary && step.delimiter == "":
+		// Detect overflow within the default single read.
+		bufferSize++
 	}
 	buffer := make([]byte, bufferSize)
 	var n int
 	var err error
 	switch {
-	case delimiter != "":
+	case step.delimiter != "":
+		// Read only through the delimiter without consuming subsequent frames.
 		for n < len(buffer) {
 			var count int
 			count, err = io.ReadFull(stream, buffer[n:n+1])
@@ -231,24 +333,30 @@ func tcpStep(stream io.ReadWriter, args []any) (any, error) {
 			if err != nil {
 				break
 			}
-			if bytes.HasSuffix(buffer[:n], []byte(delimiter)) {
+			if bytes.HasSuffix(buffer[:n], []byte(step.delimiter)) {
 				break
 			}
 		}
-		if err == nil && !bytes.HasSuffix(buffer[:n], []byte(delimiter)) {
+		if err == nil && !bytes.HasSuffix(buffer[:n], []byte(step.delimiter)) {
+			if binary {
+				if ceiling == maxTCPExchangeLen {
+					return nil, 0, fmt.Errorf("reply delimiter absent within 64 KiB")
+				}
+				return nil, 0, fmt.Errorf("reply delimiter absent within %d bytes", ceiling)
+			}
 			slog.Warn("TCP exchange delimiter absent within 64 KiB; returning partial data")
-			return map[string]any{"data": string(buffer[:n]), "eof": false, "truncated": true}, nil
+			return map[string]any{"data": string(buffer[:n]), "eof": false, "truncated": true}, n, nil
 		}
-	case readBytes > 0:
-		n, err = io.ReadFull(stream, buffer[:readBytes])
+	case step.readBytes > 0:
+		n, err = io.ReadFull(stream, buffer[:step.readBytes])
 	default:
 		n, err = stream.Read(buffer)
 	}
-	if err != nil && (readBytes > 0 || delimiter != "" || err != io.EOF) {
-		return nil, err
+	if err != nil && (step.readBytes > 0 || step.delimiter != "" || err != io.EOF) {
+		return nil, 0, err
 	}
-	return map[string]any{
-		"data": string(buffer[:n]),
-		"eof":  err == io.EOF,
-	}, nil
+	if n > ceiling {
+		return nil, 0, tcpReplyOverflow(ceiling)
+	}
+	return formatTCPReply(buffer[:n], err == io.EOF, binary), n, nil
 }
