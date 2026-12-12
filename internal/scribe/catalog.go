@@ -15,7 +15,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -67,51 +66,6 @@ type ManifestEntry struct {
 	References       []string                 `json:"references,omitempty"`
 	TargetHints      map[string]any           `json:"target_hints,omitempty"`
 	PolicyArgs       map[string]PolicyArgRule `json:"policy_args,omitempty"`
-	// Review is the optional manifest-driven patch-review rule. It is parsed
-	// separately: an invalid rule is ignored with a warning and never rejects
-	// the module.
-	Review *ReviewRule `json:"-"`
-}
-
-// ReviewRule flags a patch-review candidate from a module's output data: the
-// number at the dotted Path inside output.data must be >= Min, or, when Min
-// is absent, the value must be boolean true.
-type ReviewRule struct {
-	Path string   `json:"path"`
-	Min  *float64 `json:"min,omitempty"`
-}
-
-var reviewSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
-
-// parseReviewRule validates a manifest "review" object: path is 1 to 8
-// dot-separated segments of [A-Za-z0-9_]{1,64}; min is an optional finite
-// number.
-func parseReviewRule(raw json.RawMessage) (*ReviewRule, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, fmt.Errorf("review must be an object")
-	}
-	var rule ReviewRule
-	if err := json.Unmarshal(fields["path"], &rule.Path); err != nil {
-		return nil, fmt.Errorf("review.path must be a string")
-	}
-	segments := strings.Split(rule.Path, ".")
-	if len(segments) < 1 || len(segments) > 8 {
-		return nil, fmt.Errorf("review.path must have 1 to 8 segments")
-	}
-	for _, segment := range segments {
-		if !reviewSegmentPattern.MatchString(segment) {
-			return nil, fmt.Errorf("review.path segment %q is invalid", segment)
-		}
-	}
-	if minRaw, ok := fields["min"]; ok && string(minRaw) != "null" {
-		var minimum float64
-		if err := json.Unmarshal(minRaw, &minimum); err != nil || math.IsNaN(minimum) || math.IsInf(minimum, 0) {
-			return nil, fmt.Errorf("review.min must be a finite number")
-		}
-		rule.Min = &minimum
-	}
-	return &rule, nil
 }
 
 // Module is a validated manifest entry with its verified source. Source is
@@ -447,17 +401,6 @@ func (c *Catalog) loadModule(dir, key string, raw json.RawMessage) (module *Modu
 	} else if entry.ID != key {
 		slog.Warn("Scribe manifest entry id does not match key; using key", "key", key, "entry_id", entry.ID)
 		entry.ID = key
-	}
-	var optional struct {
-		Review json.RawMessage `json:"review"`
-	}
-	if err := json.Unmarshal(raw, &optional); err == nil && len(optional.Review) > 0 && string(optional.Review) != "null" {
-		rule, reviewErr := parseReviewRule(optional.Review)
-		if reviewErr != nil {
-			slog.Warn("Ignoring invalid Scribe review rule", "id", key, "reason", reviewErr.Error())
-		} else {
-			entry.Review = rule
-		}
 	}
 	if entry.Dialect == "" {
 		entry.Dialect = dialectSirius

@@ -104,7 +104,7 @@ func TestInitializeSystemTemplatesMigratesLegacySystemTemplates(t *testing.T) {
 
 	custom := Template{
 		ID:             "http-nemesiis-cve-2026-142748",
-		Name:           "NemesIIS CVE-2026-142748 patch review",
+		Name:           "NemesIIS CVE-2026-142748 check",
 		Description:    "Custom profile",
 		Type:           CustomTemplate,
 		EnabledScripts: []string{"http-nemesiis-cve-2026-142748"},

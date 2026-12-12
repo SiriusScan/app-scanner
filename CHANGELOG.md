@@ -37,10 +37,10 @@
   - Negated NSE output (`NOT VULNERABLE`) is no longer recorded as a confirmed finding.
 - **Scribe modules** (`internal/scribe`): the scanner now embeds the Scribe runtime (`github.com/SiriusScan/scribe` v1.140.0). It runs Lua `sirius`-dialect modules from `<NSE_BASE_PATH>/scribe/` after nmap in the vulnerability phase.
   - Templates select modules with `scribe:<id>`. System templates, `*`, and `sirius:defaults` also add modules marked `enabled_by_default`.
-  - Each manifest entry is validated: id format, path confinement, no symlinks, 1 MiB size cap, SHA-256 match, dialect, and optional `review` rule (`path`, `min`). The catalog is published to ValKey as `scribe:manifest` (always published, even when empty) and `scribe:module:<id>`.
+  - Each manifest entry is validated: id format, path confinement, no symlinks, 1 MiB size cap, SHA-256 match, and dialect. The catalog is published to ValKey as `scribe:manifest` (always published, even when empty) and `scribe:module:<id>`.
   - Modules get facts from nmap `-sV` (service, product, version, TLS and CPE) scoped per scan, or from enumerated open ports when nmap produced none.
   - `http.get`/`http.head` stay bound to the target and do not verify certificates, so self-signed services work. `tcp.exchange` is the stock Scribe capability. Each module receives an explicit non-nil capability allow-list and modules requesting unregistered capabilities are skipped with a warning.
-  - Findings are stored under the scan source `scribe`. When verdict is `unknown` without findings and either `output.data.patch_review_candidate == true` or the manifest `review` rule matches, the result becomes one informational `SIRIUS-REVIEW-*` record (risk `0`). Module errors, timeouts and CPU-limit hits are logged and never fail the scan.
+  - Findings are stored under the scan source `scribe`. Only explicit findings or `vulnerable` verdicts are recorded; `not_vulnerable`, `unknown`, skipped, and failed runs store nothing. Module errors, timeouts and CPU-limit hits are logged and never fail the scan.
 - **nmap**: parsing keeps each port's TLS tunnel flag and CPEs scoped per scan.
 
 ## [0.4.1] - 2025-10-12

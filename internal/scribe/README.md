@@ -100,16 +100,15 @@ this source.
 
 | Result | Stored records |
 | --- | --- |
-| Completed with findings | One record per finding. The VID is the finding id if it is a CVE, else `SCRIBE-<MODULE>-<FINDING>`. Title and severity come from the finding. |
+| Completed with findings | One record per confirmed finding (retired review-only findings flagged with `metadata.review == true` or `metadata.evidence_class == "affected_release"` are dropped). The VID is the finding id if it is a CVE, else `SCRIBE-<MODULE>-<FINDING>`. Title and severity come from the finding. |
 | `vulnerable`, no findings | One record from the manifest. The VID is the first CVE, else `SCRIBE-<MODULE>`. |
-| `unknown`, no findings, `data.patch_review_candidate == true` or manifest `review` rule matches (`review.path` numeric >= `review.min`, or boolean `true` when `min` omitted) | One informational record `SIRIUS-REVIEW-<first manifest CVE or module id>` with risk 0, confidence 0.3, tags `scribe` and `patch-review`, and an empty CVE field. It means that a servicing-state review is needed. |
-| Anything else (`not_vulnerable`, plain `unknown`, skipped, error, cancelled) | Nothing is stored. Errors are logged. |
+| Anything else (`not_vulnerable`, `unknown`, skipped, error, cancelled) | Nothing is stored. Errors are logged. |
 
 Risk scores: critical 9.5, high 7.5, medium 5.0, low 2.0, info 0. Confidence is
 0.9 for a `vulnerable` verdict and 0.5 otherwise.
 
 Each record's metadata uses the nmap keys (`evidence`, `references`, `port`,
 `protocol`, `service`, `service_info`). It also contains `engine: "scribe"`,
-`module_id`, `module_sha256`, `verdict`, `review`, `related_cve`
+`module_id`, `module_sha256`, `verdict`, `related_cve`
 and `data`, which is the module's data capped at 8 KiB. Tags
-always include `scribe`, and review records also have `patch-review`.
+always include `scribe`.
