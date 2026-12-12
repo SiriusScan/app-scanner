@@ -158,5 +158,9 @@ Risk scores: critical 9.5, high 7.5, medium 5.0, low 2.0, info 0. Confidence is
 Each record's metadata uses the nmap keys (`evidence`, `references`, `port`,
 `protocol`, `service`, `service_info`). It also contains `engine: "scribe"`,
 `module_id`, `module_sha256`, `verdict`, `related_cve`
-and `data`, which is the module's data capped at 8 KiB. Tags
-always include `scribe`.
+and `data`, which is the module's data capped at 16 KiB of JSON. Larger data keeps
+`summary`, `confidence`, `cve` and `checks` first, then as many other fields as
+fit. Shortened text ends in `…`, and `_truncated` counts dropped list items or
+fields. A value that cannot be encoded or reduced to fit becomes an `omitted`
+marker. The same limit applies to each finding's own metadata. Tags always
+include `scribe`.
