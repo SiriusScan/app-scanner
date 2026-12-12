@@ -269,8 +269,10 @@ func TestRegistryAndGrants(t *testing.T) {
 	slices.Sort(names)
 	wantAll := []string{
 		"amqp.negotiate",
+		"dns.chaos_txt",
 		"dns.dnssec_rrset",
 		"dns.query",
+		"dns.recursion_probe",
 		"http.get",
 		"http.head",
 		"http.patch",

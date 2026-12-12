@@ -54,6 +54,8 @@ const (
 	CapVMwareAbout         = "vmware.about"
 	CapDNSQuery            = "dns.query"
 	CapDNSDNSSEC           = "dns.dnssec_rrset"
+	CapDNSChaosTXT         = "dns.chaos_txt"
+	CapDNSRecursionProbe   = "dns.recursion_probe"
 	CapXMPPFeatures        = "xmpp.features"
 )
 
@@ -635,6 +637,8 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapVMwareAbout:         VMwareAbout,
 		CapDNSQuery:            DNSQuery,
 		CapDNSDNSSEC:           DNSDNSSECRRset,
+		CapDNSChaosTXT:         DNSChaosTXT,
+		CapDNSRecursionProbe:   DNSRecursionProbe,
 		CapXMPPFeatures:        XMPPFeatures,
 	}
 }
