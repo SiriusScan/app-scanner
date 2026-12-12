@@ -59,6 +59,8 @@ func scannerTLSConfig(serverName string) *tls.Config {
 // An empty payload and a {frame = "mysql_packet"} read selector read a
 // complete MySQL packet (four-byte header and up to 1024 payload bytes).
 // The response carries packet_hex so binary bytes survive the UTF-8 Lua bridge.
+// The standalone plaintext {frame = "mysql_greeting"} selector uses the same
+// frame reader, validates the initial handshake, and returns the version and UTC time.
 func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context required")
@@ -72,6 +74,11 @@ func TCPExchange(ctx context.Context, target sdk.Target, args []any) (any, error
 	steps, isSequence, binary, err := parseTCPPlan(args)
 	if err != nil {
 		return nil, err
+	}
+	for _, step := range steps {
+		if step.mysqlFrame == "mysql_greeting" && (isSequence || target.TLS) {
+			return nil, fmt.Errorf("MySQL greeting requires a standalone plaintext read")
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, defaultTCPTimeout)
@@ -247,7 +254,7 @@ func parseTCPStep(args []any, binary bool, outbound int) (tcpExchangeStep, error
 			step.writeOnly = v == 0
 		case map[string]any:
 			frame, _ := v["frame"].(string)
-			if binary || len(v) != 1 || frame != "mysql_packet" || step.payload != "" {
+			if binary || len(v) != 1 || (frame != "mysql_packet" && frame != "mysql_greeting") || step.payload != "" {
 				return step, fmt.Errorf("invalid TCP frame selector or nonempty payload")
 			}
 			step.mysqlFrame = frame
@@ -312,8 +319,12 @@ func (step tcpExchangeStep) run(stream io.ReadWriter, ceiling int, binary bool) 
 		}
 		payload = payload[n:]
 	}
-	if step.mysqlFrame == "mysql_packet" {
+	switch step.mysqlFrame {
+	case "mysql_packet":
 		reply, err := readMySQLPacket(stream)
+		return reply, 0, err
+	case "mysql_greeting":
+		reply, err := readMySQLGreeting(stream)
 		return reply, 0, err
 	}
 	if step.writeOnly {
