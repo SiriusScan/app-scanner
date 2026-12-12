@@ -3,6 +3,7 @@ package scribe
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
@@ -88,6 +90,68 @@ func TestHTTPGetPlainResponseShape(t *testing.T) {
 	head := responseMap(t)(client.Head(context.Background(), target, []any{"/"}))
 	if head["status"] != int64(http.StatusTeapot) || head["body"] != "" {
 		t.Fatalf("head = %v", head)
+	}
+}
+
+func TestHTTPResponseReceiptClock(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Date", "Wed, 01 Jan 2020 00:00:00 GMT")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "tcp", State: "open"}
+	fixed := time.Date(2026, time.April, 15, 1, 2, 3, 456000000, time.FixedZone("UTC+02", 2*60*60))
+
+	for _, clock := range []struct {
+		name string
+		now  func() time.Time
+		want string
+	}{
+		{"fixed", func() time.Time { return fixed }, "2026-04-14T23:02:03.456Z"},
+		{"zero", func() time.Time { return time.Time{} }, ""},
+	} {
+		t.Run(clock.name, func(t *testing.T) {
+			client, err := NewHTTPClient(HTTPOptions{Now: clock.now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+
+			for _, request := range []struct {
+				name           string
+				call           sdk.Function
+				args           []any
+				selectedOrigin bool
+			}{
+				{"head", client.Head, []any{"/"}, false},
+				{"get", client.Get, []any{"/"}, false},
+				{"selected-origin", client.Get, []any{"/", "selected-origin"}, true},
+			} {
+				t.Run(request.name, func(t *testing.T) {
+					resp := responseMap(t)(request.call(context.Background(), target, request.args))
+					assertObservedAt := func(label string, fields map[string]any) {
+						t.Helper()
+						got, present := fields["observed_at"]
+						if clock.want == "" {
+							if present {
+								t.Errorf("%s.observed_at = %v, want omitted", label, got)
+							}
+						} else if got != clock.want {
+							t.Errorf("%s.observed_at = %v, want %q", label, got, clock.want)
+						}
+					}
+					assertObservedAt("response", resp)
+					if request.selectedOrigin {
+						origin, ok := resp["origin"].(map[string]any)
+						if !ok {
+							t.Fatalf("origin = %#v, want a map", resp["origin"])
+						}
+						assertObservedAt("origin", origin)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -265,7 +329,40 @@ func TestRegistryAndGrants(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	wantAll := []string{"amqp.negotiate", "dns.query", "http.get", "http.head", "http.patch", "http.post", "http.put", "ldap.rootdse", "mail.capabilities", "smb.negotiate", "ssh.handshake", "tcp.exchange", "tds.prelogin", "tls.certificate_chain", "tls.negotiation", "udp.exchange", "vmware.about", "xmpp.features"}
+	wantAll := []string{
+		"amqp.negotiate",
+		"dns.axfr_summary",
+		"dns.chaos_txt",
+		"dns.dane_smtp_check",
+		"dns.dnssec_rrset",
+		"dns.ds_check",
+		"dns.query",
+		"dns.recursion_probe",
+		"dns.zonemd_verify",
+		"dtls.wire_probe",
+		"http.get",
+		"http.head",
+		"http.patch",
+		"http.post",
+		"http.put",
+		"ipsec.ike_probe",
+		"ldap.anon_search",
+		"ldap.rootdse",
+		"mail.capabilities",
+		"net.legacy_probe",
+		"rdp.negotiate",
+		"smb.negotiate",
+		"smb.negotiate_v1",
+		"ssh.handshake",
+		"tcp.exchange",
+		"tds.prelogin",
+		"tls.certificate_chain",
+		"tls.negotiation",
+		"tls.wire_probe",
+		"udp.exchange",
+		"vmware.about",
+		"xmpp.features",
+	}
 	if !slices.Equal(names, wantAll) {
 		t.Fatalf("registered = %v", names)
 	}
@@ -276,6 +373,7 @@ func TestRegistryAndGrants(t *testing.T) {
 		{nil, []string{}},
 		{[]string{}, []string{}},
 		{[]string{"unknown.cap", "exec.shell"}, []string{}},
+		{wantAll, wantAll},
 		{[]string{"http.post", "udp.exchange"}, []string{"http.post", "udp.exchange"}},
 		{[]string{" tcp.exchange ", "http.get", "http.get", "unknown.cap"}, []string{"http.get", "tcp.exchange"}},
 	} {
@@ -365,4 +463,151 @@ func ExampleFunctions() {
 	_, available := Functions(client)["http.get"]
 	fmt.Println(available)
 	// Output: true
+}
+
+func TestHTTPGetSelectedOrigin(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		for _, hostClass := range []string{"dns", "ip", "unknown"} {
+			t.Run(fmt.Sprintf("tls=%t/%s", secure, hostClass), func(t *testing.T) {
+				var requests atomic.Int32
+				var connections atomic.Int32
+				server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					if r.Method != http.MethodGet || r.URL.RequestURI() != "/" || !r.Close ||
+						r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+						t.Errorf("unexpected request: %s %s (close=%t)", r.Method, r.URL, r.Close)
+					}
+					w.Header().Set("Location", "/do-not-follow")
+					w.WriteHeader(http.StatusFound)
+				}))
+				server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+					if state == http.StateNew {
+						connections.Add(1)
+					}
+				}
+				scheme := "http"
+				if secure {
+					server.StartTLS()
+					scheme = "https"
+				} else {
+					server.Start()
+				}
+				defer server.Close()
+				ip, port := endpoint(t, server)
+				host := map[string]string{"dns": "fixture.example", "ip": ip, "unknown": "127.1"}[hostClass]
+				target := sdk.Target{Host: host, IP: ip, Port: port, Protocol: "tcp", TLS: secure}
+				client := newTestClient(t)
+				for i := 0; i < 2; i++ {
+					before := time.Now()
+					resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", "selected-origin"}))
+					origin, ok := resp["origin"].(map[string]any)
+					if resp["status"] != int64(http.StatusFound) || !ok || origin["scheme"] != scheme ||
+						origin["host_class"] != hostClass || origin["headers_complete"] != true {
+						t.Fatalf("response status=%v origin=%#v", resp["status"], resp["origin"])
+					}
+					stamp, _ := origin["observed_at"].(string)
+					observed, err := time.Parse(time.RFC3339Nano, stamp)
+					if err != nil || observed.Location() != time.UTC || observed.Before(before) || observed.After(time.Now()) {
+						t.Fatalf("expected local UTC observation time, got %q (%v)", stamp, err)
+					}
+				}
+				if requests.Load() != 2 || connections.Load() != 2 {
+					t.Fatalf("requests=%d connections=%d", requests.Load(), connections.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestHTTPGetSelectedOriginDoesNotChangeScheme(t *testing.T) {
+	var requests atomic.Int32
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: "fixture.example", IP: ip, Port: port, Protocol: "tcp"}
+	client := newTestClient(t)
+	resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", "selected-origin"}))
+	origin := resp["origin"].(map[string]any)
+	if resp["status"] != int64(http.StatusBadRequest) || origin["scheme"] != "http" ||
+		connections.Load() != 1 || requests.Load() != 0 {
+		t.Fatalf("response=%#v connections=%d application requests=%d", resp, connections.Load(), requests.Load())
+	}
+}
+
+func TestHTTPPostSelectedOriginJSON(t *testing.T) {
+	const body = `{"jsonrpc":"2.0","method":"apiinfo.version","params":[],"id":1}`
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodPost || r.URL.RequestURI() != "/selected" || !r.Close ||
+			r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "" ||
+			r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("unexpected request: %s %s close=%t", r.Method, r.URL, r.Close)
+		}
+		var got strings.Builder
+		if _, err := io.Copy(&got, r.Body); err != nil || got.String() != body {
+			t.Errorf("body=%q error=%v", got.String(), err)
+		}
+		w.Header().Set("Location", "/not-selected")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: "fixture.example", IP: ip, Port: port, Protocol: "tcp", TLS: true}
+	client := newTestClient(t)
+	args := []any{"/selected", body, "selected-origin-json"}
+	resp := responseMap(t)(client.Post(t.Context(), target, args))
+	origin := resp["origin"].(map[string]any)
+	if resp["status"] != int64(http.StatusFound) || origin["scheme"] != "https" ||
+		origin["headers_complete"] != true || origin["observed_at"] == "" || requests.Load() != 1 {
+		t.Fatalf("response=%#v requests=%d", resp, requests.Load())
+	}
+	target.TLS = false
+	resp = responseMap(t)(client.Post(t.Context(), target, args))
+	if resp["status"] != int64(http.StatusBadRequest) || requests.Load() != 1 {
+		t.Fatalf("scheme mismatch response=%#v requests=%d", resp, requests.Load())
+	}
+}
+
+func TestHTTPSelectedOriginModes(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!doctype html><title>Fixture</title>")
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: "fixture.example", IP: ip, Port: port, Protocol: "tcp", TLS: true}
+	client := newTestClient(t)
+	for mode, classification := range map[string]string{
+		"selected-origin-password-form": "password_form_action",
+		"selected-origin-mixed-content": "mixed_active",
+	} {
+		resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", mode}))
+		origin, _ := resp["origin"].(map[string]any)
+		stamp, _ := origin["observed_at"].(string)
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil || resp[classification] == nil {
+			t.Fatalf("%s: expected receipt timestamp and %s, got %#v", mode, classification, resp)
+		}
+	}
+	if result, err := client.Get(t.Context(), target, []any{"/", "selected-origin-json"}); err == nil || result != nil {
+		t.Fatalf("GET with POST mode: result=%#v err=%v", result, err)
+	}
+	if result, err := client.Post(t.Context(), target, []any{"/", "{}", "selected-origin"}); err == nil || result != nil {
+		t.Fatalf("POST with GET mode: result=%#v err=%v", result, err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("requests=%d, want 2", got)
+	}
 }

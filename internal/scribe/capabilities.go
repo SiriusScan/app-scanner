@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -52,6 +53,9 @@ const (
 	CapUDPExchange         = "udp.exchange"
 	CapVMwareAbout         = "vmware.about"
 	CapDNSQuery            = "dns.query"
+	CapDNSDNSSEC           = "dns.dnssec_rrset"
+	CapDNSChaosTXT         = "dns.chaos_txt"
+	CapDNSRecursionProbe   = "dns.recursion_probe"
 	CapXMPPFeatures        = "xmpp.features"
 )
 
@@ -69,6 +73,8 @@ type HTTPOptions struct {
 	Timeout time.Duration
 	// MaxBodyBytes bounds response bytes; zero uses 768 KiB.
 	MaxBodyBytes int64
+	// Now supplies the local UTC response-receipt clock; nil defaults to time.Now.
+	Now func() time.Time
 }
 
 // HTTPClient grants GET and HEAD requests only to the task's own endpoint.
@@ -76,6 +82,7 @@ type HTTPClient struct {
 	client       *http.Client
 	transport    *http.Transport
 	maxBodyBytes int64
+	now          func() time.Time
 	mu           sync.Mutex
 	pools        map[string]*endpointPool
 	closed       bool
@@ -97,6 +104,10 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 	}
 	if options.MaxBodyBytes == 0 {
 		options.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
 	}
 	dialer := &net.Dialer{Timeout: options.Timeout, KeepAlive: -1}
 	transport := &http.Transport{
@@ -134,6 +145,7 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 		},
 		transport:    transport,
 		maxBodyBytes: options.MaxBodyBytes,
+		now:          now,
 		pools:        make(map[string]*endpointPool),
 	}, nil
 }
@@ -150,9 +162,14 @@ func (c *HTTPClient) Close() {
 }
 
 // Get implements "http.get": an origin-form path and optional string headers.
-// The result is {status, headers, body[, tls, truncated]}; header names are
+// The result is {status, headers, body[, observed_at, tls, truncated]}; header names are
 // lowercase and values are arrays. Non-2xx responses are evidence; redirects
-// are not followed.
+// are not followed. Pass "selected-origin" instead of a header map to send
+// a credential-free GET without connection reuse or scheme fallback. That
+// mode also returns origin = {scheme, host_class, headers_complete[, observed_at]}.
+// "selected-origin-mixed-content" adds a typed mixed_active declaration summary.
+// "selected-origin-password-form" adds bounded local HTML classification in
+// password_form_action ("http", "absent", or "unknown").
 func (c *HTTPClient) Get(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	return c.requestBody(ctx, target, args, http.MethodGet, "")
 }
@@ -163,6 +180,8 @@ func (c *HTTPClient) Head(ctx context.Context, target sdk.Target, args []any) (a
 }
 
 // Post implements "http.post" with path, string body, and optional headers.
+// Pass "selected-origin-json" in place of the headers to send a credential-free
+// JSON POST with the same selected-origin transport and receipt metadata as Get.
 func (c *HTTPClient) Post(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	return c.bodyFunction(ctx, target, args, http.MethodPost)
 }
@@ -214,7 +233,18 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	}
 	headers := make(http.Header)
 	var hostOverride string
-	if len(args) == 2 {
+	var mode string
+	if method == http.MethodGet && len(args) == 2 {
+		mode, _ = args[1].(string)
+	}
+	passwordForm := mode == "selected-origin-password-form"
+	mixedContent := mode == "selected-origin-mixed-content"
+	selectedOrigin := mode == "selected-origin" || passwordForm || mixedContent
+	if method == http.MethodPost && len(args) == 2 && args[1] == "selected-origin-json" {
+		selectedOrigin = true
+		headers.Set("Content-Type", "application/json")
+	}
+	if len(args) == 2 && !selectedOrigin {
 		values, isMap := args[1].(map[string]any)
 		if !isMap || len(values) > 64 {
 			return nil, fmt.Errorf("HTTP headers must be a map with at most 64 entries")
@@ -272,13 +302,17 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 		connectionHost = target.IP
 	}
 	ctx = context.WithValue(ctx, dialAddressKey{}, net.JoinHostPort(connectionHost, port))
-	attempt, err := c.attemptHTTP(ctx, method, *u, connectionHost, hostOverride, headers, requestBody)
-	if altScheme := fallbackScheme(ctx, u.Scheme, attempt.resp, attempt.body, err); altScheme != "" {
+	attempt, err := c.attemptHTTP(ctx, method, *u, connectionHost, hostOverride, headers, requestBody, selectedOrigin)
+	altScheme := ""
+	if !selectedOrigin {
+		altScheme = fallbackScheme(ctx, u.Scheme, attempt.resp, attempt.body, err)
+	}
+	if altScheme != "" {
 		slog.Warn("HTTP scheme mismatch detected; retrying once on alternate scheme",
 			"target", target.Host, "port", target.Port, "from", u.Scheme, "to", altScheme)
 		altURL := *u
 		altURL.Scheme = altScheme
-		if altAttempt, altErr := c.attemptHTTP(ctx, method, altURL, connectionHost, hostOverride, headers, requestBody); altErr == nil {
+		if altAttempt, altErr := c.attemptHTTP(ctx, method, altURL, connectionHost, hostOverride, headers, requestBody, false); altErr == nil {
 			attempt, err = altAttempt, nil
 		}
 	}
@@ -310,16 +344,68 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	if facts := tlsFacts(attempt.resp.TLS); facts != nil {
 		result["tls"] = facts
 	}
+	if !attempt.observedAt.IsZero() {
+		result["observed_at"] = attempt.observedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if selectedOrigin {
+		scheme := "http"
+		if attempt.resp.TLS != nil {
+			scheme = "https"
+		}
+		origin := map[string]any{
+			"scheme": scheme, "host_class": originHostClass(attempt.resp.Request.URL.Hostname()),
+			"headers_complete": true,
+		}
+		if !attempt.observedAt.IsZero() {
+			origin["observed_at"] = result["observed_at"]
+		}
+		result["origin"] = origin
+	}
+	if passwordForm {
+		result["password_form_action"] = passwordFormActionState(attempt)
+	}
+	if mixedContent {
+		result["mixed_active"] = mixedActiveDeclaration(attempt)
+	}
 	return result, nil
 }
 
-type httpAttemptResult struct {
-	resp      *http.Response
-	body      []byte
-	truncated bool
+func originHostClass(host string) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "ip"
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if len(host) > 253 {
+		return "unknown"
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "unknown"
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return "unknown"
+			}
+		}
+	}
+	// Browsers can parse noncanonical IPv4 authorities with numeric final labels.
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" ||
+		(strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "") {
+		return "unknown"
+	}
+	return "dns"
 }
 
-func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string) (httpAttemptResult, error) {
+type httpAttemptResult struct {
+	resp       *http.Response
+	body       []byte
+	truncated  bool
+	observedAt time.Time
+}
+
+func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string, selectedOrigin bool) (httpAttemptResult, error) {
 	var bodyReader io.Reader = http.NoBody
 	if requestBody != "" {
 		bodyReader = strings.NewReader(requestBody)
@@ -332,7 +418,13 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
-	client, release, err := c.acquire(u.Scheme + "://" + u.Host + "/" + connectionHost)
+	key := u.Scheme + "://" + u.Host + "/" + connectionHost
+	if selectedOrigin {
+		// A separate pool and Connection: close prevent retries on a stale reused connection.
+		key = "selected-origin/" + key
+		req.Close = true
+	}
+	client, release, err := c.acquire(key)
 	if err != nil {
 		return httpAttemptResult{}, err
 	}
@@ -342,6 +434,7 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 		return httpAttemptResult{}, fmt.Errorf("HTTP request: %w", err)
 	}
 	defer resp.Body.Close()
+	observedAt := c.now()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
 	if err != nil {
 		return httpAttemptResult{}, fmt.Errorf("read HTTP response: %w", err)
@@ -350,7 +443,7 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 	if truncated {
 		body = truncateUTF8Bytes(body, c.maxBodyBytes)
 	}
-	return httpAttemptResult{resp: resp, body: body, truncated: truncated}, nil
+	return httpAttemptResult{resp: resp, body: body, truncated: truncated, observedAt: observedAt}, nil
 }
 
 func truncateUTF8Bytes(b []byte, maxBytes int64) []byte {
@@ -544,6 +637,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapHTTPPut:             httpClient.Put,
 		CapHTTPPatch:           httpClient.Patch,
 		CapLDAPRootDSE:         ldapRootDSE,
+		CapLDAPAnonSearch:      LDAPAnonSearch,
 		CapMailCapabilities:    MailCapabilities,
 		CapSMBNegotiate:        SMBNegotiate,
 		CapSSHHandshake:        sshcap.Function,
@@ -554,6 +648,19 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapUDPExchange:         udpcap.Function,
 		CapVMwareAbout:         VMwareAbout,
 		CapDNSQuery:            DNSQuery,
+		CapDNSDNSSEC:           DNSDNSSECRRset,
+		CapDNSChaosTXT:         DNSChaosTXT,
+		CapDNSRecursionProbe:   DNSRecursionProbe,
+		CapDNSAXFRSummary:      DNSAXFRSummary,
+		CapDNSDANESMTPCheck:    DNSDANESMTPCheck,
+		CapDNSDSCheck:          DNSDSCheck,
+		CapDNSZONEMDVerify:     DNSZONEMDVerify,
+		CapDTLSWireProbe:       DTLSWireProbe,
+		CapIPsecIKEProbe:       IPsecIKEProbe,
+		CapNetLegacyProbe:      NetLegacyProbe,
+		CapRDPNegotiate:        RDPNegotiate,
+		CapSMBNegotiateV1:      SMBNegotiateV1,
+		CapTLSWireProbe:        TLSWireProbe,
 		CapXMPPFeatures:        XMPPFeatures,
 	}
 }
