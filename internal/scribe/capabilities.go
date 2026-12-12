@@ -46,6 +46,7 @@ const (
 	CapSMBNegotiate        = "smb.negotiate"
 	CapSSHHandshake        = "ssh.handshake"
 	CapTCPExchange         = "tcp.exchange"
+	CapTDSPrelogin         = "tds.prelogin"
 	CapTLSCertificateChain = tlscap.Name
 	CapTLSNegotiation      = tlsnegcap.Name
 	CapUDPExchange         = "udp.exchange"
@@ -546,6 +547,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapSMBNegotiate:        SMBNegotiate,
 		CapSSHHandshake:        sshcap.Function,
 		CapTCPExchange:         TCPExchange,
+		CapTDSPrelogin:         TDSPrelogin,
 		CapTLSCertificateChain: tlsFn,
 		CapTLSNegotiation:      tlsNegFn,
 		CapUDPExchange:         udpcap.Function,
