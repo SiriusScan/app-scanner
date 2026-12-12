@@ -311,6 +311,7 @@ func TestRegistryAndGrants(t *testing.T) {
 		{nil, []string{}},
 		{[]string{}, []string{}},
 		{[]string{"unknown.cap", "exec.shell"}, []string{}},
+		{wantAll, wantAll},
 		{[]string{"http.post", "udp.exchange"}, []string{"http.post", "udp.exchange"}},
 		{[]string{" tcp.exchange ", "http.get", "http.get", "unknown.cap"}, []string{"http.get", "tcp.exchange"}},
 	} {

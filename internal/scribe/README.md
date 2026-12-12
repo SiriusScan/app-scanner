@@ -72,17 +72,64 @@ an empty service.
 
 Every task gets an explicit allow-list: the module's manifest `capabilities`
 intersected with the registered capabilities. An empty list denies every call.
-The registered capabilities are:
+The engine registers 32 capabilities:
 
 | Name | Behaviour |
 | --- | --- |
-| `http.get`, `http.head` | Same contract as Scribe's `httpcap`: origin-form path plus optional string headers; returns `{status, headers, body}` with lowercase header names and array values. Requests go only to the target's IP and port. No proxy is used and redirects are not followed. Limits: 1 MiB body (a larger body is an error), 64 KiB response headers, 10 s timeout. Host, framing and proxy headers are reserved. **Certificates are not verified**, because scanned services are often self-signed. SNI is sent when `target.host` is a hostname. TLS responses also include `tls = {version, cipher_suite, subject, issuer, not_before, not_after, verified=false}`. |
+| `amqp.negotiate` | Bounded AMQP protocol negotiation via Scribe's `amqpcap`. |
+| `dns.axfr_summary` | Bounded TCP zone transfer summary: record count and SOA serial checks, without returning zone contents. |
+| `dns.chaos_txt` | One non-recursive CHAOS TXT query for an allowlisted name. |
+| `dns.dane_smtp_check` | Checks SMTP STARTTLS certificate association against supplied TLSA data. |
+| `dns.dnssec_rrset` | Non-recursive RRset signature validation using operator-supplied DS trust anchors and a bounded clock uncertainty window. |
+| `dns.ds_check` | Checks whether supplied parent DS records match eligible authoritative DNSKEYs. |
+| `dns.query` | One non-recursive TXT or MX query to the selected DNS endpoint; returns typed RRset data. |
+| `dns.recursion_probe` | One recursion-requested DNS query to the selected endpoint; reports recursion posture. |
+| `dns.zonemd_verify` | Verifies the ZONEMD digest of a bounded TCP zone transfer. |
+| `dtls.wire_probe` | Bounded pre-authentication DTLS 1.0 negotiation observation. |
+| `http.get`, `http.head` | Origin-form path and optional string headers. HEAD returns an empty body. GET also supports the selected-origin options below. |
+| `http.patch`, `http.post`, `http.put` | Origin-form path, string body (up to 768 KiB), and optional string headers. POST also supports the selected-origin JSON option below. |
+| `ipsec.ike_probe` | Bounded pre-authentication IKEv1 negotiation observation. |
+| `ldap.anon_search` | Bounded anonymous LDAPv3 base-object search for attribute types only. |
+| `ldap.rootdse` | Reads LDAP Root DSE information from the selected endpoint. |
+| `mail.capabilities` | Reads protocol capabilities through Scribe's `mailcap` with Community's timeout and permissive TLS policy. |
+| `net.legacy_probe` | Bounded, credential-free checks for legacy and discovery services; returns typed posture facts. |
+| `rdp.negotiate` | Bounded pre-authentication RDP negotiation; reports the selected security protocol or a negotiation failure. |
 | `smb.negotiate` | Delegates to Scribe's shared `capability/smbcap` client with Community's 10 s timeout bound (64 KiB Direct TCP frame cap, single pre-session SMB2/3 NEGOTIATE, no SMB1 probe, no login/session setup). |
-| `tcp.exchange` | Bounded single-connection TCP exchange (`TCPExchange`) supporting permissive legacy TLS (`target.tls = true`) and opt-in trailing `{encoding = "hex"}` for binary wire protocols returning lowercase `data_hex` (64 KiB per step, 448 KiB decoded budget per direction, atomic failure on error; legacy text mode remains the default). |
+| `smb.negotiate_v1` | Bounded pre-authentication SMB1 negotiation without session setup. |
+| `ssh.handshake` | Bounded SSH handshake observations via Scribe's `sshcap`. |
+| `tcp.exchange` | Bounded TCP exchange with optional legacy TLS. The default is text mode; `{encoding = "hex"}` returns lowercase `data_hex` (64 KiB per step, 448 KiB decoded per direction, atomic failure on error). Frame selectors support bounded MySQL packet reads, typed MySQL greetings, and typed Redis HELLO observations. |
 | `tds.prelogin` | Bounded MS-TDS PRELOGIN exchange delegated to `github.com/SiriusScan/scribe/capability/tdscap`. Sends one canonical 47-byte PRELOGIN request, reads and strictly validates one Table Response (`0x04`) up to 4 KiB, and closes before any TLS-over-TDS or Login7 authentication exchange. Uses Community's permissive TLS config when `target.tls` is true (TDS 8.0). |
+| `tls.certificate_chain` | Observes the served certificate chain and reports verification results using the configured trust roots. |
+| `tls.negotiation` | Bounded TLS negotiation observations via Scribe's `tlsnegcap`. |
+| `tls.wire_probe` | Bounded wire-level TLS/SSL negotiation observations. |
 | `udp.exchange` | Scribe's `udpcap` single-datagram (or 1..16-step sequence) UDP exchange (up to 65507 bytes per datagram), also supporting opt-in trailing `{encoding = "hex"}` with lowercase `data_hex` and a 448 KiB decoded budget per direction (atomic failure on error; legacy text mode remains the default). |
 | `vmware.about` | Bounded credential-free vSphere Web Services `RetrieveServiceContent` (`POST /sdk`, `urn:vim25`) delegated to `github.com/SiriusScan/scribe/capability/vmwarecap` using Community's permissive TLS config. Follows no redirects, stores no cookies, caps body at 64 KiB, and returns only typed `vim.AboutInfo` fields. |
 | `xmpp.features` | Delegates to Scribe's shared `capability/xmppcap` client with Community's 10 s timeout and permissive `scannerTLSConfig` for direct-TLS endpoints (64 KiB read cap, strict Go `encoding/xml` stream parsing, DTD/entity directives rejected, no external references). |
+
+### HTTP observations
+
+The HTTP capabilities return `{status, headers, body}` with lowercase header
+names and array values. They dial the selected endpoint and use no proxy or
+redirects. A header map may set a virtual `Host` without changing the dial
+address; framing and proxy headers are ignored. Defaults are a 768 KiB response
+body cap (`truncated = true` if exceeded), 64 KiB of response headers, and a
+10 s timeout. **Certificates are not verified** for these observations. SNI is
+sent when the target host is a hostname, and HTTPS responses include
+`tls = {version, cipher_suite, subject, issuer, not_before, not_after, verified=false}`.
+
+Pass a selected-origin option in place of the optional header map for a
+credential-free request using the target's scheme, with no scheme fallback or
+connection reuse. These options add
+`origin = {scheme, host_class, headers_complete, observed_at}`. `host_class` is
+`dns`, `ip`, or `unknown`; `observed_at` is UTC in RFC 3339 format with
+fractional seconds when present, captured when the response headers arrive.
+
+| Capability | Option | Additional behaviour |
+| --- | --- | --- |
+| `http.get` | `selected-origin` | Returns the response and origin metadata. |
+| `http.get` | `selected-origin-password-form` | Adds `password_form_action` (`http`, `absent`, or `unknown`) using bounded local HTML analysis. |
+| `http.get` | `selected-origin-mixed-content` | Adds `mixed_active`, a typed summary of static active-content declarations on the selected HTTPS response. It does not fetch referenced resources. |
+| `http.post` | `selected-origin-json` | Sends the supplied body with `Content-Type: application/json` and returns the response and origin metadata. |
 
 ## Limits
 
