@@ -29,6 +29,7 @@ import (
 	"github.com/SiriusScan/scribe/capability/amqpcap"
 	"github.com/SiriusScan/scribe/capability/sshcap"
 	"github.com/SiriusScan/scribe/capability/tlscap"
+	"github.com/SiriusScan/scribe/capability/tlsnegcap"
 	"github.com/SiriusScan/scribe/capability/udpcap"
 )
 
@@ -46,6 +47,7 @@ const (
 	CapSSHHandshake        = "ssh.handshake"
 	CapTCPExchange         = "tcp.exchange"
 	CapTLSCertificateChain = tlscap.Name
+	CapTLSNegotiation      = tlsnegcap.Name
 	CapUDPExchange         = "udp.exchange"
 	CapDNSQuery            = "dns.query"
 	CapXMPPFeatures        = "xmpp.features"
@@ -527,6 +529,11 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 	if tlsClient != nil {
 		tlsFn = tlsClient.Function
 	}
+	tlsNegClient, err := tlsnegcap.New(tlsnegcap.Options{Timeout: defaultTCPTimeout})
+	tlsNegFn := tlsnegcap.Function
+	if err == nil {
+		tlsNegFn = tlsNegClient.Function
+	}
 	return map[string]sdk.Function{
 		CapAMQPNegotiate:       amqpcap.Function,
 		CapHTTPGet:             httpClient.Get,
@@ -540,6 +547,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapSSHHandshake:        sshcap.Function,
 		CapTCPExchange:         TCPExchange,
 		CapTLSCertificateChain: tlsFn,
+		CapTLSNegotiation:      tlsNegFn,
 		CapUDPExchange:         udpcap.Function,
 		CapDNSQuery:            DNSQuery,
 		CapXMPPFeatures:        XMPPFeatures,
