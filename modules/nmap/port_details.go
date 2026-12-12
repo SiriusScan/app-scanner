@@ -20,11 +20,13 @@ type PortDetail struct {
 }
 
 // TLS reports whether the endpoint speaks TLS: nmap's ssl tunnel, or a
-// service name of https, https-* (https-alt) or ssl/<proto>.
+// service name of https, https-* (https-alt), ssl/<proto>, or implicit-TLS mail
+// protocols (smtps, submissions, imaps, pop3s).
 func (d PortDetail) TLS(serviceName string) bool {
 	name := strings.ToLower(strings.TrimSpace(serviceName))
 	return strings.EqualFold(strings.TrimSpace(d.Tunnel), "ssl") || name == "https" ||
-		strings.HasPrefix(name, "https-") || strings.HasPrefix(name, "ssl/")
+		strings.HasPrefix(name, "https-") || strings.HasPrefix(name, "ssl/") ||
+		name == "smtps" || name == "submissions" || name == "imaps" || name == "pop3s"
 }
 
 // PortDetailSink receives the port details of the one nmap scan whose

@@ -38,6 +38,7 @@ const (
 	CapHTTPPut             = "http.put"
 	CapHTTPPatch           = "http.patch"
 	CapLDAPRootDSE         = "ldap.rootdse"
+	CapMailCapabilities    = "mail.capabilities"
 	CapSMBNegotiate        = "smb.negotiate"
 	CapTCPExchange         = "tcp.exchange"
 	CapTLSCertificateChain = tlscap.Name
@@ -529,6 +530,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapHTTPPut:             httpClient.Put,
 		CapHTTPPatch:           httpClient.Patch,
 		CapLDAPRootDSE:         ldapRootDSE,
+		CapMailCapabilities:    MailCapabilities,
 		CapSMBNegotiate:        SMBNegotiate,
 		CapTCPExchange:         TCPExchange,
 		CapTLSCertificateChain: tlsFn,
