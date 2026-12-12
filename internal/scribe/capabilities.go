@@ -73,6 +73,8 @@ type HTTPOptions struct {
 	Timeout time.Duration
 	// MaxBodyBytes bounds response bytes; zero uses 768 KiB.
 	MaxBodyBytes int64
+	// Now supplies the local UTC response-receipt clock; nil defaults to time.Now.
+	Now func() time.Time
 }
 
 // HTTPClient grants GET and HEAD requests only to the task's own endpoint.
@@ -80,6 +82,7 @@ type HTTPClient struct {
 	client       *http.Client
 	transport    *http.Transport
 	maxBodyBytes int64
+	now          func() time.Time
 	mu           sync.Mutex
 	pools        map[string]*endpointPool
 	closed       bool
@@ -101,6 +104,10 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 	}
 	if options.MaxBodyBytes == 0 {
 		options.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
 	}
 	dialer := &net.Dialer{Timeout: options.Timeout, KeepAlive: -1}
 	transport := &http.Transport{
@@ -138,6 +145,7 @@ func NewHTTPClient(options HTTPOptions) (*HTTPClient, error) {
 		},
 		transport:    transport,
 		maxBodyBytes: options.MaxBodyBytes,
+		now:          now,
 		pools:        make(map[string]*endpointPool),
 	}, nil
 }
@@ -154,11 +162,11 @@ func (c *HTTPClient) Close() {
 }
 
 // Get implements "http.get": an origin-form path and optional string headers.
-// The result is {status, headers, body[, tls, truncated]}; header names are
+// The result is {status, headers, body[, observed_at, tls, truncated]}; header names are
 // lowercase and values are arrays. Non-2xx responses are evidence; redirects
 // are not followed. Pass "selected-origin" instead of a header map to send
 // a credential-free GET without connection reuse or scheme fallback. That
-// mode also returns origin = {scheme, host_class, headers_complete, observed_at}.
+// mode also returns origin = {scheme, host_class, headers_complete[, observed_at]}.
 // "selected-origin-mixed-content" adds a typed mixed_active declaration summary.
 // "selected-origin-password-form" adds bounded local HTML classification in
 // password_form_action ("http", "absent", or "unknown").
@@ -336,16 +344,22 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	if facts := tlsFacts(attempt.resp.TLS); facts != nil {
 		result["tls"] = facts
 	}
+	if !attempt.observedAt.IsZero() {
+		result["observed_at"] = attempt.observedAt.UTC().Format(time.RFC3339Nano)
+	}
 	if selectedOrigin {
 		scheme := "http"
 		if attempt.resp.TLS != nil {
 			scheme = "https"
 		}
-		result["origin"] = map[string]any{
+		origin := map[string]any{
 			"scheme": scheme, "host_class": originHostClass(attempt.resp.Request.URL.Hostname()),
 			"headers_complete": true,
-			"observed_at":      attempt.observedAt.UTC().Format(time.RFC3339Nano),
 		}
+		if !attempt.observedAt.IsZero() {
+			origin["observed_at"] = result["observed_at"]
+		}
+		result["origin"] = origin
 	}
 	if passwordForm {
 		result["password_form_action"] = passwordFormActionState(attempt)
@@ -420,10 +434,7 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 		return httpAttemptResult{}, fmt.Errorf("HTTP request: %w", err)
 	}
 	defer resp.Body.Close()
-	var observedAt time.Time
-	if selectedOrigin {
-		observedAt = time.Now()
-	}
+	observedAt := c.now()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
 	if err != nil {
 		return httpAttemptResult{}, fmt.Errorf("read HTTP response: %w", err)

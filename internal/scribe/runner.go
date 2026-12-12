@@ -47,6 +47,8 @@ type Options struct {
 	// tls.certificate_chain capability (trust roots, store label, clock, and
 	// handshake timeout). Zero Timeout inherits the runner's HTTP request budget.
 	TLSCertOptions tlscap.Options
+	// Now overrides the local UTC response-receipt clock for HTTP capabilities; nil uses time.Now.
+	Now func() time.Time
 }
 
 // DefaultMaxParallelHosts is the process-wide cap on concurrent Scribe host
@@ -145,7 +147,7 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 	if httpTimeout <= 0 {
 		httpTimeout = options.ScriptTimeout
 	}
-	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: httpTimeout})
+	httpClient, err := NewHTTPClient(HTTPOptions{Timeout: httpTimeout, Now: options.Now})
 	if err != nil {
 		return nil, err
 	}

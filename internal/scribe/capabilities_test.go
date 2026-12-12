@@ -93,6 +93,68 @@ func TestHTTPGetPlainResponseShape(t *testing.T) {
 	}
 }
 
+func TestHTTPResponseReceiptClock(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Date", "Wed, 01 Jan 2020 00:00:00 GMT")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: ip, IP: ip, Port: port, Protocol: "tcp", State: "open"}
+	fixed := time.Date(2026, time.April, 15, 1, 2, 3, 456000000, time.FixedZone("UTC+02", 2*60*60))
+
+	for _, clock := range []struct {
+		name string
+		now  func() time.Time
+		want string
+	}{
+		{"fixed", func() time.Time { return fixed }, "2026-04-14T23:02:03.456Z"},
+		{"zero", func() time.Time { return time.Time{} }, ""},
+	} {
+		t.Run(clock.name, func(t *testing.T) {
+			client, err := NewHTTPClient(HTTPOptions{Now: clock.now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+
+			for _, request := range []struct {
+				name           string
+				call           sdk.Function
+				args           []any
+				selectedOrigin bool
+			}{
+				{"head", client.Head, []any{"/"}, false},
+				{"get", client.Get, []any{"/"}, false},
+				{"selected-origin", client.Get, []any{"/", "selected-origin"}, true},
+			} {
+				t.Run(request.name, func(t *testing.T) {
+					resp := responseMap(t)(request.call(context.Background(), target, request.args))
+					assertObservedAt := func(label string, fields map[string]any) {
+						t.Helper()
+						got, present := fields["observed_at"]
+						if clock.want == "" {
+							if present {
+								t.Errorf("%s.observed_at = %v, want omitted", label, got)
+							}
+						} else if got != clock.want {
+							t.Errorf("%s.observed_at = %v, want %q", label, got, clock.want)
+						}
+					}
+					assertObservedAt("response", resp)
+					if request.selectedOrigin {
+						origin, ok := resp["origin"].(map[string]any)
+						if !ok {
+							t.Fatalf("origin = %#v, want a map", resp["origin"])
+						}
+						assertObservedAt("origin", origin)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestHTTPGetSelfSignedTLSWithSNI(t *testing.T) {
 	var serverName, host string
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
