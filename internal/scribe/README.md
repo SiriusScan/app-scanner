@@ -1,7 +1,7 @@
 # Scribe modules
 
 This package embeds the [Scribe](https://github.com/SiriusScan/scribe) runtime
-(pinned in `go.mod`, currently v1.140.0) so network scans can run Lua
+(pinned in `go.mod`, currently v1.142.0) so network scans can run Lua
 "sirius"-dialect modules next to the nmap/NSE path. Modules check a service
 using facts the scan already collected; they never discover hosts or ports.
 
@@ -77,9 +77,12 @@ The registered capabilities are:
 | Name | Behaviour |
 | --- | --- |
 | `http.get`, `http.head` | Same contract as Scribe's `httpcap`: origin-form path plus optional string headers; returns `{status, headers, body}` with lowercase header names and array values. Requests go only to the target's IP and port. No proxy is used and redirects are not followed. Limits: 1 MiB body (a larger body is an error), 64 KiB response headers, 10 s timeout. Host, framing and proxy headers are reserved. **Certificates are not verified**, because scanned services are often self-signed. SNI is sent when `target.host` is a hostname. TLS responses also include `tls = {version, cipher_suite, subject, issuer, not_before, not_after, verified=false}`. |
-| `tcp.exchange` | Scribe's stock `tcpcap` (bounded single-connection exchange). Its TLS mode verifies certificates. |
-
-POST/PUT/PATCH and UDP are not registered.
+| `smb.negotiate` | Delegates to Scribe's shared `capability/smbcap` client with Community's 10 s timeout bound (64 KiB Direct TCP frame cap, single pre-session SMB2/3 NEGOTIATE, no SMB1 probe, no login/session setup). |
+| `tcp.exchange` | Bounded single-connection TCP exchange (`TCPExchange`) supporting permissive legacy TLS (`target.tls = true`) and opt-in trailing `{encoding = "hex"}` for binary wire protocols returning lowercase `data_hex` (64 KiB per step, 448 KiB decoded budget per direction, atomic failure on error; legacy text mode remains the default). |
+| `tds.prelogin` | Bounded MS-TDS PRELOGIN exchange delegated to `github.com/SiriusScan/scribe/capability/tdscap`. Sends one canonical 47-byte PRELOGIN request, reads and strictly validates one Table Response (`0x04`) up to 4 KiB, and closes before any TLS-over-TDS or Login7 authentication exchange. Uses Community's permissive TLS config when `target.tls` is true (TDS 8.0). |
+| `udp.exchange` | Scribe's `udpcap` single-datagram (or 1..16-step sequence) UDP exchange (up to 65507 bytes per datagram), also supporting opt-in trailing `{encoding = "hex"}` with lowercase `data_hex` and a 448 KiB decoded budget per direction (atomic failure on error; legacy text mode remains the default). |
+| `vmware.about` | Bounded credential-free vSphere Web Services `RetrieveServiceContent` (`POST /sdk`, `urn:vim25`) delegated to `github.com/SiriusScan/scribe/capability/vmwarecap` using Community's permissive TLS config. Follows no redirects, stores no cookies, caps body at 64 KiB, and returns only typed `vim.AboutInfo` fields. |
+| `xmpp.features` | Delegates to Scribe's shared `capability/xmppcap` client with Community's 10 s timeout and permissive `scannerTLSConfig` for direct-TLS endpoints (64 KiB read cap, strict Go `encoding/xml` stream parsing, DTD/entity directives rejected, no external references). |
 
 ## Limits
 

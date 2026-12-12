@@ -167,3 +167,82 @@ func TestMultiFindingDataBounds(t *testing.T) {
 		t.Fatal("one omission marker changed another record")
 	}
 }
+
+func TestPerFindingReviewMixedWithObservedSibling(t *testing.T) {
+	module := Module{ManifestEntry: ManifestEntry{
+		ID:          "ssh-algorithms",
+		Title:       "SSH Transport Algorithm and Host-Key Observation",
+		Description: "Evaluates live SSHv2 transport handshake offers and host key size.",
+		References:  []string{"https://terrapin-attack.com/"},
+	}}
+	// Mixed result: a confirmed observed CBC finding sets result.Verdict=vulnerable,
+	// while the Terrapin prerequisite-only finding declares review=true. The
+	// prerequisite record MUST stay a zero-risk SIRIUS-REVIEW record with
+	// confidence 0.3 and empty CVEID rather than inheriting vulnerable confidence
+	// or producing a canonical confirmed CVE-2023-48795 record.
+	mixed := completed(sdk.Vulnerable, map[string]any{"strict_kex": false},
+		sdk.Finding{
+			ID:       "cbc",
+			Title:    "SSH CBC cipher offered",
+			Severity: "low",
+			Metadata: map[string]any{"evidence_class": "observed", "direction": "both"},
+		},
+		sdk.Finding{
+			ID:       "review-cve-2023-48795",
+			Title:    "SSH Terrapin transport prerequisites present (CVE-2023-48795): needs review",
+			Severity: "info",
+			Metadata: map[string]any{
+				"review":               true,
+				"evidence_class":       "prerequisite",
+				"related_cve":          "CVE-2023-48795",
+				"catalog_condition_id": "CVE-2023-48795",
+				"prerequisite_met":     true,
+				"impact_demonstrated":  false,
+				"strict_kex":           false,
+			},
+		},
+	)
+	records := MapResult(module, mixed)
+	if len(records) != 2 {
+		t.Fatalf("mixed records = %d, want 2", len(records))
+	}
+	cbc := records[0]
+	if cbc.VID != "SCRIBE-SSH-ALGORITHMS-CBC" || cbc.CVEID != "" || cbc.RiskScore != 2.0 || cbc.Severity != "low" || cbc.Confidence != 0.9 {
+		t.Fatalf("cbc = %+v", cbc)
+	}
+	if cbc.Metadata["review"] != false || cbc.Metadata["related_cve"] != "" || cbc.Metadata["evidence_class"] != "observed" || cbc.Metadata["verdict"] != "vulnerable" {
+		t.Fatalf("cbc metadata = %#v", cbc.Metadata)
+	}
+
+	terrapin := records[1]
+	if terrapin.VID != "SIRIUS-REVIEW-CVE-2023-48795" || terrapin.CVEID != "" || terrapin.RiskScore != 0 || terrapin.CVSSScore != 0 || terrapin.Severity != "informational" || terrapin.Confidence != 0.3 {
+		t.Fatalf("terrapin = %+v", terrapin)
+	}
+	if len(terrapin.Tags) != 2 || terrapin.Tags[0] != "scribe" || terrapin.Tags[1] != "patch-review" {
+		t.Fatalf("terrapin tags = %v", terrapin.Tags)
+	}
+	if terrapin.Metadata["review"] != true || terrapin.Metadata["related_cve"] != "CVE-2023-48795" || terrapin.Metadata["evidence_class"] != "prerequisite" {
+		t.Fatalf("terrapin metadata = %#v", terrapin.Metadata)
+	}
+
+	// Solo prerequisite finding under verdict=unknown also maps to SIRIUS-REVIEW.
+	solo := completed(sdk.Unknown, map[string]any{"strict_kex": false},
+		sdk.Finding{
+			ID:       "review-cve-2023-48795",
+			Title:    "SSH Terrapin transport prerequisites present (CVE-2023-48795): needs review",
+			Severity: "info",
+			Metadata: map[string]any{
+				"review":               true,
+				"evidence_class":       "prerequisite",
+				"related_cve":          "CVE-2023-48795",
+				"catalog_condition_id": "CVE-2023-48795",
+				"prerequisite_met":     true,
+				"impact_demonstrated":  false,
+			},
+		},
+	)
+	soloRecords := MapResult(module, solo)
+	if len(soloRecords) != 1 || soloRecords[0].VID != "SIRIUS-REVIEW-CVE-2023-48795" || soloRecords[0].CVEID != "" || soloRecords[0].Confidence != 0.3 || soloRecords[0].RiskScore != 0 {
+		t.Fatalf("solo terrapin = %+v", soloRecords)
+	}
+}

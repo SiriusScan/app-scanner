@@ -7,11 +7,12 @@ toolchain go1.24.1
 require (
 	github.com/SiriusScan/go-api v0.0.39
 	github.com/SiriusScan/pingpp v0.0.0-20261212013259-dfde490ccca2
-	github.com/SiriusScan/scribe v1.141.1
+	github.com/SiriusScan/scribe v1.142.0
 	github.com/lair-framework/go-nmap v0.0.0-20191202052157-3507e0b03523
 	github.com/projectdiscovery/goflags v0.1.68
 	github.com/projectdiscovery/naabu/v2 v2.3.4
 	github.com/stretchr/testify v1.10.0
+	golang.org/x/crypto v0.37.0
 	golang.org/x/net v0.39.0
 )
 
@@ -134,7 +135,6 @@ require (
 	github.com/zmap/zcrypto v0.0.0-20230814193918-dbe676986518 // indirect
 	go.etcd.io/bbolt v1.3.7 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	golang.org/x/crypto v0.37.0 // indirect
 	golang.org/x/exp v0.0.0-20240325151524-a685a6edb6d8 // indirect
 	golang.org/x/mod v0.24.0 // indirect
 	golang.org/x/oauth2 v0.18.0 // indirect
