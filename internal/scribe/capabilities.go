@@ -166,6 +166,8 @@ func (c *HTTPClient) Head(ctx context.Context, target sdk.Target, args []any) (a
 }
 
 // Post implements "http.post" with path, string body, and optional headers.
+// Pass "selected-origin-json" in place of the headers to send a credential-free
+// JSON POST with the same selected-origin transport and receipt metadata as Get.
 func (c *HTTPClient) Post(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	return c.bodyFunction(ctx, target, args, http.MethodPost)
 }
@@ -218,6 +220,10 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	headers := make(http.Header)
 	var hostOverride string
 	selectedOrigin := method == http.MethodGet && len(args) == 2 && args[1] == "selected-origin"
+	if method == http.MethodPost && len(args) == 2 && args[1] == "selected-origin-json" {
+		selectedOrigin = true
+		headers.Set("Content-Type", "application/json")
+	}
 	if len(args) == 2 && !selectedOrigin {
 		values, isMap := args[1].(map[string]any)
 		if !isMap || len(values) > 64 {
