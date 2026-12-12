@@ -53,6 +53,7 @@ const (
 	CapUDPExchange         = "udp.exchange"
 	CapVMwareAbout         = "vmware.about"
 	CapDNSQuery            = "dns.query"
+	CapDNSDNSSEC           = "dns.dnssec_rrset"
 	CapXMPPFeatures        = "xmpp.features"
 )
 
@@ -633,6 +634,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapUDPExchange:         udpcap.Function,
 		CapVMwareAbout:         VMwareAbout,
 		CapDNSQuery:            DNSQuery,
+		CapDNSDNSSEC:           DNSDNSSECRRset,
 		CapXMPPFeatures:        XMPPFeatures,
 	}
 }
