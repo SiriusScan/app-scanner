@@ -155,7 +155,7 @@ func (c *HTTPClient) Close() {
 // lowercase and values are arrays. Non-2xx responses are evidence; redirects
 // are not followed. Pass "selected-origin" instead of a header map to send
 // a credential-free GET without connection reuse or scheme fallback. That
-// mode also returns origin = {scheme, host_class, headers_complete}.
+// mode also returns origin = {scheme, host_class, headers_complete, observed_at}.
 func (c *HTTPClient) Get(ctx context.Context, target sdk.Target, args []any) (any, error) {
 	return c.requestBody(ctx, target, args, http.MethodGet, "")
 }
@@ -326,6 +326,7 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 		result["origin"] = map[string]any{
 			"scheme": scheme, "host_class": originHostClass(attempt.resp.Request.URL.Hostname()),
 			"headers_complete": true,
+			"observed_at":      attempt.observedAt.UTC().Format(time.RFC3339Nano),
 		}
 	}
 	return result, nil
@@ -360,9 +361,10 @@ func originHostClass(host string) string {
 }
 
 type httpAttemptResult struct {
-	resp      *http.Response
-	body      []byte
-	truncated bool
+	resp       *http.Response
+	body       []byte
+	truncated  bool
+	observedAt time.Time
 }
 
 func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, connectionHost, hostOverride string, headers http.Header, requestBody string, selectedOrigin bool) (httpAttemptResult, error) {
@@ -394,6 +396,10 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 		return httpAttemptResult{}, fmt.Errorf("HTTP request: %w", err)
 	}
 	defer resp.Body.Close()
+	var observedAt time.Time
+	if selectedOrigin {
+		observedAt = time.Now()
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
 	if err != nil {
 		return httpAttemptResult{}, fmt.Errorf("read HTTP response: %w", err)
@@ -402,7 +408,7 @@ func (c *HTTPClient) attemptHTTP(ctx context.Context, method string, u url.URL, 
 	if truncated {
 		body = truncateUTF8Bytes(body, c.maxBodyBytes)
 	}
-	return httpAttemptResult{resp: resp, body: body, truncated: truncated}, nil
+	return httpAttemptResult{resp: resp, body: body, truncated: truncated, observedAt: observedAt}, nil
 }
 
 func truncateUTF8Bytes(b []byte, maxBytes int64) []byte {
