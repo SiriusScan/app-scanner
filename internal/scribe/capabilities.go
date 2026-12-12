@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
+	"github.com/SiriusScan/scribe/capability/sshcap"
 	"github.com/SiriusScan/scribe/capability/tlscap"
 	"github.com/SiriusScan/scribe/capability/udpcap"
 )
@@ -40,6 +41,7 @@ const (
 	CapLDAPRootDSE         = "ldap.rootdse"
 	CapMailCapabilities    = "mail.capabilities"
 	CapSMBNegotiate        = "smb.negotiate"
+	CapSSHHandshake        = "ssh.handshake"
 	CapTCPExchange         = "tcp.exchange"
 	CapTLSCertificateChain = tlscap.Name
 	CapUDPExchange         = "udp.exchange"
@@ -532,6 +534,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		CapLDAPRootDSE:         ldapRootDSE,
 		CapMailCapabilities:    MailCapabilities,
 		CapSMBNegotiate:        SMBNegotiate,
+		CapSSHHandshake:        sshcap.Function,
 		CapTCPExchange:         TCPExchange,
 		CapTLSCertificateChain: tlsFn,
 		CapUDPExchange:         udpcap.Function,
