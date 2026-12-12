@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/SiriusScan/scribe"
+	"github.com/SiriusScan/scribe/capability/amqpcap"
 	"github.com/SiriusScan/scribe/capability/sshcap"
 	"github.com/SiriusScan/scribe/capability/tlscap"
 	"github.com/SiriusScan/scribe/capability/udpcap"
@@ -33,6 +34,7 @@ import (
 
 // Registered capability names exposed to Scribe modules.
 const (
+	CapAMQPNegotiate       = "amqp.negotiate"
 	CapHTTPGet             = "http.get"
 	CapHTTPHead            = "http.head"
 	CapHTTPPost            = "http.post"
@@ -526,6 +528,7 @@ func FunctionsWithTLS(httpClient *HTTPClient, tlsClient *tlscap.Client) map[stri
 		tlsFn = tlsClient.Function
 	}
 	return map[string]sdk.Function{
+		CapAMQPNegotiate:       amqpcap.Function,
 		CapHTTPGet:             httpClient.Get,
 		CapHTTPHead:            httpClient.Head,
 		CapHTTPPost:            httpClient.Post,
