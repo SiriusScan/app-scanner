@@ -41,6 +41,7 @@ const (
 	CapTCPExchange  = "tcp.exchange"
 	CapUDPExchange  = "udp.exchange"
 	CapDNSQuery     = "dns.query"
+	CapXMPPFeatures = "xmpp.features"
 )
 
 const (
@@ -518,6 +519,7 @@ func Functions(httpClient *HTTPClient) map[string]sdk.Function {
 		CapTCPExchange:  TCPExchange,
 		CapUDPExchange:  udpcap.Function,
 		CapDNSQuery:     DNSQuery,
+		CapXMPPFeatures: XMPPFeatures,
 	}
 }
 

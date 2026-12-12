@@ -80,6 +80,7 @@ The registered capabilities are:
 | `smb.negotiate` | Delegates to Scribe's shared `capability/smbcap` client with Community's 10 s timeout bound (64 KiB Direct TCP frame cap, single pre-session SMB2/3 NEGOTIATE, no SMB1 probe, no login/session setup). |
 | `tcp.exchange` | Bounded single-connection TCP exchange (`TCPExchange`) supporting permissive legacy TLS (`target.tls = true`) and opt-in trailing `{encoding = "hex"}` for binary wire protocols returning lowercase `data_hex` (64 KiB per step, 448 KiB decoded budget per direction, atomic failure on error; legacy text mode remains the default). |
 | `udp.exchange` | Scribe's `udpcap` single-datagram (or 1..16-step sequence) UDP exchange (up to 65507 bytes per datagram), also supporting opt-in trailing `{encoding = "hex"}` with lowercase `data_hex` and a 448 KiB decoded budget per direction (atomic failure on error; legacy text mode remains the default). |
+| `xmpp.features` | Delegates to Scribe's shared `capability/xmppcap` client with Community's 10 s timeout and permissive `scannerTLSConfig` for direct-TLS endpoints (64 KiB read cap, strict Go `encoding/xml` stream parsing, DTD/entity directives rejected, no external references). |
 
 ## Limits
 
