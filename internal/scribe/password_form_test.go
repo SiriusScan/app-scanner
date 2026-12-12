@@ -35,7 +35,7 @@ func TestHTTPSelectedOriginPasswordForm(t *testing.T) {
 		{"disabled-fieldset", "<form><fieldset disabled>" + input + "</fieldset></form>", "absent", false},
 		{"legend-exception", "<form><fieldset disabled><legend>" + input + "</legend></fieldset></form>", "http", false},
 		{"inert", "<template><form>" + input + "</form></template><script>'<form>" + input + "</form>'</script>", "absent", false},
-		{"oversized", strings.Repeat(" ", passwordFormBodyLimit) + "<form>" + input + "</form>", "unknown", false},
+		{"oversized", strings.Repeat(" ", htmlBodyLimit) + "<form>" + input + "</form>", "unknown", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32

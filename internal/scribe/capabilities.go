@@ -156,6 +156,7 @@ func (c *HTTPClient) Close() {
 // are not followed. Pass "selected-origin" instead of a header map to send
 // a credential-free GET without connection reuse or scheme fallback. That
 // mode also returns origin = {scheme, host_class, headers_complete, observed_at}.
+// "selected-origin-mixed-content" adds a typed mixed_active declaration summary.
 // "selected-origin-password-form" adds bounded local HTML classification in
 // password_form_action ("http", "absent", or "unknown").
 func (c *HTTPClient) Get(ctx context.Context, target sdk.Target, args []any) (any, error) {
@@ -226,7 +227,8 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 		mode, _ = args[1].(string)
 	}
 	passwordForm := mode == "selected-origin-password-form"
-	selectedOrigin := mode == "selected-origin" || passwordForm
+	mixedContent := mode == "selected-origin-mixed-content"
+	selectedOrigin := mode == "selected-origin" || passwordForm || mixedContent
 	if method == http.MethodPost && len(args) == 2 && args[1] == "selected-origin-json" {
 		selectedOrigin = true
 		headers.Set("Content-Type", "application/json")
@@ -344,6 +346,9 @@ func (c *HTTPClient) requestBody(ctx context.Context, target sdk.Target, args []
 	}
 	if passwordForm {
 		result["password_form_action"] = passwordFormActionState(attempt)
+	}
+	if mixedContent {
+		result["mixed_active"] = mixedActiveDeclaration(attempt)
 	}
 	return result, nil
 }

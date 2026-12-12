@@ -482,3 +482,36 @@ func TestHTTPPostSelectedOriginJSON(t *testing.T) {
 		t.Fatalf("scheme mismatch response=%#v requests=%d", resp, requests.Load())
 	}
 }
+
+func TestHTTPSelectedOriginModes(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!doctype html><title>Fixture</title>")
+	}))
+	defer server.Close()
+	ip, port := endpoint(t, server)
+	target := sdk.Target{Host: "fixture.example", IP: ip, Port: port, Protocol: "tcp", TLS: true}
+	client := newTestClient(t)
+	for mode, classification := range map[string]string{
+		"selected-origin-password-form": "password_form_action",
+		"selected-origin-mixed-content": "mixed_active",
+	} {
+		resp := responseMap(t)(client.Get(t.Context(), target, []any{"/", mode}))
+		origin, _ := resp["origin"].(map[string]any)
+		stamp, _ := origin["observed_at"].(string)
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil || resp[classification] == nil {
+			t.Fatalf("%s: expected receipt timestamp and %s, got %#v", mode, classification, resp)
+		}
+	}
+	if result, err := client.Get(t.Context(), target, []any{"/", "selected-origin-json"}); err == nil || result != nil {
+		t.Fatalf("GET with POST mode: result=%#v err=%v", result, err)
+	}
+	if result, err := client.Post(t.Context(), target, []any{"/", "{}", "selected-origin"}); err == nil || result != nil {
+		t.Fatalf("POST with GET mode: result=%#v err=%v", result, err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("requests=%d, want 2", got)
+	}
+}
