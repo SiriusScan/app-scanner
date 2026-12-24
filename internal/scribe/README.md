@@ -210,12 +210,17 @@ The scan stores it in `sub_scans.network.metadata.scribe_coverage`:
 ```json
 {"version": 1, "selected": 3, "hosts": 1,
  "totals": {"not_matched": 1, "inconclusive": 1},
- "modules": [{"id": "ntp-control", "digest": "b6f15b3c22f7",
+ "modules": [
+  {"id": "ntp-control", "digest": "b6f15b3c22f7",
    "counts": {"inconclusive": 1},
    "reasons": [{"outcome": "inconclusive", "code": "probe_incomplete", "count": 1}],
    "checks": [{"host": "192.0.2.5", "port": 123, "protocol": "udp",
-     "outcome": "inconclusive", "reason": "probe_incomplete", "operator_selected": true}]}],
- "unavailable": ["retired-module"], "checks_omitted": 1}
+     "outcome": "inconclusive", "reason": "probe_incomplete", "operator_selected": true}]},
+  {"id": "ssh-policy", "digest": "0a1b2c3d4e5f",
+   "counts": {"not_matched": 1},
+   "checks": [{"host": "192.0.2.5", "port": 22, "protocol": "tcp",
+     "outcome": "not_matched"}]}],
+ "unavailable": ["retired-module"]}
 ```
 
 `selected` counts modules, including the `unavailable` ones the catalog does not
