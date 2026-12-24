@@ -150,14 +150,20 @@ func logModuleSelection(scanID string, plan admittedScanPlan) {
 }
 
 // runScribePhase runs the selected Scribe modules for one host after nmap
-// and records their findings under the "scribe" source. Nothing here can fail
-// or cancel the scan: errors are logged and the phase is skipped.
+// and records their findings under the "scribe" source, plus what every
+// selected module did in the scan's coverage record. Nothing here can fail or
+// cancel the scan: errors are logged and the phase is skipped.
 func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost sirius.Host, details []nmap.PortDetail, enumerated []int, reports *inventoryReportTally) {
-	if sm.scribe == nil || sm.scribe.runner == nil {
+	// The selection was resolved once at admission (defaults included).
+	if len(sm.scribeSelection) == 0 {
 		return
 	}
-	// The selection was resolved once at admission (defaults included).
-	if len(sm.scribeSelection) == 0 || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		sm.skipScribePhase(ctx, ip)
+		return
+	}
+	if sm.scribe == nil || sm.scribe.runner == nil {
+		sm.saveScribeCoverage(ip, scribe.HostChecks(sm.scribeSelection, scribe.OutcomeFailed, scribe.ReasonEngineUnavailable))
 		return
 	}
 	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...), PolicyArgs: sm.scribePolicyArgs}
@@ -169,6 +175,15 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	start := time.Now()
 	records, summary, err := sm.scribe.runner.RunForHost(ctx, facts, selection)
 	duration := time.Since(start)
+	if ctx.Err() != nil {
+		// Findings of a stopped scan are not stored, so they are not reported.
+		for i := range summary.Checks {
+			if summary.Checks[i].Outcome == scribe.OutcomeFinding {
+				summary.Checks[i].Outcome, summary.Checks[i].Reason = scribe.OutcomeCancelled, scribe.ReasonScanCancelled
+			}
+		}
+	}
+	sm.saveScribeCoverage(ip, summary.Checks)
 	if err != nil {
 		slog.Warn("Scribe phase did not run", "scan_id", sm.currentScanID, "ip", ip, "error", err)
 		return
@@ -206,6 +221,34 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	}
 	if err := sm.recordVulnerabilityResults(ip, host, scribe.SourceName, reports); err != nil {
 		slog.Warn("Failed to record Scribe results", "ip", ip, "error", err)
+	}
+}
+
+// skipScribePhase records why no selected module ran on a host.
+func (sm *ScanManager) skipScribePhase(ctx context.Context, ip string) {
+	outcome, reason := scribe.OutcomeNoEndpoint, scribe.ReasonPhaseOff
+	if ctx.Err() != nil {
+		outcome, reason = scribe.OutcomeCancelled, scribe.ReasonScanCancelled
+	}
+	sm.saveScribeCoverage(ip, scribe.HostChecks(sm.scribeSelection, outcome, reason))
+}
+
+// saveScribeCoverage adds one host's checks to the scan's coverage record. A
+// cancelled scan still takes them: they say what did and did not run, and
+// change neither a status nor a finding.
+func (sm *ScanManager) saveScribeCoverage(ip string, checks []scribe.Check) {
+	if len(checks) == 0 {
+		return
+	}
+	err := sm.scanUpdater.UpdateForScan(context.Background(), sm.currentScanID, func(scan *store.ScanResult) error {
+		if network, ok := scan.SubScans["network"]; ok {
+			recordScribeCoverage(&network, ip, checks)
+			scan.SubScans["network"] = network
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Warn("Failed to record Scribe coverage", "scan_id", sm.currentScanID, "ip", ip, "error", err)
 	}
 }
 

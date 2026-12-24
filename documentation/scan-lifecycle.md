@@ -17,6 +17,8 @@ scans and requests cancelled before network dequeue; the previous local network 
 is never used to reject cancellation of a newer authoritative scan. Untargeted
 commands are rejected. Completed, failed,
 cancelled and cancelling snapshots are preserved during progress updates.
+The one late write they accept is Scribe coverage (what each selected check did),
+which changes neither status, progress nor findings.
 Overall success requires every enabled sub-scan to succeed. Failed or cancelled
 sub-scans are never aggregated as a successful overall scan.
 
