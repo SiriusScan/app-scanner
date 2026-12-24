@@ -1,0 +1,162 @@
+{
+  "hosts": [
+    {
+      "id": "127.0.0.1",
+      "ip": "127.0.0.1",
+      "sources": [
+        "network"
+      ]
+    }
+  ],
+  "status": "completed",
+  "submissions": [
+    {
+      "host": {
+        "cpe": null,
+        "hid": "",
+        "hostname": "",
+        "ip": "127.0.0.1",
+        "notes": null,
+        "os": "",
+        "osversion": "",
+        "ports": [
+          {
+            "number": 1,
+            "protocol": "tcp",
+            "service_name": "http",
+            "service_product": "FixtureWidget",
+            "state": "open"
+          }
+        ],
+        "users": null
+      },
+      "source": {
+        "config": "config",
+        "name": "nmap",
+        "version": "version"
+      }
+    },
+    {
+      "host": {
+        "cpe": null,
+        "hid": "",
+        "hostname": "",
+        "ip": "127.0.0.1",
+        "notes": null,
+        "os": "",
+        "osversion": "",
+        "ports": null,
+        "users": null,
+        "vulnerabilities": [
+          {
+            "confidence": 0.9,
+            "cve_id": "CVE-2099-0042",
+            "cvss_score": 7.5,
+            "description": "Fixture module tcp-widget.\n\nFixture widget build broken-1 on channel legacy.",
+            "metadata": {
+              "data": {
+                "checks": {
+                  "build_header": true,
+                  "console_marker": true,
+                  "status": 200
+                },
+                "confidence": {
+                  "detection": {
+                    "basis": "console marker and build header",
+                    "score": 2
+                  },
+                  "stack": {
+                    "basis": "release channel header",
+                    "score": 3
+                  }
+                },
+                "cve": "CVE-2099-0042",
+                "summary": "Fixture widget build broken-1 on channel legacy."
+              },
+              "engine": "scribe",
+              "module_id": "tcp-widget",
+              "module_sha256": "cff89637614816a250d20a470860b18c45d21a056ef1702c3851da0b797bf32f",
+              "port": 1,
+              "protocol": "tcp",
+              "related_cve": "CVE-2099-0042",
+              "script": "tcp-widget",
+              "service": "http",
+              "service_info": "http (FixtureWidget)",
+              "verdict": "vulnerable"
+            },
+            "riskScore": 7.5,
+            "severity": "high",
+            "tags": [
+              "scribe"
+            ],
+            "title": "Fixture tcp-widget",
+            "vid": "CVE-2099-0042"
+          },
+          {
+            "confidence": 0.9,
+            "cvss_score": 5,
+            "description": "Fixture module tcp-policy. (detected by Scribe module tcp-policy)",
+            "metadata": {
+              "data": {
+                "outcome": "matched"
+              },
+              "engine": "scribe",
+              "evidence": "fixture",
+              "evidence_class": "observed",
+              "finding_metadata": {
+                "evidence_class": "observed"
+              },
+              "module_id": "tcp-policy",
+              "module_sha256": "9bc91ad794607ea3e84e6c5f61f90892f8374f879d3a50225b894b1b3de5ca9a",
+              "port": 1,
+              "protocol": "tcp",
+              "related_cve": "",
+              "script": "tcp-policy",
+              "service": "http",
+              "service_info": "http (FixtureWidget)",
+              "verdict": "vulnerable"
+            },
+            "riskScore": 5,
+            "severity": "medium",
+            "tags": [
+              "scribe"
+            ],
+            "title": "Fixture exposed",
+            "vid": "SCRIBE-TCP-POLICY-EXPOSED"
+          }
+        ]
+      },
+      "source": {
+        "config": "config",
+        "name": "scribe",
+        "version": "version"
+      }
+    }
+  ],
+  "vulnerabilities": [
+    {
+      "description": "Fixture module tcp-widget.\n\nFixture widget build broken-1 on channel legacy.",
+      "host_id": "127.0.0.1",
+      "id": "CVE-2099-0042",
+      "port": 1,
+      "protocol": "tcp",
+      "risk_score": 7.5,
+      "scan_source": "network",
+      "service_info": "http (FixtureWidget)",
+      "severity": "high",
+      "title": "Fixture tcp-widget"
+    },
+    {
+      "description": "Fixture module tcp-policy. (detected by Scribe module tcp-policy)",
+      "host_id": "127.0.0.1",
+      "id": "SCRIBE-TCP-POLICY-EXPOSED",
+      "port": 1,
+      "protocol": "tcp",
+      "risk_score": 5,
+      "scan_source": "network",
+      "service_info": "http (FixtureWidget)",
+      "severity": "medium",
+      "title": "Fixture exposed"
+    }
+  ]
+}
