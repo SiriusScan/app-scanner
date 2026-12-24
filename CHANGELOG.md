@@ -25,6 +25,18 @@
 
 ### Added
 
+- **Scribe coverage**: every selected Scribe check now leaves a record per host,
+  in `sub_scans.network.metadata.scribe_coverage`: finding, passed, could not
+  decide, nothing to check, failed or cancelled, with a reason code. The record
+  is capped at 32 KiB and its totals stay exact when detail is cut. It survives
+  completion and cancellation and never creates or closes a finding.
+- **UDP checks run**: a selected module that accepts UDP is given the
+  `endpoint_ip` and `endpoint_port` saved in the profile, on that host only.
+  `ntp-control`, `dtls-negotiation`, `ipsec-negotiation` and the UDP checks in
+  other modules never had an endpoint before. There is no UDP port scan, and
+  scans without such a module send no UDP.
+- Saved settings that no longer match a module's catalog entry now stop that
+  module only, not every Scribe module on the host.
 - **Default module selection & strict entry validation**:
   - `enabled_scripts` supports bare NSE names, `scribe:<id>`, `*`, and the
     reserved `sirius:defaults` marker (opting custom profiles into repository

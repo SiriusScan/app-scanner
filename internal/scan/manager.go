@@ -557,6 +557,7 @@ func (sm *ScanManager) scheduleTargets(targetIPs []string) {
 		netScan.Type, netScan.Enabled, netScan.Status = "network", true, "running"
 		netScan.Progress.Total, netScan.Progress.Completed = len(targetIPs), 0
 		projectInventoryReports(&netScan, inventoryReportTally{}, inventoryAccountingStart)
+		startScribeCoverage(&netScan, sm.scribeSelection, sm.droppedScribe)
 		scan.SubScans["network"] = netScan
 		scan.HostsCompleted = 0
 		if scan.StartTime == "" {
@@ -581,7 +582,11 @@ func (sm *ScanManager) scheduleTargets(targetIPs []string) {
 // scanIP performs the actual scanning of a single IP using a sequential pipeline
 func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 	var reports inventoryReportTally
+	scribePhase := false // set once the phase that accounts for every selected check is reached
 	defer func() {
+		if !scribePhase {
+			sm.skipScribePhase(ctx, ip)
+		}
 		// Cancelled/replaced runs must not contribute progress or success.
 		if ctx.Err() != nil {
 			return
@@ -730,6 +735,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 	// PHASE 2: Vulnerability Scanning (Nmap + Scribe)
 	if contains(sm.currentScanOptions.ScanTypes, "vulnerability") {
 		slog.Debug("Phase 2: Vulnerability scan", "ip", ip)
+		scribePhase = true
 
 		// Determine which ports to scan
 		var portList string
@@ -745,7 +751,9 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 			slog.Warn("Enumeration returned no ports for host with no port_range; falling back to common service ports for vulnerability scan",
 				"ip", ip, "enum_failed", enumFailed, "host_alive", hostAlive, "port_list", portList)
 		default:
-			slog.Warn("No ports discovered and no port_range specified, skipping vulnerability scan", "ip", ip)
+			slog.Warn("No ports discovered and no port_range specified, skipping nmap", "ip", ip)
+			// UDP checks name their own endpoint and need no TCP port.
+			sm.runScribePhase(ctx, ip, sirius.Host{}, nil, nil, &reports)
 			slog.Debug("Scan completed", "ip", ip)
 			return
 		}
