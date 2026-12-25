@@ -115,6 +115,7 @@ func redisHelloCatalog(t *testing.T) (*Catalog, Module) {
 func TestRedisHelloRegisteredModule(t *testing.T) {
 	_, module := redisHelloCatalog(t)
 	const asOf = "2026-08-18T03:15:58Z"
+	const implausible = "2038-01-01T00:00:00Z"
 	for _, tc := range []struct {
 		name, product, version, at string
 		port                       uint16
@@ -124,7 +125,10 @@ func TestRedisHelloRegisteredModule(t *testing.T) {
 		{"Redis 7.0", "redis", "7.0.15", asOf, 6379, true, true},
 		{"Redis 8.0", "redis", "8.0.6", asOf, 6379, true, true},
 		{"pre-snapshot", "redis", "8.0.6", "2026-08-18T03:15:57Z", 6379, true, false},
-		{"needs refresh", "redis", "8.0.6", "2027-01-01T00:00:00Z", 6379, true, false},
+		{"ended, first day of 2027", "redis", "8.0.6", "2027-01-01T00:00:00Z", 6379, true, true},
+		{"ended, mid 2027", "redis", "8.0.6", "2027-06-01T00:00:00Z", 6379, true, true},
+		{"ended, years later", "redis", "8.0.6", "2037-12-31T23:59:59Z", 6379, true, true},
+		{"implausible clock", "redis", "8.0.6", implausible, 6379, true, false},
 		{"extended 6.2", "redis", "6.2.21", asOf, 6379, true, false},
 		{"extended 7.2", "redis", "7.2.4", asOf, 6379, true, false},
 		{"supported 7.4", "redis", "7.4.6", asOf, 6379, true, false},
@@ -158,6 +162,11 @@ func TestRedisHelloRegisteredModule(t *testing.T) {
 			})
 			if err != nil || (calls == 1) != (tc.port == 6379) || (len(out.Findings) == 1) != tc.match {
 				t.Fatalf("calls=%d output=%+v err=%v", calls, out, err)
+			}
+			if tc.at == implausible {
+				if reason := out.Data.(map[string]any)["reason"]; reason != "unsupported_clock" {
+					t.Fatalf("reason=%v, want unsupported_clock", reason)
+				}
 			}
 			if tc.match {
 				meta := out.Findings[0].Metadata
