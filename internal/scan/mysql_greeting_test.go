@@ -55,6 +55,10 @@ func TestMySQLGreetingCalendar(t *testing.T) {
 		{"unknown product", "8.0.46", "2026-11-01T00:00:00Z", "inconclusive", ""},
 		{"unknown fork", "8.0.46-Percona", "2026-11-01T00:00:00Z", "inconclusive", ""},
 		{"hidden version", "MariaDB", "2026-11-01T00:00:00Z", "inconclusive", ""},
+		{"Oracle ended, last day of 2026", "8.0.46-commercial", "2026-12-31T23:59:59Z", "matched", "2026-04-21"},
+		{"Oracle ended, first day of 2027", "8.0.46-commercial", "2027-01-01T00:00:00Z", "matched", "2026-04-21"},
+		{"MariaDB ended, mid 2027", "5.5.5-10.6.28-MariaDB", "2027-06-01T00:00:00Z", "matched", "2026-07-06"},
+		{"MariaDB ended, years later", "5.5.5-10.6.28-MariaDB", "2037-12-31T23:59:59Z", "matched", "2026-07-06"},
 		{"absent clock", "5.7.44-commercial", "", "inconclusive", ""},
 		{"out of calendar clock", "5.7.44-commercial", "2038-01-01T00:00:00Z", "inconclusive", ""},
 	} {
@@ -96,14 +100,7 @@ func TestMySQLGreetingSourceAndAdmission(t *testing.T) {
 	t.Setenv("SIRIUS_API_KEY_FILE", "")
 	t.Setenv("SIRIUS_API_KEY", "test-key")
 	catalog, _ := mysqlGreetingCatalog(t)
-	if today := time.Now().UTC().Format("2006-01-02"); today < "2026-07-06" || today >= "2027-01-01" {
-		t.Skip("live clock outside the fixture's positive calendar window")
-	}
-	runner, err := scribe.NewRunner(catalog, scribe.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runner.Close()
+	runner := newFixedClockRunner(t, catalog, scribe.CapTCPExchange, lifecycleTestClock)
 
 	submitted := make(chan SourcedHostRequest, 4)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +216,7 @@ func TestMySQLGreetingSourceAndAdmission(t *testing.T) {
 				if rec.VID != "SCRIBE-MYSQL-GREETING-"+tc.expected || rec.CVEID != "" ||
 					rec.Metadata["port"] != float64(port) || meta["catalog_condition_id"] != rec.VID ||
 					meta["source_kind"] != "mysql_protocol_v10_greeting" || meta["evidence_class"] != "lifecycle" ||
+					meta["evaluated_at"] != lifecycleTestClock ||
 					meta["end_of_support_reached"] != true || meta["deployment_support_verified"] != false {
 					t.Fatalf("record = %+v", rec)
 				}

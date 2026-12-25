@@ -236,8 +236,38 @@ func TestVirtualizationPublicBuildClockBoundariesAndGuards(t *testing.T) {
 			wantFindings: 0,
 		},
 		{
-			name:         "Clock outside reviewed catalog window (2027-01-01) is inconclusive",
-			fn:           stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2027-01-01T00:00:00Z"),
+			name:          "ESXi 7.0 stays matched on 2027-01-01",
+			fn:            stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2027-01-01T00:00:00Z"),
+			wantOutcome:   "matched",
+			wantReason:    "upstream_end_of_security_support_reached",
+			wantFindings:  1,
+			wantPhase:     "technical_guidance_no_security_patches",
+			wantEndOfSupp: "2025-10-02",
+			wantPublished: "2025-07-15",
+		},
+		{
+			name:          "ESXi 7.0 stays matched on 2027-06-01",
+			fn:            stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2027-06-01T00:00:00Z"),
+			wantOutcome:   "matched",
+			wantReason:    "upstream_end_of_security_support_reached",
+			wantFindings:  1,
+			wantPhase:     "end_of_service_life",
+			wantEndOfSupp: "2025-10-02",
+			wantPublished: "2025-07-15",
+		},
+		{
+			name:          "ESXi 7.0 stays matched years later",
+			fn:            stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2037-12-31T23:59:59Z"),
+			wantOutcome:   "matched",
+			wantReason:    "upstream_end_of_security_support_reached",
+			wantFindings:  1,
+			wantPhase:     "end_of_service_life",
+			wantEndOfSupp: "2025-10-02",
+			wantPublished: "2025-07-15",
+		},
+		{
+			name:         "Implausible clock (2038-01-01) is inconclusive",
+			fn:           stubESXi("7.0.3", "24784741", "7.0.3.0", "7.0", "2038-01-01T00:00:00Z"),
 			wantOutcome:  "inconclusive",
 			wantReason:   "unsupported_clock",
 			wantFindings: 0,
@@ -275,6 +305,7 @@ func TestVirtualizationPublicBuildClockBoundariesAndGuards(t *testing.T) {
 
 func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 	catalog, module := virtualizationPublicBuildCatalog(t)
+	vmwareAbout := withObservedAt(lifecycleTestClock, scribe.VMwareAbout)
 
 	var esxi7Reqs atomic.Int64
 	esxi7Srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -341,7 +372,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 	ip7, port7 := parsePort(esxi7Srv)
 	res7 := runVirtualizationTask(t, module, sdk.Target{
 		Host: ip7, IP: ip7, Port: port7, Protocol: "tcp", State: "open", Service: "https", TLS: true,
-	}, map[string]any{"service_role": "esxi-host-management"}, scribe.VMwareAbout)
+	}, map[string]any{"service_role": "esxi-host-management"}, vmwareAbout)
 	if res7.Status != sdk.Completed {
 		t.Fatalf("ESXi 7.0 run failed: status=%s err=%s", res7.Status, res7.Error)
 	}
@@ -368,7 +399,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 		fm["technical_guidance_end_date"] != "2027-04-02" || fm["security_support_ended"] != true ||
 		fm["technical_guidance_includes_security_patches"] != false ||
 		fm["extended_support_entitlement_verified"] != false || fm["deployment_support_verified"] != false ||
-		fm["service_role"] != "esxi-host-management" {
+		fm["service_role"] != "esxi-host-management" || fm["evaluated_at"] != lifecycleTestClock {
 		t.Fatalf("unexpected finding_metadata: %#v", fm)
 	}
 
@@ -401,7 +432,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 	ipCB, portCB := parsePort(crossBranchSrv)
 	resCB := runVirtualizationTask(t, module, sdk.Target{
 		Host: ipCB, IP: ipCB, Port: portCB, Protocol: "tcp", State: "open", Service: "https", TLS: true,
-	}, map[string]any{"service_role": "esxi-host-management"}, scribe.VMwareAbout)
+	}, map[string]any{"service_role": "esxi-host-management"}, vmwareAbout)
 	cbData, _ := resCB.Output.Data.(map[string]any)
 	if crossBranchReqs.Load() != 1 || cbData["outcome"] != "inconclusive" ||
 		cbData["reason"] != "version_build_mismatch" || len(scribe.MapResult(module, resCB)) != 0 {
@@ -413,7 +444,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 	res8 := runVirtualizationTask(t, module, sdk.Target{
 		Host: ip8, IP: ip8, Port: port8, Protocol: "tcp", State: "open", Service: "https",
 		Product: "VMware ESXi", Version: "6.5.0", TLS: true,
-	}, map[string]any{"service_role": "esxi-host-management"}, scribe.VMwareAbout)
+	}, map[string]any{"service_role": "esxi-host-management"}, vmwareAbout)
 	if esxi8Reqs.Load() != 1 || len(scribe.MapResult(module, res8)) != 0 {
 		t.Fatalf("ESXi 8.0 should emit 0 findings after 1 request: reqs=%d res=%+v", esxi8Reqs.Load(), res8)
 	}
@@ -422,7 +453,7 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 	ipVC, portVC := parsePort(vcSrv)
 	resVC := runVirtualizationTask(t, module, sdk.Target{
 		Host: ipVC, IP: ipVC, Port: portVC, Protocol: "tcp", State: "open", Service: "https", TLS: true,
-	}, map[string]any{"service_role": "esxi-host-management"}, scribe.VMwareAbout)
+	}, map[string]any{"service_role": "esxi-host-management"}, vmwareAbout)
 	if vcReqs.Load() != 1 || len(scribe.MapResult(module, resVC)) != 0 {
 		t.Fatalf("vCenter must emit 0 findings after 1 request: reqs=%d res=%+v", vcReqs.Load(), resVC)
 	}
@@ -431,10 +462,10 @@ func TestVirtualizationPublicBuildEndToEndAndCommunityPayload(t *testing.T) {
 	beforeReqs := esxi7Reqs.Load()
 	resNoRole := runVirtualizationTask(t, module, sdk.Target{
 		Host: ip7, IP: ip7, Port: port7, Protocol: "tcp", State: "open", Service: "https", TLS: true,
-	}, map[string]any{}, scribe.VMwareAbout)
+	}, map[string]any{}, vmwareAbout)
 	resForgedArg := runVirtualizationTask(t, module, sdk.Target{
 		Host: ip7, IP: ip7, Port: port7, Protocol: "tcp", State: "open", Service: "https", TLS: true,
-	}, map[string]any{"service_role": "esxi-host-management", "build": "4564106"}, scribe.VMwareAbout)
+	}, map[string]any{"service_role": "esxi-host-management", "build": "4564106"}, vmwareAbout)
 	if esxi7Reqs.Load() != beforeReqs {
 		t.Fatalf("missing role or forged arg must send 0 wire requests, saw %d extra", esxi7Reqs.Load()-beforeReqs)
 	}

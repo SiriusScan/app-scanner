@@ -457,8 +457,47 @@ func TestTDSPreloginBuildCalendarAndGuards(t *testing.T) {
 			wantReason:  "managed_cloud_endpoint_excluded",
 		},
 		{
-			name:        "Out-of-calendar clock yields inconclusive",
-			reply:       reply(13, 0, 6500, "2028-01-01T00:00:00Z"),
+			name:               "SQL Server 2016 SP3 stays matched on 2027-01-01",
+			reply:              reply(13, 0, 6500, "2027-01-01T00:00:00Z"),
+			wantCalls:          1,
+			wantOutcome:        "matched",
+			wantReason:         "upstream_end_of_support_reached",
+			wantFinding:        true,
+			wantEndDate:        "2026-07-14",
+			wantSupportTier:    "microsoft_fixed_lifecycle_extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      true,
+			wantLifecyclePhase: "end_of_support",
+		},
+		{
+			name:               "SQL Server 2016 SP3 stays matched on 2027-06-01",
+			reply:              reply(13, 0, 6500, "2027-06-01T00:00:00Z"),
+			wantCalls:          1,
+			wantOutcome:        "matched",
+			wantReason:         "upstream_end_of_support_reached",
+			wantFinding:        true,
+			wantEndDate:        "2026-07-14",
+			wantSupportTier:    "microsoft_fixed_lifecycle_extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      true,
+			wantLifecyclePhase: "end_of_support",
+		},
+		{
+			name:               "SQL Server 2016 SP3 stays matched after its ESU program",
+			reply:              reply(13, 0, 6500, "2037-12-31T23:59:59Z"),
+			wantCalls:          1,
+			wantOutcome:        "matched",
+			wantReason:         "upstream_end_of_support_reached",
+			wantFinding:        true,
+			wantEndDate:        "2026-07-14",
+			wantSupportTier:    "microsoft_fixed_lifecycle_extended_support",
+			wantESUAvailable:   true,
+			wantESUActive:      false,
+			wantLifecyclePhase: "end_of_support",
+		},
+		{
+			name:        "Implausible clock yields inconclusive",
+			reply:       reply(13, 0, 6500, "2038-01-01T00:00:00Z"),
 			wantCalls:   1,
 			wantOutcome: "inconclusive",
 			wantReason:  "unsupported_clock",
@@ -541,14 +580,7 @@ func TestTDSPreloginBuildCommunityLoopbackAndSourcePayload(t *testing.T) {
 	t.Setenv("SIRIUS_API_KEY_FILE", "")
 	t.Setenv("SIRIUS_API_KEY", "test-key")
 	catalog, _ := tdsPreloginCatalog(t)
-	if today := time.Now().UTC().Format("2006-01-02"); today < "2026-07-16" || today >= "2027-01-01" {
-		t.Skip("live clock outside fixture calendar window")
-	}
-	runner, err := scribe.NewRunner(catalog, scribe.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runner.Close()
+	runner := newFixedClockRunner(t, catalog, scribe.CapTDSPrelogin, lifecycleTestClock)
 
 	submitted := make(chan SourcedHostRequest, 8)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -818,6 +850,7 @@ func TestTDSPreloginBuildCommunityLoopbackAndSourcePayload(t *testing.T) {
 					meta["product"] != "Microsoft SQL Server" ||
 					meta["release"] != tc.wantRelease ||
 					meta["end_of_support_date"] != tc.wantEndDate ||
+					meta["evaluated_at"] != lifecycleTestClock ||
 					meta["build_published_on"] == "" ||
 					meta["paid_esu_start_date"] == "" ||
 					meta["paid_esu_program_active"] != tc.wantESUActive ||

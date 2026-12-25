@@ -22,12 +22,6 @@ func TestRedisHelloSourceSubmission(t *testing.T) {
 	if root == "" {
 		t.Skip("set REDIS_HELLO_SCRIPTS to the registered scripts checkout")
 	}
-	// The fixture exercises a historical policy snapshot through the real
-	// scanner clock. The controlled-clock module tests cover either boundary.
-	now := time.Now().UTC().Format(time.RFC3339)
-	if now < "2026-08-18T03:15:58Z" || now >= "2027-01-01T00:00:00Z" {
-		t.Skip("scanner clock is outside the positive fixture's policy snapshot window")
-	}
 	t.Setenv("SIRIUS_API_KEY_FILE", "")
 	t.Setenv("SIRIUS_API_KEY", "test-key")
 	ctx := context.Background()
@@ -35,11 +29,7 @@ func TestRedisHelloSourceSubmission(t *testing.T) {
 	if err := catalog.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	runner, err := scribe.NewRunner(catalog, scribe.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runner.Close()
+	runner := newFixedClockRunner(t, catalog, scribe.CapTCPExchange, lifecycleTestClock)
 
 	submitted := make(chan []byte, 2)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -154,9 +144,8 @@ func TestRedisHelloSourceSubmission(t *testing.T) {
 					meta["running_product_verified"] != false || meta["deployment_support_verified"] != false {
 					t.Fatalf("unexpected serialized record: %s", raw)
 				}
-				observedAt, _ := meta["evaluated_at"].(string)
-				if _, err := time.Parse(time.RFC3339, observedAt); err != nil {
-					t.Fatalf("invalid observation timestamp %q: %v", observedAt, err)
+				if meta["evaluated_at"] != lifecycleTestClock {
+					t.Fatalf("evaluated_at = %v, want %s", meta["evaluated_at"], lifecycleTestClock)
 				}
 				t.Logf("Scribe source payload %s", raw)
 			default:
