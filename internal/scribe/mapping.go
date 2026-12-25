@@ -1,11 +1,14 @@
 package scribe
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/SiriusScan/go-api/sirius"
@@ -16,7 +19,7 @@ const (
 	// maxEvidenceLen matches the nmap path's per-finding evidence bound.
 	maxEvidenceLen = 512
 	// maxDataBytes bounds the module's structured data kept per record.
-	maxDataBytes = 8 << 10
+	maxDataBytes = 16 << 10
 
 	confidenceVulnerable = 0.9
 	confidenceOther      = 0.5
@@ -78,16 +81,12 @@ func MapResult(module Module, result sdk.Result) []sirius.Vulnerability {
 			confidence = confidenceVulnerable
 		}
 		records := make([]sirius.Vulnerability, 0, len(result.Output.Findings))
-		omission := dataOmission(result.Output.Data)
+		runData := boundedData(result.Output.Data)
 		for _, finding := range result.Output.Findings {
 			if isUnconfirmedReviewFinding(finding) {
 				continue
 			}
-			runData := result.Output.Data
-			if omission != nil {
-				runData = maps.Clone(omission)
-			}
-			records = append(records, mapFinding(module, result, finding, confidence, runData))
+			records = append(records, mapFinding(module, result, finding, confidence, cloneData(runData)))
 		}
 		return records
 	}
@@ -214,11 +213,16 @@ func manifestDescription(module Module, title string, data map[string]any) strin
 }
 
 func capDescription(text string) string {
+	text = strings.ToValidUTF8(text, "�")
 	if utf8.RuneCountInString(text) <= maxDescriptionLen {
 		return text
 	}
-	runes := []rune(text)
-	return string(runes[:maxDescriptionLen])
+	end := 0
+	for range maxDescriptionLen - 1 {
+		_, n := utf8.DecodeRuneInString(text[end:])
+		end += n
+	}
+	return ellipsize(text, end)
 }
 
 // baseMetadata uses the nmap finding keys (evidence, references, port,
@@ -280,27 +284,50 @@ func firstCVE(module Module) string {
 }
 
 func bounded(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) > maxEvidenceLen {
-		end := maxEvidenceLen
-		for end > 0 && !utf8.RuneStart(s[end]) {
-			end--
-		}
-		return s[:end]
-	}
-	return s
+	return limitBytes(strings.ToValidUTF8(strings.TrimSpace(s), "�"), maxEvidenceLen)
 }
 
-// boundedData keeps structured module data when its JSON form is small and
-// replaces it with a size marker otherwise.
-func boundedData(value any) any {
-	if marker := dataOmission(value); marker != nil {
-		return marker
+func limitBytes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	end := limit - len("…")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return ellipsize(s, end)
+}
+
+func ellipsize(s string, end int) string {
+	// Avoid losing most of the prefix to a single long token.
+	next, _ := utf8.DecodeRuneInString(s[end:])
+	if !unicode.IsSpace(next) {
+		if i := strings.LastIndexFunc(s[:end], unicode.IsSpace); i > end*3/4 {
+			end = i
+		}
+	}
+	return strings.TrimRightFunc(s[:end], unicode.IsSpace) + "…"
+}
+
+func cloneData(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := maps.Clone(v)
+		for k, item := range v {
+			out[k] = cloneData(item)
+		}
+		return out
+	case []any:
+		out := slices.Clone(v)
+		for i, item := range v {
+			out[i] = cloneData(item)
+		}
+		return out
 	}
 	return value
 }
 
-func dataOmission(value any) map[string]any {
+func boundedData(value any) any {
 	if value == nil {
 		return nil
 	}
@@ -308,8 +335,69 @@ func dataOmission(value any) map[string]any {
 	if err != nil {
 		return map[string]any{"omitted": true, "reason": "not JSON encodable"}
 	}
-	if len(encoded) > maxDataBytes {
-		return map[string]any{"omitted": true, "reason": "size limit", "bytes": len(encoded)}
+	if len(encoded) <= maxDataBytes {
+		return value
 	}
-	return nil
+	// Normalize typed containers only on overflow. Keep exact numeric literals.
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.UseNumber()
+	var data any
+	if dec.Decode(&data) == nil {
+		// Recheck actual JSON bytes, including escaping and truncation markers.
+		for width := 128; width >= 4; width /= 2 {
+			candidate := compactData(data, width, 0)
+			if b, err := json.Marshal(candidate); err == nil && len(b) <= maxDataBytes {
+				return candidate
+			}
+		}
+	}
+	return map[string]any{"omitted": true, "reason": "size limit", "bytes": len(encoded)}
+}
+
+func compactData(value any, width, depth int) any {
+	if depth >= min(8, width-1) {
+		return "…"
+	}
+	switch v := value.(type) {
+	case string:
+		return limitBytes(v, width*16)
+	case []any:
+		out := make([]any, 0, min(width, len(v))+1)
+		for _, item := range v[:min(width, len(v))] {
+			out = append(out, compactData(item, width, depth+1))
+		}
+		if len(v) > width {
+			out = append(out, map[string]any{"_truncated": len(v) - width})
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any)
+		keys := slices.Sorted(maps.Keys(v))
+		if depth == 0 {
+			keys = append([]string{"summary", "confidence", "cve", "checks"}, keys...)
+		}
+		for _, k := range keys {
+			if len(out) == width {
+				break
+			}
+			if _, done := out[k]; done || len(k) > width*16 {
+				continue
+			}
+			if item, ok := v[k]; ok {
+				out[k] = compactData(item, width, depth+1)
+			}
+		}
+		if len(v) > len(out) {
+			key := "_truncated"
+			for {
+				if _, exists := v[key]; !exists {
+					break
+				}
+				key += "_"
+			}
+			out[key] = len(v) - len(out)
+		}
+		return out
+	}
+	return value
 }

@@ -1,6 +1,8 @@
 package scribe
 
 import (
+	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -106,26 +108,78 @@ func TestMapResultCases(t *testing.T) {
 	})
 }
 
-func TestBoundedDataOmitsLargeValues(t *testing.T) {
+func TestBoundedDataCompactsLargeValues(t *testing.T) {
 	small := map[string]any{"a": "b"}
 	if got, ok := boundedData(small).(map[string]any); !ok || got["a"] != "b" {
 		t.Fatalf("small = %v", got)
 	}
 	large := map[string]any{"blob": strings.Repeat("x", maxDataBytes)}
 	got, ok := boundedData(large).(map[string]any)
-	if !ok || got["omitted"] != true {
+	if !ok || !strings.HasSuffix(got["blob"].(string), "…") {
 		t.Fatalf("large = %v", got)
 	}
 }
 
+func TestStructuredDataBudget(t *testing.T) {
+	rows := make([]string, 400)
+	for i := range rows {
+		rows[i] = strings.Repeat("<é>", 20)
+	}
+	data := map[string]any{"summary": "complete", "confidence": "high", "cve": "example", "checks": rows}
+	for i := range 200 {
+		data["a"+strconv.Itoa(i)] = true
+	}
+	got := boundedData(data).(map[string]any)
+	for _, k := range []string{"summary", "confidence", "cve"} {
+		if got[k] != data[k] {
+			t.Fatalf("lost %s", k)
+		}
+	}
+	checks := got["checks"].([]any)
+	n := len(checks) - 1
+	if n < 1 || checks[0] != rows[0] || checks[n].(map[string]any)["_truncated"] != len(rows)-n {
+		t.Fatal("incorrect array prefix or count")
+	}
+	b, err := json.Marshal(got)
+	again, _ := json.Marshal(boundedData(data))
+	if err != nil || len(b) > maxDataBytes || string(b) != string(again) {
+		t.Fatalf("unstable or oversized: %d bytes, %v", len(b), err)
+	}
+	if boundedData(make(chan int)).(map[string]any)["omitted"] != true {
+		t.Fatal("missing encoding error marker")
+	}
+}
+
+func TestCapDescription(t *testing.T) {
+	exact := strings.Repeat("界", maxDescriptionLen)
+	if capDescription(exact) != exact {
+		t.Fatal("changed exact fit")
+	}
+	prefix := strings.Repeat("界", maxDescriptionLen-5)
+	for _, sep := range []string{" ", "\n", "\u2003"} {
+		if capDescription(prefix+sep+"identifier") != prefix+"…" {
+			t.Fatal("split word")
+		}
+	}
+	got := capDescription(exact + "界")
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) != maxDescriptionLen || !strings.HasSuffix(got, "…") {
+		t.Fatal("invalid description cap")
+	}
+}
+
 func TestBoundedKeepsWholeUTF8Runes(t *testing.T) {
-	for _, count := range []int{maxEvidenceLen - 2, maxEvidenceLen - 1} {
+	word := strings.Repeat("a", maxEvidenceLen-8)
+	if bounded(word+" identifier") != word+"…" {
+		t.Fatal("split evidence word")
+	}
+	for _, count := range []int{maxEvidenceLen - 5, maxEvidenceLen - 4} {
 		prefix := strings.Repeat("a", count)
 		s := prefix + "é" + "𐐀"
 		want := prefix
-		if count+len("é") <= maxEvidenceLen {
+		if count+len("é…") <= maxEvidenceLen {
 			want += "é"
 		}
+		want += "…"
 		if got := bounded(s); got != want || !utf8.ValidString(got) {
 			t.Fatalf("bounded length=%d, want %d and valid UTF-8", len(got), len(want))
 		}
@@ -134,7 +188,8 @@ func TestBoundedKeepsWholeUTF8Runes(t *testing.T) {
 
 func TestMultiFindingDataBounds(t *testing.T) {
 	large := strings.Repeat("x", maxDataBytes)
-	result := completed(sdk.Vulnerable, map[string]any{"text": large},
+	data := map[string]any{"text": large, "nested": []any{map[string]any{"key": "original"}}}
+	result := completed(sdk.Vulnerable, data,
 		sdk.Finding{ID: "a", Metadata: map[string]any{"text": large}},
 		sdk.Finding{ID: "b", Metadata: map[string]any{"days": int64(7)}})
 	records := MapResult(fixtureModule(), result)
@@ -143,14 +198,16 @@ func TestMultiFindingDataBounds(t *testing.T) {
 	}
 	first := records[0].Metadata["data"].(map[string]any)
 	second := records[1].Metadata["data"].(map[string]any)
-	if first["omitted"] != true || second["omitted"] != true ||
-		records[0].Metadata["finding_metadata"].(map[string]any)["omitted"] != true ||
+	if !strings.HasSuffix(first["text"].(string), "…") || second["text"] != first["text"] ||
+		records[0].Metadata["finding_metadata"].(map[string]any)["text"] != first["text"] ||
 		records[1].Metadata["finding_metadata"].(map[string]any)["days"] != int64(7) {
 		t.Fatalf("unexpected bounds: %#v, %#v", records[0].Metadata, records[1].Metadata)
 	}
-	delete(first, "reason")
-	if second["reason"] != "size limit" {
-		t.Fatal("one omission marker changed another record")
+	delete(first, "text")
+	nested := func(m map[string]any) map[string]any { return m["nested"].([]any)[0].(map[string]any) }
+	nested(first)["key"] = "changed"
+	if second["text"] == nil || nested(second)["key"] != "original" || nested(data)["key"] != "original" || data["text"] != large {
+		t.Fatal("shared data changed")
 	}
 }
 
