@@ -154,6 +154,21 @@ func logModuleSelection(scanID string, plan admittedScanPlan) {
 // selected module did in the scan's coverage record. Nothing here can fail or
 // cancel the scan: errors are logged and the phase is skipped.
 func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost sirius.Host, details []nmap.PortDetail, enumerated []int, reports *inventoryReportTally) {
+	sm.runScribeModules(ctx, ip, scribeHostFacts(ip, nmapHost, details, enumerated), reports)
+}
+
+// runScribeWithoutNmap is runScribePhase for a host nmap reported nothing
+// about. enumerated is nil when enumeration did not run or failed; unscanned
+// then says why no port is known.
+func (sm *ScanManager) runScribeWithoutNmap(ctx context.Context, ip string, enumerated []int, unscanned string, reports *inventoryReportTally) {
+	facts := scribeHostFacts(ip, sirius.Host{}, nil, enumerated)
+	if enumerated == nil {
+		facts.NoPortsReason = unscanned
+	}
+	sm.runScribeModules(ctx, ip, facts, reports)
+}
+
+func (sm *ScanManager) runScribeModules(ctx context.Context, ip string, facts scribe.HostFacts, reports *inventoryReportTally) {
 	// The selection was resolved once at admission (defaults included).
 	if len(sm.scribeSelection) == 0 {
 		return
@@ -167,7 +182,6 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 		return
 	}
 	selection := scribe.Selection{IDs: append([]string(nil), sm.scribeSelection...), PolicyArgs: sm.scribePolicyArgs}
-	facts := scribeHostFacts(ip, nmapHost, details, enumerated)
 	// Prefer the operator's DNS target name over Nmap reverse PTR so SNI and Host stay accurate.
 	if sm.targetHostnames != nil && sm.targetHostnames[ip] != "" {
 		facts.Hostname = sm.targetHostnames[ip]
@@ -175,15 +189,17 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	start := time.Now()
 	records, summary, err := sm.scribe.runner.RunForHost(ctx, facts, selection)
 	duration := time.Since(start)
-	if ctx.Err() != nil {
-		// Findings of a stopped scan are not stored, so they are not reported.
+	stored := false
+	defer func() {
+		// Saved last, so "finding" always means the scan holds the finding. A
+		// scan that is stopping does not take any.
 		for i := range summary.Checks {
-			if summary.Checks[i].Outcome == scribe.OutcomeFinding {
+			if !stored && summary.Checks[i].Outcome == scribe.OutcomeFinding {
 				summary.Checks[i].Outcome, summary.Checks[i].Reason = scribe.OutcomeCancelled, scribe.ReasonScanCancelled
 			}
 		}
-	}
-	sm.saveScribeCoverage(ip, summary.Checks)
+		sm.saveScribeCoverage(ip, summary.Checks)
+	}()
 	if err != nil {
 		slog.Warn("Scribe phase did not run", "scan_id", sm.currentScanID, "ip", ip, "error", err)
 		return
@@ -215,11 +231,10 @@ func (sm *ScanManager) runScribePhase(ctx context.Context, ip string, nmapHost s
 	sm.logger.LogVulnerabilityScan(sm.currentScanID, ip, logged, scribe.SourceName)
 	// Ports and services stay attributed to nmap/naabu; this source only
 	// carries the module records.
-	host := sirius.Host{IP: ip, Vulnerabilities: records}
-	if nmapHost.IP != "" {
-		host.IP = nmapHost.IP
-	}
-	if err := sm.recordVulnerabilityResults(ip, host, scribe.SourceName, reports); err != nil {
+	host := sirius.Host{IP: facts.IP, Vulnerabilities: records}
+	stored, err = sm.storeVulnerabilityResults(ip, host, scribe.SourceName, reports)
+	if err != nil {
+		stored = true // the API may still hold them, so do not say they were dropped
 		slog.Warn("Failed to record Scribe results", "ip", ip, "error", err)
 	}
 }

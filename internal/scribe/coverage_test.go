@@ -20,11 +20,20 @@ func covModule(calls, result string) string {
 	return `return { api_version = 1, action = function(target, args) ` + calls + ` return ` + result + ` end }`
 }
 
-const covGet = `pcall(sirius.call, "http.get", "/")`
+const covGet = `pcall(sirius.call, "http.get", "/");`
 
 func covServer(t *testing.T) (string, int) {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/busy":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/denied":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/large":
+			_, _ = w.Write(make([]byte, defaultMaxBodyBytes+1))
+		}
+	}))
 	t.Cleanup(server.Close)
 	ip, port := endpoint(t, server)
 	return ip, int(port)
@@ -32,7 +41,8 @@ func covServer(t *testing.T) (string, int) {
 
 func TestCoverageClassifiesWhatModulesReport(t *testing.T) {
 	ip, port := covServer(t)
-	unreachable := `pcall(sirius.call, "http.get", "no-leading-slash")` // rejected by the capability
+	unreachable := `pcall(sirius.call, "http.get", "no-leading-slash");` // rejected by the capability
+	const barePass = `{verdict="not_vulnerable", data={outcome="not_matched"}}`
 	matchHeader := "--[[\n]]\n-- scribe: {\"match\":{\"protocols\":[\"tcp\"]}}\n"
 	for name, tc := range map[string]struct {
 		source  string
@@ -40,30 +50,32 @@ func TestCoverageClassifiesWhatModulesReport(t *testing.T) {
 		reason  string
 		atHost  bool // recorded against the host, not the endpoint
 	}{
-		"finding":                              {covModule(covGet, `{verdict="vulnerable", data={outcome="matched"}, findings={{id="f",title="F",severity="low"}}}`), OutcomeFinding, "", false},
-		"finding, verdict unknown":             {covModule(covGet, `{verdict="unknown", findings={{id="f",title="F",severity="low"}}}`), OutcomeFinding, "", false},
-		"flat pass":                            {covModule(covGet, `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeNotMatched, "", false},
-		"nested pass":                          {covModule(covGet, `{verdict="unknown", data={assessment={outcome="not_matched"}, reason={code="valid"}}}`), OutcomeNotMatched, "", false},
-		"pass the engine turns into a skip":    {matchHeader + covModule(covGet, `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeNotMatched, "", false},
-		"inconclusive":                         {covModule(covGet, `{verdict="unknown", data={outcome="inconclusive", reason="probe_incomplete"}}`), OutcomeInconclusive, "probe_incomplete", false},
-		"clean verdict, undecided outcome":     {covModule(covGet, `{verdict="not_vulnerable", data={outcome="inconclusive", reason="partial_reply"}}`), OutcomeInconclusive, "partial_reply", false},
-		"nested unavailable":                   {covModule(covGet, `{data={assessment={outcome="unavailable"}, reason={code="request_failed"}}}`), OutcomeInconclusive, "request_failed", false},
-		"observed":                             {covModule(covGet, `{data={assessment={outcome="observed"}, reason={code="inventory_only"}}}`), OutcomeInconclusive, ReasonObservedOnly, false},
-		"no outcome":                           {covModule(covGet, `{verdict="not_vulnerable", data={ok=true}}`), OutcomeInconclusive, ReasonNoOutcome, false},
-		"nothing returned":                     {covModule(covGet, `{}`), OutcomeInconclusive, ReasonNoOutcome, false},
-		"unknown outcome word":                 {covModule(covGet, `{verdict="not_vulnerable", data={outcome="fine"}}`), OutcomeInconclusive, ReasonUnrecognised, false},
-		"match without finding":                {covModule(covGet, `{verdict="unknown", data={outcome="matched"}}`), OutcomeInconclusive, ReasonUnconfirmedMatch, false},
-		"review-only finding":                  {covModule(covGet, `{verdict="unknown", data={outcome="matched"}, findings={{id="f",title="F",severity="low",metadata={review=true}}}}`), OutcomeInconclusive, ReasonUnconfirmedMatch, false},
-		"clean after every call failed":        {covModule(unreachable, `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeInconclusive, ReasonProbeFailed, false},
-		"clean but host key unread":            {covModule(covGet, `{data={assessment={outcome="not_matched", observations={kex_completed=false}}}}`), OutcomeInconclusive, ReasonPartlyChecked, false},
-		"clean, unrequested condition unknown": {covModule(covGet, `{data={assessment={outcome="not_matched", observations={conditions={signing_optional="unknown", smb1="not_matched"}}}}}`), OutcomeNotMatched, "", false},
-		"clean but trust unknown":              {covModule(covGet, `{data={assessment={outcome="not_matched", observations={unknown_conditions={"untrusted"}}}}}`), OutcomeInconclusive, ReasonPartlyChecked, false},
-		"clean without contact":                {covModule("", `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeNoEndpoint, ReasonNoMatchingService, true},
-		"declined endpoint":                    {covModule("", `{data={outcome="not_assessed", reason="endpoint_mismatch"}}`), OutcomeNoEndpoint, ReasonNoMatchingService, true},
-		"declined by settings":                 {covModule("", `{data={outcome="not_assessed", reason="policy_disabled"}}`), OutcomeNoEndpoint, "policy_disabled", true},
-		"rule did not match":                   {`return { api_version = 1, rule = function() return false end, action = function() return {} end }`, OutcomeNoEndpoint, ReasonNoMatchingService, true},
-		"error":                                {covModule(`error("boom 10.9.8.7")`, `{}`), OutcomeFailed, ReasonModuleError, false},
-		"reason from the target":               {covModule(`local r = sirius.call("http.get", "/")`, `{data={outcome="inconclusive", reason="fileserver" .. r.status}}`), OutcomeInconclusive, ReasonUnspecified, false},
+		"finding":                           {covModule(covGet, `{verdict="vulnerable", data={outcome="matched"}, findings={{id="f",title="F",severity="low"}}}`), OutcomeFinding, "", false},
+		"finding, verdict unknown":          {covModule(covGet, `{verdict="unknown", findings={{id="f",title="F",severity="low"}}}`), OutcomeFinding, "", false},
+		"flat pass":                         {covModule(covGet, `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeNotMatched, "", false},
+		"nested pass":                       {covModule(covGet, `{verdict="unknown", data={assessment={outcome="not_matched"}, reason={code="valid"}}}`), OutcomeNotMatched, "", false},
+		"pass the engine turns into a skip": {matchHeader + covModule(covGet, `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeNotMatched, "", false},
+		"inconclusive":                      {covModule(covGet, `{verdict="unknown", data={outcome="inconclusive", reason="probe_incomplete"}}`), OutcomeInconclusive, "probe_incomplete", false},
+		"clean verdict, undecided outcome":  {covModule(covGet, `{verdict="not_vulnerable", data={outcome="inconclusive", reason="partial_reply"}}`), OutcomeInconclusive, "partial_reply", false},
+		"nested unavailable":                {covModule(covGet, `{data={assessment={outcome="unavailable"}, reason={code="request_failed"}}}`), OutcomeInconclusive, "request_failed", false},
+		"observed":                          {covModule(covGet, `{data={assessment={outcome="observed"}, reason={code="inventory_only"}}}`), OutcomeInconclusive, ReasonObservedOnly, false},
+		"no outcome":                        {covModule(covGet, `{verdict="not_vulnerable", data={ok=true}}`), OutcomeInconclusive, ReasonNoOutcome, false},
+		"nothing returned":                  {covModule(covGet, `{}`), OutcomeInconclusive, ReasonNoOutcome, false},
+		"unknown outcome word":              {covModule(covGet, `{verdict="not_vulnerable", data={outcome="fine"}}`), OutcomeInconclusive, ReasonUnrecognised, false},
+		"match without finding":             {covModule(covGet, `{verdict="unknown", data={outcome="matched"}}`), OutcomeInconclusive, ReasonUnconfirmedMatch, false},
+		"review-only finding":               {covModule(covGet, `{verdict="unknown", data={outcome="matched"}, findings={{id="f",title="F",severity="low",metadata={review=true}}}}`), OutcomeInconclusive, ReasonUnconfirmedMatch, false},
+		"clean after every call failed":     {covModule(unreachable, `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeInconclusive, ReasonProbeFailed, false},
+		"bare pass, one call failed":        {covModule(covGet+unreachable, barePass), OutcomeInconclusive, ReasonPartlyChecked, false},
+		"bare pass, server error":           {covModule(`pcall(sirius.call, "http.get", "/busy")`, barePass), OutcomeInconclusive, ReasonPartlyChecked, false},
+		"bare pass, reply cut short":        {covModule(`pcall(sirius.call, "http.get", "/large")`, barePass), OutcomeInconclusive, ReasonPartlyChecked, false},
+		"bare pass, access refused":         {covModule(`pcall(sirius.call, "http.get", "/denied")`, barePass), OutcomeNotMatched, "", false},
+		"detailed pass after a retry":       {covModule(unreachable+covGet, `{data={outcome="not_matched", method="GET"}}`), OutcomeNotMatched, "", false},
+		"clean without contact":             {covModule("", `{verdict="not_vulnerable", data={outcome="not_matched"}}`), OutcomeNoEndpoint, ReasonNoMatchingService, true},
+		"declined endpoint":                 {covModule("", `{data={outcome="not_assessed", reason="endpoint_mismatch"}}`), OutcomeNoEndpoint, ReasonNoMatchingService, true},
+		"declined by settings":              {covModule("", `{data={outcome="not_assessed", reason="policy_disabled"}}`), OutcomeNoEndpoint, "policy_disabled", true},
+		"rule did not match":                {`return { api_version = 1, rule = function() return false end, action = function() return {} end }`, OutcomeNoEndpoint, ReasonNoMatchingService, true},
+		"error":                             {covModule(`error("boom 10.9.8.7")`, `{}`), OutcomeFailed, ReasonModuleError, false},
+		"reason from the target":            {covModule(`local r = sirius.call("http.get", "/")`, `{data={outcome="inconclusive", reason="fileserver" .. r.status}}`), OutcomeInconclusive, ReasonUnspecified, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -201,6 +213,7 @@ func TestOperatorUDPEndpoint(t *testing.T) {
 	repo.add("udp-only", source, hints("udp"))
 	repo.add("both", source, hints("tcp", "udp"))
 	repo.add("tcp-only", source, hints("tcp"))
+	repo.add("both-over-tcp", `return { api_version = 1, rule = function(target) return target.protocol == "tcp" and target.port == 1 end, action = function() return {} end }`, hints("tcp", "udp"))
 	repo.add("no-hints", source, map[string]any{"capabilities": []string{"udp.exchange"}, "policy_args": settings})
 	runner := newTestRunner(t, repo.catalog(nil), Options{})
 	named := func(address string, port int) map[string]json.RawMessage {
@@ -232,6 +245,8 @@ func TestOperatorUDPEndpoint(t *testing.T) {
 		{"no address", "udp-only", named("", udpPort), tcp, 0, OutcomeNoEndpoint, ReasonAddressNotSet},
 		{"another host", "udp-only", named("127.0.0.9", udpPort), tcp, 0, OutcomeNoEndpoint, ReasonOtherAddress},
 		{"no open port", "tcp-only", nil, nil, 0, OutcomeNoEndpoint, ReasonNoOpenPorts},
+		{"module for both declines udp, tcp port closed", "both-over-tcp", named(ip, udpPort), tcp, 0, OutcomeNoEndpoint, ReasonPortNotOpen},
+		{"module for both declines udp, nothing open", "both-over-tcp", named(ip, udpPort), nil, 0, OutcomeNoEndpoint, ReasonNoOpenPorts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			packets.Store(0)
@@ -244,6 +259,86 @@ func TestOperatorUDPEndpoint(t *testing.T) {
 			if packets.Load() != tc.packets || check.Outcome != tc.outcome || check.Reason != tc.reason ||
 				check.OperatorSelected != (tc.packets > 0) || (tc.packets > 0 && (check.Port != udpPort || check.Protocol != "udp")) {
 				t.Fatalf("packets=%d check=%+v", packets.Load(), check)
+			}
+		})
+	}
+}
+
+func TestCoverageWithoutPortScan(t *testing.T) {
+	repo := newFixtureRepo(t)
+	repo.add("web", covModule(covGet, `{data={outcome="not_matched"}}`), nil)
+	repo.add("time", covModule("", `{}`), map[string]any{"target_hints": map[string]any{"protocols": []string{"udp"}}})
+	runner := newTestRunner(t, repo.catalog(nil), Options{})
+	for reason, want := range map[string]string{
+		"":                    "no_endpoint no_open_ports",
+		ReasonPortsNotScanned: "no_endpoint ports_not_scanned",
+		ReasonPortScanFailed:  "failed port_scan_failed",
+	} {
+		_, summary, err := runner.RunForHost(t.Context(), HostFacts{IP: "127.0.0.1", NoPortsReason: reason}, Selection{IDs: []string{"web", "time"}})
+		if err != nil || len(summary.Checks) != 2 {
+			t.Fatalf("err=%v summary=%+v", err, summary)
+		}
+		if got := fmt.Sprint(summary.Checks[0].Outcome, " ", summary.Checks[0].Reason); got != want {
+			t.Errorf("%q: got %q, want %q", reason, got, want)
+		}
+		if got := summary.Checks[1].Reason; got != ReasonPortNotSet { // needs no port scan
+			t.Errorf("%q: UDP check reason = %q", reason, got)
+		}
+	}
+}
+
+// The data shapes are the ones the modules return with a clean outcome.
+func TestPassNeedsEveryPartDecided(t *testing.T) {
+	assessed := func(observed string) string {
+		return `{assessment={outcome="not_matched", observations=` + observed + `}}`
+	}
+	for _, tc := range []struct{ name, id, settings, gap, clean string }{
+		{"listed condition", "certificate-chain", `{"require_ordered_chain":true}`, assessed(`{unknown_conditions={"soon","chain-order"}}`), assessed(`{unknown_conditions={"soon","ca-leaf"}}`)},
+		{"trust", "certificate-chain", ``, assessed(`{unknown_conditions={"untrusted"}}`), assessed(`{unknown_conditions={"revoked"}}`)},
+		{"named condition", "smb-negotiate", `{"require_signing":true}`, assessed(`{conditions={signing_optional="unknown"}}`), assessed(`{conditions={signing_optional="not_matched", smb1="unknown"}}`)},
+		{"session cookie not seen", "http-cookie-policy", `{"session_cookie_name":"SID"}`, assessed(`{conditions={secure="unknown"}}`), assessed(`{conditions={secure="not_matched", httponly="unknown"}}`)},
+		{"error page", "http-cookie-policy", ``, assessed(`{response_status=503}`), assessed(`{response_status=404}`)},
+		{"DANE elsewhere", "email-domain-policy", ``, assessed(`{dane={state="not_evaluated"}}`), assessed(`{dane={state="not_matched"}}`)},
+		{"host key not read", "ssh-algorithms", ``, assessed(`{kex_completed=false}`), assessed(`{kex_completed=true}`)},
+		{"unrecognised reply", "ntp-control", ``, `{outcome="not_matched", is_error=false}`, `{outcome="not_matched", is_error=true}`},
+		{"IKEv1 refused these proposals", "ipsec-negotiation", `{"disallow_ikev1":true}`, `{outcome="not_matched", major_version=1}`, `{outcome="not_matched", major_version=2}`},
+		{"broker unavailable", "mqtt-policy", ``, `{outcome="not_matched", observation={return_code=3}}`, `{outcome="not_matched", observation={return_code=5}}`},
+		{"directory busy", "directory-policy", ``, `{outcome="not_matched", result_code=51}`, `{outcome="not_matched", result_code=50}`},
+		{"no TLS handshake", "tls-negotiation", ``, assessed(`{probe_status={tls_modern="alert"}}`), assessed(`{probe_status={tls_modern="accepted", tls_rc4="alert"}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip, port := covServer(t)
+			var settings map[string]json.RawMessage
+			policy := map[string]any{}
+			if tc.settings != "" {
+				if err := json.Unmarshal([]byte(tc.settings), &settings); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, value := range settings {
+				policy[name] = map[string]any{"type": map[bool]string{true: "boolean", false: "identifier"}[string(value) == "true"]}
+			}
+			run := func(data string, args map[string]json.RawMessage) Check {
+				repo := newFixtureRepo(t)
+				repo.add(tc.id, covModule(covGet, `{data=`+data+`}`), map[string]any{"policy_args": policy})
+				_, summary, err := newTestRunner(t, repo.catalog(nil), Options{}).RunForHost(t.Context(),
+					HostFacts{IP: ip, Ports: []PortFact{{Port: port}}},
+					Selection{IDs: []string{tc.id}, PolicyArgs: ProfilePolicyArgs{tc.id: args}})
+				if err != nil || len(summary.Checks) != 1 {
+					t.Fatalf("err=%v summary=%+v", err, summary)
+				}
+				return summary.Checks[0]
+			}
+			if check := run(tc.gap, settings); check.Outcome != OutcomeInconclusive || check.Reason != ReasonPartlyChecked {
+				t.Errorf("gap = %+v", check)
+			}
+			if check := run(tc.clean, settings); check.Outcome != OutcomeNotMatched {
+				t.Errorf("clean = %+v", check)
+			}
+			if settings != nil { // nobody asked for the undecided part
+				if check := run(tc.gap, nil); check.Outcome != OutcomeNotMatched {
+					t.Errorf("not asked = %+v", check)
+				}
 			}
 		})
 	}

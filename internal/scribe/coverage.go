@@ -36,6 +36,8 @@ const (
 // Reason codes assigned by the scanner. Modules add their own fixed codes.
 const (
 	ReasonNoOpenPorts        = "no_open_ports"
+	ReasonPortsNotScanned    = "ports_not_scanned"
+	ReasonPortScanFailed     = "port_scan_failed"
 	ReasonNoMatchingService  = "no_matching_service"
 	ReasonPortNotOpen        = "port_not_open"
 	ReasonPortNotSet         = "port_not_set"
@@ -95,7 +97,8 @@ type observation struct {
 	output sdk.Output
 	err    error
 	// calls and failedCalls count capability calls that can reach the target.
-	calls, failedCalls int
+	// cutCalls count replies that settle nothing: cut short, or an HTTP 429 or 5xx.
+	calls, failedCalls, cutCalls int
 }
 
 type (
@@ -146,6 +149,8 @@ func observeCalls(functions map[string]sdk.Function) map[string]sdk.Function {
 				seen.calls++
 				if err != nil {
 					seen.failedCalls++
+				} else if settlesNothing(value) {
+					seen.cutCalls++
 				}
 			}
 			return value, err
@@ -154,9 +159,17 @@ func observeCalls(functions map[string]sdk.Function) map[string]sdk.Function {
 	return observed
 }
 
+// settlesNothing reports a reply that arrived but cannot show a condition is
+// absent. Only the HTTP capabilities return an integer status.
+func settlesNothing(value any) bool {
+	reply, _ := value.(map[string]any)
+	return reply["truncated"] == true || temporaryStatus(reply["status"])
+}
+
 // moduleCoverage gathers one module's results on one host.
 type moduleCoverage struct {
 	module  Module
+	args    map[string]any
 	host    Outcome // host-level outcome when no endpoint was reached
 	reason  string
 	tasks   int
@@ -168,19 +181,28 @@ type moduleCoverage struct {
 
 // newModuleCoverage starts from the most specific reason the scan itself can
 // give for reaching no endpoint. A module's own reason may replace it.
-func newModuleCoverage(module Module, ip string, args map[string]any, targets []sdk.Target) *moduleCoverage {
-	coverage := &moduleCoverage{module: module, host: OutcomeNoEndpoint, tasks: len(targets)}
+// targets holds the observed endpoints and any UDP endpoint from the profile.
+func newModuleCoverage(module Module, facts HostFacts, args map[string]any, observed, targets []sdk.Target) *moduleCoverage {
+	coverage := &moduleCoverage{module: module, args: args, host: OutcomeNoEndpoint, tasks: len(targets)}
 	address, _ := args["endpoint_ip"].(string)
 	port, hasPort := args["endpoint_port"].(int64)
 	tcp, udp := moduleProtocols(module)
 	open := func(target sdk.Target) bool { return int64(target.Port) == port }
+	if tcp { // the profile naming a UDP endpoint does not make a TCP port open
+		targets = observed
+	}
 	switch {
-	case address != "" && address != ip:
+	case address != "" && address != facts.IP:
 		coverage.reason = ReasonOtherAddress
 	case udp && !tcp && !hasPort:
 		coverage.reason = ReasonPortNotSet
 	case udp && !tcp && address == "":
 		coverage.reason = ReasonAddressNotSet
+	case len(targets) == 0 && facts.NoPortsReason != "":
+		coverage.reason = facts.NoPortsReason
+		if facts.NoPortsReason == ReasonPortScanFailed {
+			coverage.host = OutcomeFailed
+		}
 	case len(targets) == 0:
 		coverage.reason = ReasonNoOpenPorts
 	case hasPort && !slices.ContainsFunc(targets, open):
@@ -194,7 +216,7 @@ func newModuleCoverage(module Module, ip string, args map[string]any, targets []
 // add classifies one engine result. stored is the number of findings kept.
 func (c *moduleCoverage) add(result sdk.Result, seen *observation, stored int, operatorSelected bool) {
 	c.results++
-	outcome, reason := classify(c.module, result, seen, stored)
+	outcome, reason := classify(c.module, c.args, result, seen, stored)
 	switch {
 	case outcome == OutcomeCancelled && (seen == nil || seen.calls == 0):
 		c.unstarted = true
@@ -237,7 +259,7 @@ func (c *moduleCoverage) sorted() []Check {
 // classify decides what one result means. When evidence conflicts it takes
 // the more cautious reading: a pass needs an explicit not_matched outcome,
 // no undecided part, and at least one capability call that worked.
-func classify(module Module, result sdk.Result, seen *observation, stored int) (Outcome, string) {
+func classify(module Module, args map[string]any, result sdk.Result, seen *observation, stored int) (Outcome, string) {
 	switch result.Status {
 	case sdk.Cancelled:
 		return OutcomeCancelled, ReasonScanCancelled
@@ -271,7 +293,7 @@ func classify(module Module, result sdk.Result, seen *observation, stored int) (
 		if seen.failedCalls == seen.calls {
 			return OutcomeInconclusive, ReasonProbeFailed
 		}
-		if partlyChecked(seen.output.Data) {
+		if partlyChecked(module.ID, args, seen) {
 			return OutcomeInconclusive, ReasonPartlyChecked
 		}
 		return OutcomeNotMatched, ""
@@ -335,27 +357,6 @@ func fixedReason(module Module, code string) string {
 	return ReasonUnspecified
 }
 
-// partlyChecked reports a clean outcome that left out a part of the check the
-// module always runs or the operator asked for. Other undecided conditions
-// are ones nobody asked for, and modules list those too.
-func partlyChecked(value any) bool {
-	data, _ := value.(map[string]any)
-	assessment, _ := data["assessment"].(map[string]any)
-	seen, _ := assessment["observations"].(map[string]any)
-	if completed, ok := seen["kex_completed"].(bool); ok && !completed {
-		return true // ssh-algorithms: host key size not read
-	}
-	if conditions, _ := seen["conditions"].(map[string]any); conditions["smb1"] == "unknown" {
-		return true // smb-negotiate: requested SMBv1 probe undecided
-	}
-	switch seen["distrusted_anchor_status"] { // certificate-chain
-	case "path_ambiguous", "issuer_unestablished":
-		return true
-	}
-	unknown, _ := seen["unknown_conditions"].([]any)
-	return slices.Contains(unknown, any("untrusted")) || slices.Contains(unknown, any("must-staple"))
-}
-
 // endpointReason reports a module code that only says "not this endpoint".
 func endpointReason(code string) bool {
 	switch code {
@@ -367,7 +368,7 @@ func endpointReason(code string) bool {
 
 func isScannerReason(code string) bool {
 	switch code {
-	case ReasonNoOpenPorts, ReasonNoMatchingService, ReasonPortNotOpen, ReasonPortNotSet, ReasonAddressNotSet, ReasonOtherAddress:
+	case ReasonNoOpenPorts, ReasonPortsNotScanned, ReasonPortScanFailed, ReasonNoMatchingService, ReasonPortNotOpen, ReasonPortNotSet, ReasonAddressNotSet, ReasonOtherAddress:
 		return true
 	}
 	return false

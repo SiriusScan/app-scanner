@@ -706,7 +706,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		return
 	}
 
-	var discoveredPorts []int
+	var discoveredPorts []int // nil unless enumeration ran and succeeded
 	enumFailed := false
 
 	// PHASE 1: Port Enumeration (Naabu - fast, accurate port discovery)
@@ -718,8 +718,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		if err != nil {
 			enumFailed = true
 			slog.Warn("Enumeration failed; continuing scan pipeline", "ip", ip, "error", err)
-		} else if len(ports) > 0 {
-			discoveredPorts = ports
+		} else if discoveredPorts = ports; len(ports) > 0 {
 			slog.Debug("Enumeration found ports", "ip", ip, "count", len(ports), "ports", ports)
 		} else {
 			slog.Warn("Enumeration found no open ports", "ip", ip)
@@ -753,7 +752,7 @@ func (sm *ScanManager) scanIP(ctx context.Context, ip string) {
 		default:
 			slog.Warn("No ports discovered and no port_range specified, skipping nmap", "ip", ip)
 			// UDP checks name their own endpoint and need no TCP port.
-			sm.runScribePhase(ctx, ip, sirius.Host{}, nil, nil, &reports)
+			sm.runScribeWithoutNmap(ctx, ip, discoveredPorts, scribe.ReasonPortsNotScanned, &reports)
 			slog.Debug("Scan completed", "ip", ip)
 			return
 		}
@@ -949,7 +948,7 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 		sm.logger.LogToolExecution(sm.currentScanID, ip, "nmap", duration, false, map[string]interface{}{
 			"error": err.Error(),
 		})
-		sm.runScribePhase(ctx, ip, sirius.Host{}, nil, enumerated, reports)
+		sm.runScribeWithoutNmap(ctx, ip, enumerated, scribe.ReasonPortScanFailed, reports)
 		return fmt.Errorf("vulnerability scan failed for %s: %w", ip, err)
 	}
 
@@ -978,6 +977,13 @@ func (sm *ScanManager) runVulnerabilityPhase(ctx context.Context, ip, portList s
 }
 
 func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.Host, toolName string, reports *inventoryReportTally) error {
+	_, err := sm.storeVulnerabilityResults(ip, vulnResults, toolName, reports)
+	return err
+}
+
+// storeVulnerabilityResults also reports whether the scan took the results. A
+// scan that is stopping does not.
+func (sm *ScanManager) storeVulnerabilityResults(ip string, vulnResults sirius.Host, toolName string, reports *inventoryReportTally) (stored bool, err error) {
 	// Guard: skip persistence and host merging when the tool returned an empty
 	// host result (e.g., Nmap XML with no hosts for an unreachable target),
 	// matching runEnumeration.
@@ -986,7 +992,7 @@ func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.
 			"scan_id", sm.currentScanID,
 			"target_ip", ip,
 			"tool", toolName)
-		return nil
+		return false, nil
 	}
 
 	// Submit host data using the new source-aware API. If submission fails
@@ -1003,6 +1009,7 @@ func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.
 
 	// Update KV store with vulnerability details
 	if err := sm.scanUpdater.UpdateForScan(context.Background(), sm.currentScanID, func(scan *store.ScanResult) error {
+		stored = false
 		if scanIsTerminal(scan.Status) || scan.Status == "cancelling" {
 			return nil
 		}
@@ -1025,13 +1032,14 @@ func (sm *ScanManager) recordVulnerabilityResults(ip string, vulnResults sirius.
 				ServiceInfo: serviceInfo,
 			})
 		}
+		stored = true
 		return nil
 	}); err != nil {
-		return fmt.Errorf("failed to update scan with vulnerabilities for host %s: %w", vulnResults.IP, err)
+		return false, fmt.Errorf("failed to update scan with vulnerabilities for host %s: %w", vulnResults.IP, err)
 	}
 
 	slog.Debug("Successfully processed host with vulnerabilities using source-aware API", "ip", ip, "vulnerability_count", len(vulnResults.Vulnerabilities))
-	return nil
+	return stored, nil
 }
 
 // prepareTarget converts the target into the appropriate format based on its type

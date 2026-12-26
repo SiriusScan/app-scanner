@@ -83,6 +83,8 @@ So a check sends to the one address and port the operator wrote down, however
 many hosts the scan covers, and a scan without such a module sends no UDP.
 There is no UDP port scan. The target goes to that module only, runs under the
 same concurrency limits and cancellation, and does not need an open TCP port.
+A module that accepts both TCP and UDP is run on both, and each side is recorded
+on its own.
 
 Its state is `open|filtered`: the operator named it, nothing observed it. It is
 never reported as an open port. Only the module's own reply decides, and no reply
@@ -194,13 +196,15 @@ one per module and host when it contacted nothing.
 | `finding` | At least one finding was stored. |
 | `not_matched` | A pass: the module reported the outcome `not_matched`, at least one capability call worked, and no part it was asked to check was left undecided. |
 | `inconclusive` | The module contacted the endpoint but did not decide. A missing or unknown outcome counts here, never as a pass. |
-| `no_endpoint` | The module contacted nothing on this host: no endpoint applied, or its saved settings did not let it start. |
-| `failed` | The module could not start, or stopped with an error or timeout. |
+| `no_endpoint` | The module contacted nothing on this host: no endpoint applied, no port scan ran, or its saved settings did not let it start. |
+| `failed` | The module could not start, stopped with an error or timeout, or had no ports to go by because the port scan failed. |
 | `cancelled` | The scan stopped before the module finished. |
 
 The outcome is read from `data.outcome` or `data.assessment.outcome`, and the
 reason from `data.reason` or `data.reason.code`. It is read before the engine
-turns some explicit clean verdicts into skips. A new module should set both. A
+turns some explicit clean verdicts into skips. A new module should set both, and
+report `inconclusive` itself when any part it was asked to check stays open. For
+modules that do not yet, `coverage_undecided.go` lists the data that shows it. A
 reason is kept only if it is a quoted literal in the module's source or one of
 the codes in `coverage_reasons.go`; anything else becomes `unspecified`, so text
 from a target cannot reach the record. Coverage never creates or closes a finding.
@@ -229,4 +233,6 @@ object. When a large scan would exceed that, single results are dropped first,
 least important first (passes, then `no_endpoint`, `cancelled`, `inconclusive`,
 `failed`, `finding`), and counted in `checks_omitted`; if module rows alone are
 too large they are dropped too and counted in `modules_omitted`. `totals` always
-cover every check. Older scans have no such key.
+cover every check on the `hosts` recorded so far. Targets that a stopped scan
+never reached are in none of the numbers: compare `hosts` with the sub-scan's
+`progress.total`. Older scans have no such key.

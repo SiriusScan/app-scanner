@@ -99,6 +99,9 @@ type HostFacts struct {
 	IP       string
 	Hostname string
 	Ports    []PortFact
+	// NoPortsReason says why Ports is empty when that is not because a port
+	// scan found none: ReasonPortScanFailed or ReasonPortsNotScanned.
+	NoPortsReason string
 }
 
 // Selection names the modules to run for a scan.
@@ -344,7 +347,7 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 			operatorSelected[module.ID] = true
 			summary.Targets++
 		}
-		entry := newModuleCoverage(module, facts.IP, args, targets)
+		entry := newModuleCoverage(module, facts, args, observed, targets)
 		coverage, byID[module.ID] = append(coverage, entry), entry
 		if len(targets) == 0 {
 			continue
