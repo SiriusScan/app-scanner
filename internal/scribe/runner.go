@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,6 +99,9 @@ type HostFacts struct {
 	IP       string
 	Hostname string
 	Ports    []PortFact
+	// NoPortsReason says why Ports is empty when that is not because a port
+	// scan found none: ReasonPortScanFailed or ReasonPortsNotScanned.
+	NoPortsReason string
 }
 
 // Selection names the modules to run for a scan.
@@ -125,6 +129,10 @@ type Summary struct {
 	// this engine does not register.
 	Unsupported []string
 	Failures    []string
+	// Checks says what every selected catalog module did on this host: one
+	// entry per endpoint it ran against, or one for the host when it ran
+	// against none. It is complete on error and cancellation too.
+	Checks []Check
 }
 
 // Runner executes catalog modules. It is safe for concurrent use.
@@ -160,7 +168,7 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 		httpClient.Close()
 		return nil, fmt.Errorf("create scribe TLS certificate client: %w", err)
 	}
-	functions := FunctionsWithTLS(httpClient, tlsClient)
+	functions := observeCalls(FunctionsWithTLS(httpClient, tlsClient))
 	rt, err := lua54.NewNative(lua54.Options{
 		Limits:    lua54.Limits{CPU: options.CPU, Memory: options.Memory, Timeout: options.ScriptTimeout},
 		Functions: functions,
@@ -173,7 +181,7 @@ func NewRunner(catalog *Catalog, options Options) (*Runner, error) {
 		Concurrency:     options.Concurrency,
 		HostConcurrency: options.HostConcurrency,
 		ScriptTimeout:   options.ScriptTimeout,
-	}, rt)
+	}, observedRuntime{rt})
 	if err != nil {
 		httpClient.Close()
 		return nil, fmt.Errorf("create scribe engine: %w", err)
@@ -304,36 +312,51 @@ func Targets(facts HostFacts) []sdk.Target {
 	return targets
 }
 
-// RunForHost runs the selected modules against every open TCP endpoint of a
-// host and maps the results. Module failures are counted and logged, never
-// returned: the error reports only that the run could not start.
-func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Selection) ([]sirius.Vulnerability, Summary, error) {
-	var summary Summary
+// RunForHost runs the selected modules against every open endpoint of a host,
+// plus the UDP endpoint a module's saved settings name for this host, and maps
+// the results. Module failures are counted and logged, never returned: the
+// error reports only that the run could not start.
+func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Selection) (records []sirius.Vulnerability, summary Summary, err error) {
+	facts.IP = strings.TrimSpace(facts.IP)
 	modules, missing := r.Resolve(selection)
 	summary.Modules, summary.Missing = len(modules), missing
 	for _, id := range missing {
 		slog.Warn("Selected Scribe module is not in the catalog", "module_id", id)
 	}
-	targets := Targets(facts)
-	summary.Targets = len(targets)
-	if len(modules) == 0 || len(targets) == 0 {
-		return nil, summary, nil
-	}
+	observed := Targets(facts)
+	summary.Targets = len(observed)
 
-	byID := make(map[string]Module, len(modules))
-	tasks := make([]sdk.Task, 0, len(modules)*len(targets))
+	coverage := make([]*moduleCoverage, 0, len(modules))
+	byID := make(map[string]*moduleCoverage, len(modules))
+	operatorSelected := map[string]bool{}
+	tasks := make([]sdk.Task, 0, len(modules)*len(observed))
 	for _, module := range modules {
+		args, argsErr := module.ValidatePolicyArgs(selection.PolicyArgs[module.ID])
+		if argsErr != nil {
+			// Catalog refreshes can replace the schema after admission. Only
+			// this module is affected; the others still run.
+			slog.Warn("Scribe module settings no longer match its catalog entry; not running it", "module_id", module.ID, "error", argsErr)
+			summary.Failed++
+			rejected := &moduleCoverage{module: module, host: OutcomeFailed, reason: ReasonSettingsRejected}
+			coverage, byID[module.ID] = append(coverage, rejected), rejected
+			continue
+		}
+		targets := observed
+		if target, ok := operatorUDPTarget(module, args, facts, observed); ok {
+			targets = append(slices.Clone(observed), target)
+			operatorSelected[module.ID] = true
+			summary.Targets++
+		}
+		entry := newModuleCoverage(module, facts, args, observed, targets)
+		coverage, byID[module.ID] = append(coverage, entry), entry
+		if len(targets) == 0 {
+			continue
+		}
 		if unsupported := r.unsupportedCapabilities(module); len(unsupported) > 0 {
 			slog.Warn("Scribe module declares unregistered capabilities; running anyway with available scanner capabilities",
 				"module_id", module.ID, "capabilities", unsupported)
 			summary.Unsupported = append(summary.Unsupported, module.ID)
 		}
-		args, err := module.ValidatePolicyArgs(selection.PolicyArgs[module.ID])
-		if err != nil {
-			// Catalog refreshes can replace the schema after admission.
-			return nil, summary, err
-		}
-		byID[module.ID] = module
 		// The allow-list is never nil: nil would grant every registered name.
 		grants := grantCapabilities(module.Capabilities, r.functions)
 		for _, target := range targets {
@@ -345,6 +368,12 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		}
 	}
 	summary.Tasks = len(tasks)
+	defer func() {
+		for _, entry := range coverage {
+			summary.Checks = append(summary.Checks, entry.checks(ctx.Err() != nil)...)
+		}
+		summary.Checks = append(summary.Checks, HostChecks(missing, OutcomeFailed, ReasonModuleMissing)...)
+	}()
 	if len(tasks) == 0 {
 		return nil, summary, nil
 	}
@@ -356,8 +385,8 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 		return nil, summary, ctx.Err()
 	}
 
-	var records []sirius.Vulnerability
-	runErr := r.engine.Run(ctx, tasks, func(result sdk.Result) error {
+	seen := &observations{by: make(map[endpointKey]*observation, len(tasks))}
+	runErr := r.engine.Run(context.WithValue(ctx, observationsKey{}, seen), tasks, func(result sdk.Result) error {
 		switch result.Status {
 		case sdk.Completed:
 			summary.Completed++
@@ -375,8 +404,11 @@ func (r *Runner) RunForHost(ctx context.Context, facts HostFacts, selection Sele
 			slog.Warn("Scribe module failed", "module_id", result.ScriptID, "ip", result.Target.IP,
 				"port", result.Target.Port, "elapsed_ms", result.ElapsedMS, "error", result.Error)
 		}
-		mapped := MapResult(byID[result.ScriptID], result)
+		entry := byID[result.ScriptID]
+		mapped := MapResult(entry.module, result)
 		records = append(records, mapped...)
+		entry.add(result, seen.get(result.ScriptID, result.Target), len(mapped),
+			operatorSelected[result.ScriptID] && result.Target.Protocol == "udp" && result.Target.State == "open|filtered")
 		return nil
 	})
 	if runErr != nil {

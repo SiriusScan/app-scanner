@@ -3,7 +3,8 @@
 This package embeds the [Scribe](https://github.com/SiriusScan/scribe) runtime
 (pinned in `go.mod`, currently v1.143.0) so network scans can run Lua
 "sirius"-dialect modules next to the nmap/NSE path. Modules check a service
-using facts the scan already collected; they never discover hosts or ports.
+using facts the scan already collected, or a UDP endpoint the operator saved in
+the profile; they never discover hosts or ports.
 
 ## Delivery and manifest
 
@@ -45,8 +46,9 @@ and it deletes `scribe:module:<id>` keys for modules that are no longer listed.
 A template's `enabled_scripts` selects modules with `scribe:<id>`. Modules with
 `enabled_by_default: true` are also added when the template is a system
 template, or `enabled_scripts` contains `*` or the reserved `sirius:defaults`
-entry. Modules declaring a capability that is not registered by the engine are
-skipped with a warning.
+entry. A module declaring a capability the engine does not register still runs,
+with a warning and the capabilities that are registered. If it calls the missing
+one, that check fails and is recorded as `capability_missing`.
 
 ## Module contract
 
@@ -62,11 +64,32 @@ return {
 ```
 
 `target` contains `host`, `ip`, `port`, `protocol`, `state`, `service`,
-`product`, `version` and `tls`. A run creates one target for each open TCP
-port that nmap reported, with nmap's `-sV` service identity. TLS is set when
+`product`, `version` and `tls`. A run creates one target for each open TCP or
+UDP port that nmap reported, with nmap's `-sV` service identity. TLS is set when
 nmap reports an `ssl` tunnel or the service is `https` or `ssl/*`. If nmap
 produced no port facts, the targets are the open ports from enumeration, with
-an empty service.
+an empty service. Both tools are run for TCP only.
+
+### UDP endpoints
+
+Since port discovery never sees UDP, a UDP check gets its endpoint from the
+saved profile. A module receives one extra target when all of these hold:
+
+- it is selected, and its manifest's `target_hints.protocols` includes `udp`;
+- its saved `scribe_policy_args` contain both `endpoint_ip` and `endpoint_port`;
+- `endpoint_ip` is exactly the address of the host being scanned.
+
+So a check sends to the one address and port the operator wrote down, however
+many hosts the scan covers, and a scan without such a module sends no UDP.
+There is no UDP port scan. The target goes to that module only, runs under the
+same concurrency limits and cancellation, and does not need an open TCP port.
+A module that accepts both TCP and UDP is run on both, and each side is recorded
+on its own.
+
+Its state is `open|filtered`: the operator named it, nothing observed it. It is
+never reported as an open port. Only the module's own reply decides, and no reply
+is inconclusive, because UDP silence does not tell a closed port from a quiet
+service.
 
 ## Capabilities
 
@@ -114,7 +137,7 @@ names and array values. They dial the selected endpoint and use no proxy or
 redirects. A header map may set a virtual `Host` without changing the dial
 address; framing and proxy headers are ignored. Defaults are a 768 KiB response
 body cap (`truncated = true` if exceeded), 64 KiB of response headers, and a
-10 s timeout. **Certificates are not verified** for these observations. SNI is
+8 s timeout. **Certificates are not verified** for these observations. SNI is
 sent when the target host is a hostname, and HTTPS responses include
 `tls = {version, cipher_suite, subject, issuer, not_before, not_after, verified=false}`.
 
@@ -135,10 +158,10 @@ fractional seconds when present, captured when the response headers arrive.
 ## Limits
 
 Each script runs in a fresh VM with only base/string/table/math/utf8. The
-limits are 10,000,000 CPU units, 32 MiB of VM memory and 10 s. A host run uses
+limits are 10,000,000 CPU units, 32 MiB of VM memory and 25 s. A host run uses
 up to 4 concurrent scripts (2 per host), and at most 2 host runs execute at
 once. Infinite loops, errors and capability denials are counted as module
-failures and logged. They never fail or cancel the scan.
+failures, logged and recorded as coverage. They never fail or cancel the scan.
 
 ## Result mapping
 
@@ -150,7 +173,7 @@ this source.
 | --- | --- |
 | Completed with findings | One record per confirmed finding (retired review-only findings flagged with `metadata.review == true` or `metadata.evidence_class == "affected_release"` are dropped). The VID is the finding id if it is a CVE, else `SCRIBE-<MODULE>-<FINDING>`. Title and severity come from the finding. |
 | `vulnerable`, no findings | One record from the manifest. The VID is the first CVE, else `SCRIBE-<MODULE>`. |
-| Anything else (`not_vulnerable`, `unknown`, skipped, error, cancelled) | Nothing is stored. Errors are logged. |
+| Anything else (`not_vulnerable`, `unknown`, skipped, error, cancelled) | No finding is stored. What happened is kept as coverage, below. |
 
 Risk scores: critical 9.5, high 7.5, medium 5.0, low 2.0, info 0. Confidence is
 0.9 for a `vulnerable` verdict and 0.5 otherwise.
@@ -160,3 +183,56 @@ Each record's metadata uses the nmap keys (`evidence`, `references`, `port`,
 `module_id`, `module_sha256`, `verdict`, `related_cve`
 and `data`, which is the module's data capped at 8 KiB. Tags
 always include `scribe`.
+
+## Coverage
+
+A finding says what a check found. Coverage says what happened to every check
+the profile selected, so "passed", "could not decide" and "never ran" stay
+apart. `Summary.Checks` holds one entry per module and endpoint it contacted, or
+one per module and host when it contacted nothing.
+
+| Outcome | Meaning |
+| --- | --- |
+| `finding` | At least one finding was stored. |
+| `not_matched` | A pass: the module reported the outcome `not_matched`, at least one capability call worked, and no part it was asked to check was left undecided. |
+| `inconclusive` | The module contacted the endpoint but did not decide. A missing or unknown outcome counts here, never as a pass. |
+| `no_endpoint` | The module contacted nothing on this host: no endpoint applied, no port scan ran, or its saved settings did not let it start. |
+| `failed` | The module could not start, stopped with an error or timeout, or had no ports to go by because the port scan failed. |
+| `cancelled` | The scan stopped before the module finished. |
+
+The outcome is read from `data.outcome` or `data.assessment.outcome`, and the
+reason from `data.reason` or `data.reason.code`. It is read before the engine
+turns some explicit clean verdicts into skips. A new module should set both, and
+report `inconclusive` itself when any part it was asked to check stays open. For
+modules that do not yet, `coverage_undecided.go` lists the data that shows it. A
+reason is kept only if it is a quoted literal in the module's source or one of
+the codes in `coverage_reasons.go`; anything else becomes `unspecified`, so text
+from a target cannot reach the record. Coverage never creates or closes a finding.
+
+The scan stores it in `sub_scans.network.metadata.scribe_coverage`:
+
+```json
+{"version": 1, "selected": 3, "hosts": 1,
+ "totals": {"not_matched": 1, "inconclusive": 1},
+ "modules": [
+  {"id": "ntp-control", "digest": "b6f15b3c22f7",
+   "counts": {"inconclusive": 1},
+   "reasons": [{"outcome": "inconclusive", "code": "probe_incomplete", "count": 1}],
+   "checks": [{"host": "192.0.2.5", "port": 123, "protocol": "udp",
+     "outcome": "inconclusive", "reason": "probe_incomplete", "operator_selected": true}]},
+  {"id": "ssh-policy", "digest": "0a1b2c3d4e5f",
+   "counts": {"not_matched": 1},
+   "checks": [{"host": "192.0.2.5", "port": 22, "protocol": "tcp",
+     "outcome": "not_matched"}]}],
+ "unavailable": ["retired-module"]}
+```
+
+`selected` counts modules, including the `unavailable` ones the catalog does not
+hold. The record is at most 32 KiB of JSON, because the UI polls the whole scan
+object. When a large scan would exceed that, single results are dropped first,
+least important first (passes, then `no_endpoint`, `cancelled`, `inconclusive`,
+`failed`, `finding`), and counted in `checks_omitted`; if module rows alone are
+too large they are dropped too and counted in `modules_omitted`. `totals` always
+cover every check on the `hosts` recorded so far. Targets that a stopped scan
+never reached are in none of the numbers: compare `hosts` with the sub-scan's
+`progress.total`. Older scans have no such key.
