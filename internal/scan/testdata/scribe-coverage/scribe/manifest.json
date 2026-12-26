@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "name": "sirius-scripts",
+  "version": "1.0.0",
+  "modules": {
+    "dtls-negotiation": {
+      "id": "dtls-negotiation",
+      "path": "scribe/dtls-negotiation.lua",
+      "sha256": "c4b9cfd5879b900b56c5e3c97c2b7c2aea4b5a5963b2f966ef6c9b247161bc8f",
+      "dialect": "sirius",
+      "min_api_version": 1,
+      "title": "DTLS Protocol Negotiation Posture",
+      "description": "Evaluates pre-auth Datagram TLS (DTLS) protocol negotiation over UDP to detect acceptance of deprecated DTLS 1.0.",
+      "capabilities": [
+        "dtls.wire_probe"
+      ],
+      "enabled_by_default": false,
+      "references": [
+        "https://www.rfc-editor.org/rfc/rfc8996.html"
+      ],
+      "policy_args": {
+        "endpoint_ip": {
+          "type": "host"
+        },
+        "endpoint_port": {
+          "type": "integer",
+          "min": 1,
+          "max": 65535
+        }
+      },
+      "target_hints": {
+        "protocols": [
+          "udp"
+        ]
+      }
+    },
+    "ipsec-negotiation": {
+      "id": "ipsec-negotiation",
+      "path": "scribe/ipsec-negotiation.lua",
+      "sha256": "caef674eab09ec0f7b6b7ed2b17987c58430e00952c944f11fe1da7a4523f0ea",
+      "dialect": "sirius",
+      "min_api_version": 1,
+      "title": "IPsec IKE Negotiation Posture",
+      "description": "Evaluates pre-auth IPsec IKEv1 Main Mode negotiation posture over UDP for deprecated IKEv1 acceptance under policy, single DES encryption, 768-bit MODP group 1, and 1024-bit MODP group 2.",
+      "capabilities": [
+        "ipsec.ike_probe"
+      ],
+      "enabled_by_default": false,
+      "references": [
+        "https://www.rfc-editor.org/rfc/rfc9395.html",
+        "https://www.rfc-editor.org/rfc/rfc8247.html"
+      ],
+      "policy_args": {
+        "endpoint_ip": {
+          "type": "host"
+        },
+        "endpoint_port": {
+          "type": "integer",
+          "min": 1,
+          "max": 65535
+        },
+        "disallow_ikev1": {
+          "type": "boolean"
+        },
+        "policy_id": {
+          "type": "identifier"
+        },
+        "vantage_class": {
+          "type": "enum",
+          "values": [
+            "internal",
+            "external",
+            "loopback"
+          ]
+        }
+      },
+      "target_hints": {
+        "protocols": [
+          "udp"
+        ]
+      }
+    },
+    "ntp-control": {
+      "id": "ntp-control",
+      "path": "scribe/ntp-control.lua",
+      "sha256": "b6f15b3c22f7eed8c9b9891fc0c767d56979e453d2428a917f6c457a1bc55ef6",
+      "dialect": "sirius",
+      "min_api_version": 1,
+      "title": "NTP Mode 6 Control Exposure Policy",
+      "description": "Evaluates whether a cleartext UDP NTP endpoint answers an unauthenticated mode 6 (control) READVAR request, recording only the reply class (mode, opcode, status word, error bit) and never control variable values or hostnames.",
+      "capabilities": [
+        "net.legacy_probe"
+      ],
+      "enabled_by_default": false,
+      "policy_args": {
+        "endpoint_ip": {
+          "type": "host"
+        },
+        "endpoint_port": {
+          "type": "integer",
+          "min": 1,
+          "max": 65535
+        },
+        "vantage_class": {
+          "type": "enum",
+          "values": [
+            "internal",
+            "external",
+            "loopback"
+          ]
+        }
+      },
+      "target_hints": {
+        "protocols": [
+          "udp"
+        ]
+      }
+    }
+  }
+}
