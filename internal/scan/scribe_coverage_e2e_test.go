@@ -823,6 +823,10 @@ const (
     { id = "exposed", title = "Fixture exposed", severity = "medium", evidence = "fixture", metadata = { evidence_class = "observed" } } } }`
 )
 
+// withContact probes the endpoint before deciding. A module that contacted
+// nothing has observed nothing, so its pass would be recorded as no_endpoint.
+func withContact(action string) string { return `sirius.call("http.get", "/"); ` + action }
+
 func matchTCPPort(port int) string { return fmt.Sprintf(`%s and target.port == %d`, matchTCP, port) }
 
 // endpointPolicy declares endpoint settings and a protocol like the published modules.
@@ -869,7 +873,7 @@ func TestScribeCoverageTCPOnlyProfileIsUnchanged(t *testing.T) {
 	lab := newCoverageLab(t, DEFAULT_WORKERS, scribe.Options{}, map[string]scribeFixtureModule{
 		"tcp-widget": {source: fixtureWidgetSource(t), extra: map[string]any{"cve": []string{"CVE-2099-0042"}, "severity": "high"}},
 		"tcp-policy": policy,
-		"tcp-pass":   staticModule(matchTCP, passAction),
+		"tcp-pass":   staticModule(matchTCP, withContact(passAction)),
 	})
 	host := tcpHost(coverageHost, responder.port)
 	host.Ports[0].ServiceName, host.Ports[0].ServiceProduct = "http", "FixtureWidget"
@@ -948,9 +952,6 @@ func goldenJSON(t *testing.T, port int, value any) []byte {
 // Case 4: one scan with every outcome a finished scan can have. Cancelled
 // needs a scan that stops early: see the next test.
 func TestScribeCoverageRecordsEveryOutcome(t *testing.T) {
-	// Each deciding fixture contacts its endpoint: a check that contacted
-	// nothing is recorded as no_endpoint.
-	contact := func(action string) string { return `pcall(sirius.call, "http.get", "/"); ` + action }
 	var ports []int
 	for range 2 {
 		server := httptest.NewServer(http.NotFoundHandler())
@@ -964,14 +965,14 @@ func TestScribeCoverageRecordsEveryOutcome(t *testing.T) {
 	udp := staticModule(`target.protocol == "udp"`+namedEndpoint, `sirius.call("net.legacy_probe", { protocol = "ntp_mode6" }); `+matchAction)
 	udp.extra = endpointPolicy("udp")
 	udp.extra["capabilities"] = []string{"net.legacy_probe"}
-	tcpPolicy := staticModule(matchTCP+namedEndpoint, contact(matchAction))
+	tcpPolicy := staticModule(matchTCP+namedEndpoint, withContact(matchAction))
 	tcpPolicy.extra = endpointPolicy("tcp")
 	modules := map[string]scribeFixtureModule{
-		"fx-finding":        staticModule(matchTCPPort(portA), contact(matchAction)),
-		"fx-pass":           staticModule(matchTCP, contact(passAction)),
-		"fx-undecided":      staticModule(matchTCPPort(portB), contact(`return { verdict = "unknown", data = { outcome = "inconclusive", reason = "no_reply" } }`)),
-		"fx-no-outcome":     staticModule(matchTCPPort(portA), contact(`return { data = { ok = true } }`)),
-		"fx-error":          staticModule(matchTCP, contact(`error("fixture failure")`)),
+		"fx-finding":        staticModule(matchTCPPort(portA), withContact(matchAction)),
+		"fx-pass":           staticModule(matchTCP, withContact(passAction)),
+		"fx-undecided":      staticModule(matchTCPPort(portB), withContact(`return { verdict = "unknown", data = { outcome = "inconclusive", reason = "no_reply" } }`)),
+		"fx-no-outcome":     staticModule(matchTCPPort(portA), withContact(`return { data = { ok = true } }`)),
+		"fx-error":          staticModule(matchTCP, withContact(`error("fixture failure")`)),
 		"fx-no-match":       staticModule("false", passAction),
 		"fx-declined":       staticModule(matchTCPPort(portA), `return { verdict = "unknown", data = { outcome = "inconclusive", reason = "policy_disabled" } }`),
 		"fx-tcp-closed":     tcpPolicy,
@@ -1035,14 +1036,20 @@ func TestScribeCoverageRecordsEveryOutcome(t *testing.T) {
 func TestScribeCoverageSurvivesCancellation(t *testing.T) {
 	for _, stateMode := range []string{"", "keyed"} {
 		t.Run("state mode "+map[string]string{"": "legacy", "keyed": "keyed"}[stateMode], func(t *testing.T) {
+			server := httptest.NewServer(http.NotFoundHandler())
+			defer server.Close()
+			tcpPort := server.Listener.Addr().(*net.TCPAddr).Port
+			// Finds something on the first host without contacting it, and
+			// probes and passes the second.
+			fixture := staticModule(matchTCP, fmt.Sprintf(`if target.ip ~= %q then %s end; %s`, coverageHost, matchAction, withContact(passAction)))
 			modules := map[string]scribeFixtureModule{
-				"fx-first": staticModule(matchTCP, passAction), "fx-later": staticModule(matchTCP, passAction),
+				"fx-first": fixture, "fx-later": fixture,
 				"ntp-control": realUDPModules(t)["ntp-control"],
 			}
 			// One worker takes the hosts in order, one script at a time the checks.
 			lab := newCoverageLab(t, 1, scribe.Options{Concurrency: 1}, modules)
 			for _, ip := range []string{coverageOtherHost, coverageHost, coverageLastHost} {
-				lab.nmapHosts[ip] = tcpHost(ip, coverageTCPPort)
+				lab.nmapHosts[ip] = tcpHost(ip, tcpPort)
 			}
 			silent := startUDPResponder(t, listenLoopbackUDP(t), nil)
 			const id = "cancelled-scan"
@@ -1051,7 +1058,7 @@ func TestScribeCoverageSurvivesCancellation(t *testing.T) {
 				ScribePolicyArgs: policyArgs(t, map[string]map[string]any{
 					"ntp-control": {"endpoint_ip": coverageHost, "endpoint_port": silent.port, "vantage_class": "loopback"},
 				}),
-				ScanOptions: TemplateOptions{ScanTypes: []string{"vulnerability"}, PortRange: fmt.Sprint(coverageTCPPort)},
+				ScanOptions: TemplateOptions{ScanTypes: []string{"vulnerability"}, PortRange: fmt.Sprint(tcpPort)},
 			}, coverageOtherHost, coverageHost, coverageLastHost)
 
 			select {
@@ -1062,12 +1069,11 @@ func TestScribeCoverageSurvivesCancellation(t *testing.T) {
 			_, before := lab.waitFor("the first host", id, stateMode, func(_ store.ScanResult, c *storedCoverage) bool {
 				return c != nil && c.Hosts == 1
 			})
-			pass := func(ip string) storedCheck {
-				return storedCheck{Host: ip, Port: coverageTCPPort, Protocol: "tcp", Outcome: "not_matched"}
-			}
+			found := storedCheck{Host: coverageOtherHost, Port: tcpPort, Protocol: "tcp", Outcome: "finding"}
+			passed := storedCheck{Host: coverageHost, Port: tcpPort, Protocol: "tcp", Outcome: "not_matched"}
 			elsewhere := storedCheck{Host: coverageOtherHost, Outcome: "no_endpoint", Reason: "other_address"}
 			expectChecks(t, before, map[string][]storedCheck{
-				"fx-first": {pass(coverageOtherHost)}, "ntp-control": {elsewhere}, "fx-later": {pass(coverageOtherHost)},
+				"fx-first": {found}, "ntp-control": {elsewhere}, "fx-later": {found},
 			})
 
 			raw, err := json.Marshal(ControlMessage{Action: "cancel", ScanID: id, StateMode: stateMode})
@@ -1083,9 +1089,9 @@ func TestScribeCoverageSurvivesCancellation(t *testing.T) {
 				t.Errorf("the interrupted host was recorded after %s", waited)
 			}
 			expectChecks(t, coverage, map[string][]storedCheck{
-				"fx-first": {pass(coverageHost), pass(coverageOtherHost)},
+				"fx-first": {passed, found},
 				// Never started: it reached no endpoint.
-				"fx-later": {{Host: coverageHost, Outcome: "cancelled", Reason: "scan_cancelled"}, pass(coverageOtherHost)},
+				"fx-later": {{Host: coverageHost, Outcome: "cancelled", Reason: "scan_cancelled"}, found},
 				"ntp-control": {{Host: coverageHost, Port: silent.port, Protocol: "udp", Outcome: "cancelled",
 					Reason: "scan_cancelled", OperatorSelected: true}, elsewhere},
 			})
@@ -1096,6 +1102,9 @@ func TestScribeCoverageSurvivesCancellation(t *testing.T) {
 			network := scan.SubScans["network"]
 			if scan.Status != "cancelled" || network.Status != "cancelled" || scan.HostsCompleted != 1 || network.Progress.Total != 3 {
 				t.Errorf("status %q/%q, %d of %d hosts", scan.Status, network.Status, scan.HostsCompleted, network.Progress.Total)
+			}
+			if len(scan.Vulnerabilities) != 2 {
+				t.Errorf("findings of the finished host: %+v", scan.Vulnerabilities)
 			}
 			if !reflect.DeepEqual(final, coverage) {
 				t.Errorf("coverage changed after the stop: %+v", final)
