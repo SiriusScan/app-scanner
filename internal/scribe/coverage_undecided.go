@@ -12,6 +12,8 @@ type undecidedPart struct {
 	asked func(args map[string]any) bool // nil when the module always checks the part
 	path  string                         // dotted path in the module's data
 	is    func(value any) bool
+	// unless is a path that is true when the module decided on other grounds.
+	unless string
 }
 
 // undecidedParts lists such data by module. Each entry makes up for a module
@@ -24,17 +26,17 @@ var undecidedParts = map[string][]undecidedPart{
 	"certificate-chain": {
 		{path: unknownConditions, is: oneOf("must-staple")},
 		{path: "assessment.observations.distrusted_anchor_status", is: oneOf("path_ambiguous", "issuer_unestablished", "alternate_valid_path")},
-		{func(args map[string]any) bool { return args["trust_store_mode"] != "none" }, unknownConditions, oneOf("untrusted")},
-		{on("blocked_leaf_spki_sha256"), unknownConditions, oneOf("leaf-distrusted-spki")},
-		{on("distrusted_anchor_sha256"), unknownConditions, oneOf("distrusted-anchor")},
-		{on("distrusted_spki_sha256"), unknownConditions, oneOf("leaf-distrusted-spki")},
-		{on("forbid_ca_leaf"), unknownConditions, oneOf("ca-leaf")},
-		{on("forbid_extra_certificates"), unknownConditions, oneOf("extra-chain")},
-		{on("known_shared_key_record_id"), unknownConditions, oneOf("known-shared-key")},
-		{on("max_validity_days"), unknownConditions, oneOf("validity-duration")},
-		{on("renewal_window_days"), unknownConditions, oneOf("soon")},
-		{on("require_dns_san"), unknownConditions, oneOf("san-required")},
-		{on("require_ordered_chain"), unknownConditions, oneOf("chain-order")},
+		{func(args map[string]any) bool { return args["trust_store_mode"] != "none" }, unknownConditions, oneOf("untrusted"), ""},
+		{on("blocked_leaf_spki_sha256"), unknownConditions, oneOf("leaf-distrusted-spki"), ""},
+		{on("distrusted_anchor_sha256"), unknownConditions, oneOf("distrusted-anchor"), ""},
+		{on("distrusted_spki_sha256"), unknownConditions, oneOf("leaf-distrusted-spki"), ""},
+		{on("forbid_ca_leaf"), unknownConditions, oneOf("ca-leaf"), ""},
+		{on("forbid_extra_certificates"), unknownConditions, oneOf("extra-chain"), ""},
+		{on("known_shared_key_record_id"), unknownConditions, oneOf("known-shared-key"), ""},
+		{on("max_validity_days"), unknownConditions, oneOf("validity-duration"), ""},
+		{on("renewal_window_days"), unknownConditions, oneOf("soon"), ""},
+		{on("require_dns_san"), unknownConditions, oneOf("san-required"), ""},
+		{on("require_ordered_chain"), unknownConditions, oneOf("chain-order"), ""},
 	},
 	"cleartext-services": {{path: "error_byte", is: oneOf(-1)}}, // rexec: closed without a reply
 	"debug-protocol-policy": {
@@ -45,21 +47,21 @@ var undecidedParts = map[string][]undecidedPart{
 	},
 	"directory-policy":    {{path: "result_code", is: oneOf(2, 3, 10, 51, 52, 80)}}, // protocol error, time limit, referral, busy, unavailable, other
 	"dtls-negotiation":    {{path: "alert_description", is: oneOf(80)}},             // internal_error
-	"email-domain-policy": {{path: "assessment.observations.dane.state", is: oneOf("not_evaluated")}, {on("require_spf"), "assessment.observations.conditions.spf_absent", oneOf("unknown")}},
+	"email-domain-policy": {{path: "assessment.observations.dane.state", is: oneOf("not_evaluated")}, {on("require_spf"), "assessment.observations.conditions.spf_absent", oneOf("unknown"), ""}},
 	"ftp-capabilities":    {{path: "observation.evidence_origin", is: oneOf("user_command_421")}}, // too many connections or shutting down
 	"http-auth-policy":    {{path: "assessment.observations.response_status", is: oneOf(http.StatusProxyAuthRequired)}},
 	"http-cookie-policy": {
 		{path: "assessment.observations.response_status", is: temporaryStatus},
-		{on("policy_id"), "assessment.observations.conditions.samesite-none", oneOf("unknown")},
-		{on("require_httponly"), "assessment.observations.conditions.httponly", oneOf("unknown")},
-		{on("session_cookie_name"), "assessment.observations.conditions.secure", oneOf("unknown")},
+		{on("policy_id"), "assessment.observations.conditions.samesite-none", oneOf("unknown"), ""},
+		{on("require_httponly"), "assessment.observations.conditions.httponly", oneOf("unknown"), ""},
+		{on("session_cookie_name"), "assessment.observations.conditions.secure", oneOf("unknown"), ""},
 	},
-	"http-proxy-policy": {{path: "assessment.observations.status", is: temporaryStatus}},
+	"http-proxy-policy": {{path: "assessment.observations.status", is: temporaryStatus, unless: "assessment.observations.client_hop_encrypted"}},
 	"http-response-extras": {
 		{path: "checks.internal_ip.response_status", is: temporaryStatus},
 		{path: "checks.trace.response_status", is: temporaryStatus},
 	},
-	"ipsec-negotiation": {{on("disallow_ikev1"), "major_version", oneOf(1)}},     // speaks IKEv1 but refused these proposals
+	"ipsec-negotiation": {{on("disallow_ikev1"), "major_version", oneOf(1), ""}}, // speaks IKEv1 but refused these proposals
 	"mqtt-policy":       {{path: "observation.return_code", is: oneOf(1, 2, 3)}}, // version, client id or availability, not access
 	"ntp-control":       {{path: "is_error", is: oneOf(false)}},                  // a reply that is no mode 6 answer or refusal
 	"ot-clinical-exposure-policy": {
@@ -69,9 +71,9 @@ var undecidedParts = map[string][]undecidedPart{
 	},
 	"service-exposure": {{path: "reply_class", is: oneOf("unrecognized")}}, // mDNS
 	"smb-negotiate": {
-		{on("check_smb1"), "assessment.observations.conditions.smb1", oneOf("unknown")},
-		{on("require_encryption"), "assessment.observations.conditions.smb_encryption_unsupported", oneOf("unknown")},
-		{on("require_signing"), "assessment.observations.conditions.signing_optional", oneOf("unknown")},
+		{on("check_smb1"), "assessment.observations.conditions.smb1", oneOf("unknown"), ""},
+		{on("require_encryption"), "assessment.observations.conditions.smb_encryption_unsupported", oneOf("unknown"), ""},
+		{on("require_signing"), "assessment.observations.conditions.signing_optional", oneOf("unknown"), ""},
 	},
 	"ssh-algorithms":  {{path: "assessment.observations.kex_completed", is: oneOf(false)}}, // host key size not read
 	"tls-negotiation": {{path: "assessment.observations.probe_status.tls_modern", is: oneOf("alert", "rejected")}},
@@ -90,13 +92,16 @@ func partlyChecked(id string, args map[string]any, seen *observation) bool {
 		if part.asked != nil && !part.asked(args) {
 			return false
 		}
-		var value any = data
-		for key := range strings.SplitSeq(part.path, ".") {
-			table, _ := value.(map[string]any)
-			value = table[key]
-		}
-		return part.is(value)
+		return part.is(valueAt(data, part.path)) && (part.unless == "" || valueAt(data, part.unless) != true)
 	})
+}
+
+func valueAt(value any, path string) any {
+	for key := range strings.SplitSeq(path, ".") {
+		table, _ := value.(map[string]any)
+		value = table[key]
+	}
+	return value
 }
 
 // on reports whether a saved setting asks for something.

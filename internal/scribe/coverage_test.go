@@ -214,6 +214,7 @@ func TestOperatorUDPEndpoint(t *testing.T) {
 	repo.add("both", source, hints("tcp", "udp"))
 	repo.add("tcp-only", source, hints("tcp"))
 	repo.add("both-over-tcp", `return { api_version = 1, rule = function(target) return target.protocol == "tcp" and target.port == 1 end, action = function() return {} end }`, hints("tcp", "udp"))
+	repo.add("declines", covModule("", `{data={outcome="inconclusive", reason="routed_vantage_unconfirmed"}}`), hints("tcp", "udp"))
 	repo.add("no-hints", source, map[string]any{"capabilities": []string{"udp.exchange"}, "policy_args": settings})
 	runner := newTestRunner(t, repo.catalog(nil), Options{})
 	named := func(address string, port int) map[string]json.RawMessage {
@@ -246,6 +247,7 @@ func TestOperatorUDPEndpoint(t *testing.T) {
 		{"another host", "udp-only", named("127.0.0.9", udpPort), tcp, 0, OutcomeNoEndpoint, ReasonOtherAddress},
 		{"no open port", "tcp-only", nil, nil, 0, OutcomeNoEndpoint, ReasonNoOpenPorts},
 		{"module for both declines udp, tcp port closed", "both-over-tcp", named(ip, udpPort), tcp, 0, OutcomeNoEndpoint, ReasonPortNotOpen},
+		{"module declines the named endpoint", "declines", named(ip, udpPort), nil, 0, OutcomeNoEndpoint, "routed_vantage_unconfirmed"},
 		{"module for both declines udp, nothing open", "both-over-tcp", named(ip, udpPort), nil, 0, OutcomeNoEndpoint, ReasonNoOpenPorts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -300,6 +302,7 @@ func TestPassNeedsEveryPartDecided(t *testing.T) {
 		{"error page", "http-cookie-policy", ``, assessed(`{response_status=503}`), assessed(`{response_status=404}`)},
 		{"DANE elsewhere", "email-domain-policy", ``, assessed(`{dane={state="not_evaluated"}}`), assessed(`{dane={state="not_matched"}}`)},
 		{"host key not read", "ssh-algorithms", ``, assessed(`{kex_completed=false}`), assessed(`{kex_completed=true}`)},
+		{"proxy busy", "http-proxy-policy", ``, assessed(`{status=503, client_hop_encrypted=false}`), assessed(`{status=503, client_hop_encrypted=true}`)},
 		{"unrecognised reply", "ntp-control", ``, `{outcome="not_matched", is_error=false}`, `{outcome="not_matched", is_error=true}`},
 		{"IKEv1 refused these proposals", "ipsec-negotiation", `{"disallow_ikev1":true}`, `{outcome="not_matched", major_version=1}`, `{outcome="not_matched", major_version=2}`},
 		{"broker unavailable", "mqtt-policy", ``, `{outcome="not_matched", observation={return_code=3}}`, `{outcome="not_matched", observation={return_code=5}}`},

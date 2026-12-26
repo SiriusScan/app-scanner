@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -161,8 +162,9 @@ func verifyStoredCoverage(t *testing.T, coverage *storedCoverage, rawSize int) {
 // coverageTools replaces naabu and ping++. nmap runs through nmapScanWithConfig,
 // because every host snapshot builds its own factory for that phase.
 type coverageTools struct {
-	alive bool
-	enum  map[string]sirius.Host
+	alive   bool
+	enum    map[string]sirius.Host
+	enumErr error
 }
 
 func (*coverageTools) SetOptions(ScanOptions) {}
@@ -170,17 +172,20 @@ func (c *coverageTools) CreateTool(kind string) ScanStrategy {
 	if kind == "vulnerability" {
 		return &NmapStrategy{}
 	}
-	return coverageEnumeration{c.enum}
+	return coverageEnumeration{c.enum, c.enumErr}
 }
 func (c *coverageTools) CreateFingerprintTool() FingerprintStrategy {
 	return coverageFingerprint{c.alive}
 }
 
-type coverageEnumeration struct{ hosts map[string]sirius.Host }
+type coverageEnumeration struct {
+	hosts map[string]sirius.Host
+	err   error
+}
 
-func (e coverageEnumeration) Execute(ip string) (sirius.Host, error) { return e.hosts[ip], nil }
+func (e coverageEnumeration) Execute(ip string) (sirius.Host, error) { return e.hosts[ip], e.err }
 func (e coverageEnumeration) ExecuteWithContext(_ context.Context, ip string) (sirius.Host, error) {
-	return e.hosts[ip], nil
+	return e.hosts[ip], e.err
 }
 
 type coverageFingerprint struct{ alive bool }
@@ -221,6 +226,8 @@ type coverageLab struct {
 	kv        *fakeKVStore
 	tools     *coverageTools
 	nmapHosts map[string]sirius.Host
+	nmapErr   error
+	onSubmit  func(SourcedHostRequest)
 	logs      *coverageLog
 	mu        sync.Mutex
 	submitted []SourcedHostRequest
@@ -255,8 +262,11 @@ func newCoverageLab(t *testing.T, workers int, options scribe.Options, modules m
 			return
 		}
 		lab.mu.Lock()
-		defer lab.mu.Unlock()
 		lab.submitted = append(lab.submitted, request)
+		lab.mu.Unlock()
+		if lab.onSubmit != nil {
+			lab.onSubmit(request)
+		}
 	}))
 	t.Cleanup(api.Close)
 
@@ -278,7 +288,7 @@ func newCoverageLab(t *testing.T, workers int, options scribe.Options, modules m
 	t.Cleanup(runner.Close)
 
 	previousNmap := nmapScanWithConfig
-	nmapScanWithConfig = func(c nmap.ScanConfig) (sirius.Host, error) { return lab.nmapHosts[c.Target], nil }
+	nmapScanWithConfig = func(c nmap.ScanConfig) (sirius.Host, error) { return lab.nmapHosts[c.Target], lab.nmapErr }
 	t.Cleanup(func() { nmapScanWithConfig = previousNmap })
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -346,6 +356,16 @@ func (lab *coverageLab) start(id, stateMode string, profile Template, targets ..
 	}
 	run.toolFactory = lab.tools
 	run.handleScanMessage(decoded, lab.sm.templateManager.GetTemplate)
+}
+
+// cancel delivers the control message the UI's stop button sends.
+func (lab *coverageLab) cancel(id, stateMode string) {
+	raw, err := json.Marshal(ControlMessage{Action: "cancel", ScanID: id, StateMode: stateMode})
+	if err != nil {
+		lab.t.Error(err)
+		return
+	}
+	lab.sm.handleControlMessage(string(raw))
 }
 
 // stored decodes the scan object the UI polls.
@@ -756,6 +776,10 @@ func TestScribeCoverageUDPModulesReachTheirEndpoint(t *testing.T) {
 			for _, id := range udpModuleIDs {
 				want[id] = []storedCheck{{Host: coverageHost, Port: ports[id], Protocol: "udp", Outcome: tc.outcome, OperatorSelected: true}}
 			}
+			if tc.name == "refusing services" {
+				// It answers in IKEv1 and refuses these proposals, which does not show that IKEv1 is off.
+				want["ipsec-negotiation"][0].Outcome, want["ipsec-negotiation"][0].Reason = "inconclusive", "partly_checked"
+			}
 			expectChecks(t, coverage, want)
 			if coverage.Selected != 3 || coverage.Hosts != 1 {
 				t.Errorf("selected %d on %d hosts", coverage.Selected, coverage.Hosts)
@@ -1076,12 +1100,8 @@ func TestScribeCoverageSurvivesCancellation(t *testing.T) {
 				"fx-first": {found}, "ntp-control": {elsewhere}, "fx-later": {found},
 			})
 
-			raw, err := json.Marshal(ControlMessage{Action: "cancel", ScanID: id, StateMode: stateMode})
-			if err != nil {
-				t.Fatal(err)
-			}
 			stopped := time.Now()
-			lab.sm.handleControlMessage(string(raw))
+			lab.cancel(id, stateMode)
 			_, coverage := lab.waitFor("the interrupted host", id, stateMode, func(_ store.ScanResult, c *storedCoverage) bool {
 				return c != nil && c.Hosts == 2
 			})
@@ -1169,6 +1189,81 @@ func TestScribeCoverageUDPEndpointSelection(t *testing.T) {
 			}
 			lab.noUDPPortReported()
 			expectChecks(t, coverage, want)
+		})
+	}
+}
+
+// Without port facts a TCP check says why, and a UDP check still runs.
+func TestScribeCoverageWithoutPortFacts(t *testing.T) {
+	failure := errors.New("fixture tool failure")
+	for _, tc := range []struct {
+		name, portRange string
+		tools           *coverageTools
+		nmapErr         error
+		outcome, reason string
+	}{
+		{"nmap failed and enumeration is off", fmt.Sprint(coverageTCPPort), nil, failure, "failed", "port_scan_failed"},
+		{"nmap and enumeration failed", "", &coverageTools{enumErr: failure}, failure, "failed", "port_scan_failed"},
+		{"profile scans no ports", "", nil, nil, "no_endpoint", "ports_not_scanned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newCoverageLab(t, DEFAULT_WORKERS, scribe.Options{}, map[string]scribeFixtureModule{
+				"fx-tcp": staticModule(matchTCP, withContact(passAction)), "ntp-control": realUDPModules(t)["ntp-control"],
+			})
+			lab.tools, lab.nmapErr, lab.nmapHosts = tc.tools, tc.nmapErr, nil
+			ntp := startUDPResponder(t, listenLoopbackUDP(t), ntpReadvarReply(false))
+			scanTypes := []string{"vulnerability"}
+			if tc.tools != nil {
+				scanTypes = []string{"enumeration", "vulnerability"}
+			}
+			_, coverage := lab.run("", Template{
+				EnabledScripts: []string{"scribe:fx-tcp", "scribe:ntp-control"},
+				ScribePolicyArgs: policyArgs(t, map[string]map[string]any{
+					"ntp-control": {"endpoint_ip": coverageHost, "endpoint_port": ntp.port},
+				}),
+				ScanOptions: TemplateOptions{ScanTypes: scanTypes, PortRange: tc.portRange},
+			}, coverageHost)
+			if n := len(ntp.received()); n != 1 {
+				t.Errorf("%d UDP packets, want 1", n)
+			}
+			expectChecks(t, coverage, map[string][]storedCheck{
+				"fx-tcp":      {{Host: coverageHost, Outcome: tc.outcome, Reason: tc.reason}},
+				"ntp-control": {{Host: coverageHost, Port: ntp.port, Protocol: "udp", Outcome: "finding", OperatorSelected: true}},
+			})
+		})
+	}
+}
+
+// A stop that lands while a finding is being submitted: the scan does not take
+// the finding, so coverage must not claim it.
+func TestScribeCoverageCancelledDuringSubmission(t *testing.T) {
+	for _, stateMode := range []string{"", "keyed"} {
+		t.Run("state mode "+map[string]string{"": "legacy", "keyed": "keyed"}[stateMode], func(t *testing.T) {
+			lab := newCoverageLab(t, 1, scribe.Options{}, map[string]scribeFixtureModule{"fx-finding": staticModule(matchTCP, matchAction)})
+			const id = "cancelled-submission"
+			lab.onSubmit = func(request SourcedHostRequest) {
+				if request.Source.Name == scribe.SourceName {
+					lab.cancel(id, stateMode)
+				}
+			}
+			lab.start(id, stateMode, Template{
+				EnabledScripts: []string{"scribe:fx-finding"},
+				ScanOptions:    TemplateOptions{ScanTypes: []string{"vulnerability"}, PortRange: fmt.Sprint(coverageTCPPort)},
+			}, coverageHost)
+			_, coverage := lab.waitFor("the interrupted host", id, stateMode, func(scan store.ScanResult, c *storedCoverage) bool {
+				return scan.Status == "cancelled" && c != nil && c.Hosts == 1
+			})
+			if n := len(lab.submissions(scribe.SourceName)); n != 1 {
+				t.Errorf("%d scribe submissions, want the interrupted one", n)
+			}
+			expectChecks(t, coverage, map[string][]storedCheck{"fx-finding": {
+				{Host: coverageHost, Port: coverageTCPPort, Protocol: "tcp", Outcome: "cancelled", Reason: "scan_cancelled"},
+			}})
+			lab.sm.workerPool.Stop()
+			scan, _, _ := lab.stored(id, stateMode)
+			if scan.Status != "cancelled" || len(scan.Vulnerabilities) != 0 {
+				t.Errorf("status %q, stored findings %+v", scan.Status, scan.Vulnerabilities)
+			}
 		})
 	}
 }

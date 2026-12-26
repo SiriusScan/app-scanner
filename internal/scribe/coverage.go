@@ -220,6 +220,9 @@ func (c *moduleCoverage) add(result sdk.Result, seen *observation, stored int, o
 	switch {
 	case outcome == OutcomeCancelled && (seen == nil || seen.calls == 0):
 		c.unstarted = true
+	case outcome == OutcomeNoEndpoint && operatorSelected && reason != "":
+		// Why the endpoint the operator named was declined says more than which ports are open.
+		c.host, c.reason = OutcomeNoEndpoint, reason
 	case outcome == OutcomeNoEndpoint:
 		// Results arrive in any order; the smallest code keeps this stable.
 		if reason != "" && (c.reason == ReasonNoMatchingService || !isScannerReason(c.reason) && reason < c.reason) {
